@@ -130,3 +130,11 @@ def test_table_check_threshold_validation():
     assert onboarding._validate_table_check_thresholds(off) == []
     no_thr = {"SCHEMA_DRIFT": {"enabled": True, "warn": None, "crit": None}}
     assert onboarding._validate_table_check_thresholds(no_thr) == []
+
+
+def test_step1_defaults():
+    assert onboarding.DEFAULT_ONBOARD_CATALOG == "comms_media_prd"
+    assert onboarding.DEFAULT_ONBOARD_SCHEMA == "exposure_data_asset"
+    assert onboarding.DEFAULT_ONBOARD_LAYER == "BRONZE"
+    assert onboarding.DEFAULT_ONBOARD_INGESTION == "FILE"
+    assert onboarding.DEFAULT_ONBOARD_FREQUENCY == "DAILY"

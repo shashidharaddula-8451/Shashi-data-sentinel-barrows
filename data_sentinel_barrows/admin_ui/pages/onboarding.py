@@ -32,7 +32,11 @@ from components.column_check_rules import (
     clean_check_params,
     params_to_json,
     params_from_json,
+    default_thresholds,
+    default_params,
+    enabled_by_default,
 )
+from components.date_column_rules import suggest_date_column
 from components.date_column_advisor import (
     analyze_date_columns,
     profile_date_candidate as advisor_profile_date_candidate,
@@ -64,6 +68,26 @@ dash.register_page(
 # ── Constants ──────────────────────────────────────────────────────────────
 
 PREFIX        = f"{TARGET_CATALOG}.{TARGET_SCHEMA}."
+
+# Step-1 starting values so users do not retype them for every table.
+# Override per environment with these app.yaml variables.
+DEFAULT_ONBOARD_CATALOG   = os.environ.get("DS_DEFAULT_CATALOG",   "comms_media_prd").strip()
+DEFAULT_ONBOARD_SCHEMA    = os.environ.get("DS_DEFAULT_SCHEMA",    "exposure_data_asset").strip()
+DEFAULT_ONBOARD_LAYER     = os.environ.get("DS_DEFAULT_LAYER",     "BRONZE").strip().upper()
+DEFAULT_ONBOARD_INGESTION = os.environ.get("DS_DEFAULT_INGESTION", "FILE").strip().upper()
+DEFAULT_ONBOARD_FREQUENCY = os.environ.get("DS_DEFAULT_FREQUENCY", "DAILY").strip().upper()
+
+
+def _default_owner_email() -> str:
+    """Signed-in user from the Databricks Apps proxy header, else DS_DEFAULT_OWNER_EMAIL."""
+    try:
+        from flask import request as _flask_request
+        email = (_flask_request.headers.get("X-Forwarded-Email") or "").strip()
+        if email:
+            return email
+    except Exception:
+        pass
+    return os.environ.get("DS_DEFAULT_OWNER_EMAIL", "").strip()
 
 PAGE_BG       = "#1A1B1E"
 CARD_BG       = "#25262B"
@@ -535,7 +559,102 @@ def _llm_date_recommendation(fqn: str, profiles: list) -> dict:
     return advisor_llm_date_recommendation(fqn, payload, valid)
 
 
+def _fast_date_analysis(fqn: str, table: str) -> dict:
+    """Instant suggestion: one DESCRIBE TABLE + team rules / schema heuristics (no data scan, no LLM)."""
+    df = execute_query(f"DESCRIBE TABLE {fqn}")
+    columns = []
+    for _, row in df.iterrows():
+        name = str(row.iloc[0]).strip()
+        if not name or name.startswith("#"):
+            continue
+        columns.append({"name": name,
+                        "dtype": str(row.iloc[1]).strip() if len(df.columns) > 1 else ""})
+    analysis = suggest_date_column(table, columns)
+    analysis["fqn"] = fqn
+    analysis["profiles"] = []
+    return analysis
+
+
+def _fast_date_options(analysis: dict) -> list:
+    rec = analysis.get("recommended_column")
+    options = []
+    for c in analysis.get("candidates", []):
+        star = "  ★ Suggested" if c["name"] == rec else ""
+        options.append({"label": f"{c['name']}  ({c['dtype']}){star}", "value": c["name"]})
+    for c in analysis.get("other_columns", []):
+        options.append({"label": f"{c['name']}  ({c['dtype']})  · other column", "value": c["name"]})
+    options.append(_NO_DATE_COL_OPTION)
+    return options
+
+
+def _fast_date_block(selected_col: str, analysis: dict, chosen_validation_lag_days: int = None):
+    rec = analysis.get("recommended_column")
+    source = str(analysis.get("recommended_source") or "none")
+    candidates = analysis.get("candidates", [])
+    others = analysis.get("other_columns", [])
+    likely_names = {c["name"] for c in candidates}
+    suggested_lag = int(analysis.get("suggested_validation_lag_days") or 1)
+
+    warnings = []
+    if selected_col == _NO_DATE_COL_VALUE:
+        if rec:
+            warnings.append(f"'No date column' is selected but '{rec}' is a likely business date. "
+                            "Baselines will run over the full table.")
+    else:
+        if rec and selected_col != rec:
+            warnings.append(f"You selected '{selected_col}' instead of the suggested '{rec}'.")
+        if selected_col and selected_col not in likely_names:
+            warnings.append(f"'{selected_col}' is not a date/timestamp column. Values that cannot be "
+                            "parsed as dates are ignored, so days may look empty.")
+        if str(selected_col).lower() == "__end_at":
+            warnings.append("__END_AT is NULL for current rows; it is rarely a usable business date.")
+
+    if rec:
+        headline = f"Suggested: {rec}"
+        if analysis.get("explanation"):
+            headline += f" - {analysis['explanation']}"
+    else:
+        headline = "No date-like column found. Pick a column below or choose 'No date column'."
+
+    badges = [dbc.Badge(f"source {source.upper()}", color="secondary", className="me-2"),
+              dbc.Badge(f"SCD2 {'yes' if analysis.get('is_scd2') else 'no'}", color="secondary", className="me-2")]
+
+    def _li(c):
+        label = f"{c['name']} ({c['dtype']}) - {c.get('why') or ''}"
+        return html.Li(html.Strong(label) if c["name"] == selected_col else label)
+
+    candidate_block = html.Details([
+        html.Summary(f"Date-like columns in this table ({len(candidates)})"),
+        html.Ul([_li(c) for c in candidates]) if candidates else html.Div("None found."),
+    ], className="mt-2", open=bool(candidates))
+    other_block = html.Details([
+        html.Summary(f"Other columns you can pick ({len(others)})"),
+        html.Ul([html.Li(f"{c['name']} ({c['dtype']})") for c in others[:60]]),
+    ], className="mt-1") if others else html.Div()
+
+    return dbc.Alert(
+        [
+            html.Strong(headline),
+            html.Div(badges, className="mt-2 mb-1"),
+            html.Div(f"Suggested validation lag: {suggested_lag} days"),
+            html.Div("Validate current versions only (__END_AT IS NULL)",
+                     className="mt-1", style={"fontWeight": "600"})
+            if analysis.get("use_current_versions_only") else html.Div(),
+            candidate_block,
+            other_block,
+            html.Ul([html.Li(w) for w in warnings], className="mt-2 mb-1") if warnings else html.Div(),
+            html.Small("Instant suggestion from team rules and the table schema. "
+                       "Use 'Deep analyse (AI)' to profile the data for a second opinion.",
+                       style=MUTED_STYLE),
+        ],
+        color="warning" if warnings else "success",
+        className="mt-2",
+    )
+
+
 def _date_disclaimer_block(selected_col: str, analysis, chosen_validation_lag_days: int = None):
+    if isinstance(analysis, dict) and analysis.get("fast"):
+        return _fast_date_block(selected_col, analysis, chosen_validation_lag_days)
     if isinstance(analysis, list):
         analysis = {
             "profiles": analysis,
@@ -1024,7 +1143,7 @@ def build_step1(prefill: dict = None) -> html.Div:
                         id          = "ob-catalog",
                         options     = [],
                         placeholder = "Loading catalogs…",
-                        value       = p.get("catalog"),
+                        value       = p.get("catalog") or DEFAULT_ONBOARD_CATALOG,
                         clearable   = False,
                         className   = "ob-dropdown",
                     ),
@@ -1035,7 +1154,7 @@ def build_step1(prefill: dict = None) -> html.Div:
                         id          = "ob-schema",
                         options     = [],
                         placeholder = "Select catalog first…",
-                        value       = p.get("schema"),
+                        value       = p.get("schema") or DEFAULT_ONBOARD_SCHEMA,
                         clearable   = False,
                         className   = "ob-dropdown",
                     ),
@@ -1066,7 +1185,7 @@ def build_step1(prefill: dict = None) -> html.Div:
                             {"label": "SILVER", "value": "SILVER"},
                             {"label": "GOLD",   "value": "GOLD"},
                         ],
-                        value     = p.get("layer", "BRONZE"),
+                        value     = p.get("layer") or DEFAULT_ONBOARD_LAYER,
                         clearable = False,
                         className = "ob-dropdown",
                     ),
@@ -1083,7 +1202,7 @@ def build_step1(prefill: dict = None) -> html.Div:
                             {"label": "BATCH",       "value": "BATCH"},
                             {"label": "STREAMING",   "value": "STREAMING"},
                         ],
-                        value     = p.get("ingestion_type", "FILE"),
+                        value     = p.get("ingestion_type") or DEFAULT_ONBOARD_INGESTION,
                         clearable = False,
                         className = "ob-dropdown",
                     ),
@@ -1099,7 +1218,7 @@ def build_step1(prefill: dict = None) -> html.Div:
                             {"label": "BATCH",        "value": "BATCH"},
                             {"label": "WEEKLY",       "value": "WEEKLY"},
                         ],
-                        value     = p.get("ingestion_frequency", "DAILY"),
+                        value     = p.get("ingestion_frequency") or DEFAULT_ONBOARD_FREQUENCY,
                         clearable = False,
                         className = "ob-dropdown",
                     ),
@@ -1112,7 +1231,7 @@ def build_step1(prefill: dict = None) -> html.Div:
                         html.Label("Date Column", style={**LABEL_STYLE, "marginBottom": "0"}),
                         html.Div([
                             dbc.Button(
-                                "Re-analyse",
+                                "Deep analyse (AI)",
                                 id="ob-date-reanalyse-btn",
                                 color="secondary",
                                 outline=True,
@@ -1148,10 +1267,9 @@ def build_step1(prefill: dict = None) -> html.Div:
                         className   = "ob-dropdown",
                     ),
                     html.Small(
-                        "Date/timestamp column for baseline window. "
-                        "Also detects date-like STRING columns with full-table aggregate profiling. "
-                        "Choose 'No date column' to baseline "
-                        "over the full table.",
+                        "Date column for the baseline window. A suggestion appears instantly "
+                        "from team rules and the table schema; pick any other column if you prefer, "
+                        "or 'No date column' to baseline over the full table.",
                         style=MUTED_STYLE
                     ),
                     html.Div(id="ob-date-analysis-status", style={**MUTED_STYLE, "marginTop": "4px"}),
@@ -1169,8 +1287,8 @@ def build_step1(prefill: dict = None) -> html.Div:
                     html.Label("Owner Email", style=LABEL_STYLE),
                     dbc.Input(
                         id          = "ob-owner",
-                        placeholder = "e.g. s819534@8451.com",
-                        value       = p.get("owner_email", ""),
+                        placeholder = "e.g. name@company.com",
+                        value       = p.get("owner_email") or _default_owner_email(),
                         type        = "email",
                         style       = {
                             "backgroundColor": "#2C2E33",
@@ -1312,7 +1430,7 @@ def _step2_col_row_base(cname: str, dtype: str, existing: dict,
                     ],
                     multi       = True,
                     disabled    = not enabled,
-                    placeholder = "Select check types…",
+                    placeholder = "Select check types…" if available else "No checks apply to this column",
                     className   = "ob-dropdown ob-multi",
                 ),
                 md=4, style={"minWidth": 0},
@@ -3392,9 +3510,10 @@ def load_catalogs(_):
         )
         options = [{"label": r, "value": r}
                    for r in df[col].tolist()]
-        default = TARGET_CATALOG if any(
-            o["value"] == TARGET_CATALOG for o in options
-        ) else None
+        available = {o["value"] for o in options}
+        default = next(
+            (c for c in (DEFAULT_ONBOARD_CATALOG, TARGET_CATALOG) if c in available), None
+        )
         return options, default
     except Exception as e:
         logger.error(f"load_catalogs failed: {e}")
@@ -3406,28 +3525,38 @@ def load_catalogs(_):
 @callback(
     Output("ob-schema",  "options"),
     Output("ob-schema",  "placeholder"),
+    Output("ob-schema",  "value"),
     Input("ob-catalog",  "value"),
+    State("ob-schema",   "value"),
 )
-def load_schemas(catalog):
+def load_schemas(catalog, current_schema):
     if not catalog:
-        return [], "Select catalog first…"
+        return [], "Select catalog first…", None
     try:
         validate_identifier(catalog)
         df = execute_query(f"SHOW SCHEMAS IN {catalog}")
         if df.empty:
-            return [], "No schemas found"
+            return [], "No schemas found", None
         col = _find_col(
             df,
             ["databaseName", "namespace", "schema", "schemaName"],
             fallback_idx=0
         )
+        names = df[col].tolist()
+        if current_schema in names:
+            value = current_schema
+        elif DEFAULT_ONBOARD_SCHEMA in names:
+            value = DEFAULT_ONBOARD_SCHEMA
+        else:
+            value = None
         return (
-            [{"label": r, "value": r} for r in df[col].tolist()],
-            "Select schema…"
+            [{"label": r, "value": r} for r in names],
+            "Select schema…",
+            value,
         )
     except Exception as e:
         logger.error(f"load_schemas failed: {e}")
-        return [], f"Error: {e}"
+        return [], f"Error: {e}", None
 
 
 # ── Table options ──────────────────────────────────────────────────────────
@@ -3526,10 +3655,28 @@ def load_date_columns(table, _reanalyse_clicks, catalog, schema, existing_analys
 
         if analysis_fqn == fqn and not force_reanalyse:
             analysis = existing_analysis or {}
+        elif force_reanalyse:
+            # slow path, only on the "Deep analyse (AI)" button: data profiling + LLM
+            analysis = analyze_date_columns(fqn=fqn, reanalyse=True)
         else:
-            analysis = analyze_date_columns(fqn=fqn, reanalyse=force_reanalyse)
+            analysis = _fast_date_analysis(fqn, table)
         analysis = dict(analysis or {})
         analysis["_reanalyse_clicks"] = curr_reanalyse_clicks
+
+        if analysis.get("fast"):
+            options = _fast_date_options(analysis)
+            selected = analysis.get("recommended_column") or _NO_DATE_COL_VALUE
+            has_candidates = bool(analysis.get("candidates"))
+            lag = int(analysis.get("suggested_validation_lag_days") or 1)
+            return (
+                options,
+                selected,
+                _fast_date_block(selected, analysis),
+                analysis,
+                {"display": "inline-block"},
+                {"display": "inline-block"} if has_candidates else {"display": "none"},
+                f"Suggested validation lag: {lag} days" if has_candidates else "",
+            )
 
         candidates = list(analysis.get("candidates", []))
         profiles = {str(p.get("name") or ""): p for p in (analysis.get("profiles") or [])}
@@ -3937,21 +4084,29 @@ def _profile_columns_for_rules(fqn: str, df_desc) -> dict:
 def _build_col_config_from_describe_df(df_desc, profiles: dict = None):
     profiles = profiles or {}
     col_config = {}
+    all_names = [
+        str(r.iloc[0]).strip() for _, r in df_desc.iterrows()
+        if str(r.iloc[0]).strip() and not str(r.iloc[0]).strip().startswith("#")
+    ]
     for _, row in df_desc.iterrows():
         cname = str(row.iloc[0]).strip()
         dtype = str(row.iloc[1]).strip() if len(df_desc.columns) > 1 else "STRING"
         if not cname or cname.startswith("#"):
             continue
 
+        warn_default, crit_default = default_thresholds(cname) or (5, 10)
         col_config[cname] = {
             "dtype": dtype,
             "nullable": True,
-            "enabled": _type_base(dtype) not in ("STRUCT", "ARRAY"),
+            # no applicable check (e.g. _rescued_data) -> starts switched off
+            "enabled": _type_base(dtype) not in ("STRUCT", "ARRAY")
+                       and enabled_by_default(cname, dtype, profiles.get(cname)),
             "is_complex": is_complex_dtype(dtype),
             "profile": profiles.get(cname),
             "checks": get_default_checks_for_dtype(dtype, cname, profiles.get(cname)),
-            "warn_threshold": 5,
-            "crit_threshold": 10,
+            "params": default_params(cname, all_names),
+            "warn_threshold": warn_default,
+            "crit_threshold": crit_default,
         }
 
         if _type_base(dtype) in ("STRUCT", "ARRAY"):

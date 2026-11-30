@@ -19,7 +19,10 @@ DATE_PROFILE = {"non_null": 1000, "distinct": 30, "date_parse_ratio": 0.99}
     "name,dtype,profile,kind",
     [
         ("_rescued_data", "STRING", None, r.KIND_SYSTEM),
-        ("__START_AT", "STRING", None, r.KIND_SYSTEM),
+        ("__START_AT", "STRING", None, r.KIND_SYSTEM_TS),
+        ("__END_AT", "STRING", None, r.KIND_SYSTEM_TS),
+        ("_commit_timestamp", "TIMESTAMP", None, r.KIND_SYSTEM_TS),
+        ("_change_type", "STRING", None, r.KIND_SYSTEM),
         ("_commit_version", "BIGINT", None, r.KIND_SYSTEM),
         ("id", "BIGINT", None, r.KIND_ID),
         ("placementId", "STRING", None, r.KIND_ID),
@@ -45,9 +48,35 @@ def test_classification(name, dtype, profile, kind):
     assert r.classify_column(name, dtype, profile) == kind
 
 
-def test_system_columns_offer_no_checks():
+def test_pure_system_columns_offer_no_checks():
     assert r.available_checks("_rescued_data", "STRING") == []
-    assert r.default_checks("__END_AT", "STRING") == []
+    assert r.available_checks("_change_type", "STRING") == []
+    assert r.default_checks("_commit_version", "BIGINT") == []
+    assert not r.enabled_by_default("_rescued_data", "STRING")
+
+
+def test_scd2_timestamps_get_integrity_checks():
+    assert r.available_checks("__START_AT", "STRING") == ["NULL_SPIKE", "DATE_VALIDITY"]
+    assert r.available_checks("__END_AT", "STRING") == ["DATE_VALIDITY", "CROSS_COLUMN_CONSISTENCY"]
+    assert r.available_checks("_commit_timestamp", "TIMESTAMP") == ["DATE_VALIDITY"]
+    assert r.default_checks("__END_AT", "STRING") == r.available_checks("__END_AT", "STRING")
+    assert r.enabled_by_default("__START_AT", "STRING")
+    # a nested field that merely contains the name is a normal column
+    assert r.classify_column("x.__start_at", "STRING") != r.KIND_SYSTEM_TS
+
+
+def test_scd2_defaults_are_zero_tolerance_with_prefilled_rule():
+    assert r.default_thresholds("__START_AT") == (0.0, 1.0)
+    assert r.default_thresholds("budget") is None
+    cols = ["id", "__START_AT", "__END_AT"]
+    assert r.default_params("__END_AT", cols) == {
+        "CROSS_COLUMN_CONSISTENCY": {"other_column": "__START_AT", "operator": ">="}}
+    assert r.default_params("__END_AT", ["id"]) == {}
+    assert r.default_params("id", cols) == {}
+    # the prefilled rule must itself pass validation
+    assert r.validate_check_params(
+        "CROSS_COLUMN_CONSISTENCY", r.default_params("__END_AT", cols)["CROSS_COLUMN_CONSISTENCY"],
+        own_column="__END_AT") is None
 
 
 def test_numeric_id_has_no_range_or_format():

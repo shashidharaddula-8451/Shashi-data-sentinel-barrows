@@ -31,6 +31,21 @@ Files changed:
   admin_ui/config/settings.py : legacy COLUMN_CHECKS_BY_TYPE marked (rules live in the new module).
   admin_ui/tests : test_column_check_rules.py (new), test_check_types.py updated.
 
+  admin_ui/components/date_column_rules.py : NEW. Instant Date Column suggestion from team
+                      rules (bronze campaign/placement -> __START_AT, bronze measurement -> date,
+                      silver/gold measurement -> measurement_date) or schema heuristics; one
+                      DESCRIBE, no data scan, no LLM. AI profiling is behind "Deep analyse (AI)".
+  admin_ui/pages/onboarding.py (step 1) : starting values for catalog, schema, layer, ingestion
+                      type, frequency (env: DS_DEFAULT_CATALOG/SCHEMA/LAYER/INGESTION/FREQUENCY);
+                      owner email from the signed-in user (X-Forwarded-Email) or
+                      DS_DEFAULT_OWNER_EMAIL. Suggestion box lists date-like columns; any column
+                      can be picked.
+  column checks on SCD2 timestamps: __START_AT (NULL_SPIKE + DATE_VALIDITY), __END_AT
+                      (DATE_VALIDITY + CROSS_COLUMN __END_AT >= __START_AT, prefilled),
+                      _commit_timestamp (DATE_VALIDITY); zero-tolerance 0/1 thresholds; columns
+                      with no applicable check (_rescued_data ...) start switched off.
+  02_validation_agent : a threshold of 0 now means zero tolerance for the new column checks.
+
 No table/DDL changes (uses existing custom_parameters column; per-value baseline rows).
 
 Open items:

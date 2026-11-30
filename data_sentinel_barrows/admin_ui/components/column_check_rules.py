@@ -30,6 +30,7 @@ import json
 import re
 
 KIND_SYSTEM = "SYSTEM"
+KIND_SYSTEM_TS = "SYSTEM_TS"   # SCD2 / CDC timestamps that do deserve integrity checks
 KIND_ID = "ID"
 KIND_DATE = "DATE"
 KIND_DATE_STRING = "DATE_STRING"
@@ -45,6 +46,16 @@ SYSTEM_COLUMNS = {
     "_rescued_data", "__start_at", "__end_at",
     "_change_type", "_commit_version", "_commit_timestamp",
 }
+
+# Of the system columns, these timestamps carry meaning worth checking (valid dates,
+# never-null arrival time, end >= start). Everything else in SYSTEM_COLUMNS gets no checks.
+SYSTEM_TS_CHECKS = {
+    "__start_at": ["NULL_SPIKE", "DATE_VALIDITY"],
+    "__end_at": ["DATE_VALIDITY", "CROSS_COLUMN_CONSISTENCY"],
+    "_commit_timestamp": ["DATE_VALIDITY"],
+}
+# Zero tolerance by default: any bad value warns, 1% or more is critical.
+SYSTEM_TS_THRESHOLDS = (0.0, 1.0)
 
 ID_NAME_REGEX = r"^(id)$|(Id|_id|_ID|_key|_KEY)$"
 DATE_NAME_REGEX = (
@@ -167,6 +178,8 @@ def classify_column(column_name: str, dtype: str, profile: dict = None) -> str:
     profile = profile or {}
 
     if is_system_column(column_name) and "." not in (column_name or ""):
+        if (column_name or "").strip().lower() in SYSTEM_TS_CHECKS:
+            return KIND_SYSTEM_TS
         return KIND_SYSTEM
     if base in COMPLEX_BASES:
         return KIND_COMPLEX
@@ -204,6 +217,8 @@ def classify_column(column_name: str, dtype: str, profile: dict = None) -> str:
 def available_checks(column_name: str, dtype: str, profile: dict = None) -> list:
     """Checks that apply to this column (nothing here is 'coming soon')."""
     kind = classify_column(column_name, dtype, profile)
+    if kind == KIND_SYSTEM_TS:
+        return list(SYSTEM_TS_CHECKS[(column_name or "").strip().lower()])
     checks = list(_BASE_CHECKS.get(kind, ["NULL_SPIKE"]))
 
     base = _base_type(dtype)
@@ -220,6 +235,8 @@ def available_checks(column_name: str, dtype: str, profile: dict = None) -> list
 
 def default_checks(column_name: str, dtype: str, profile: dict = None) -> list:
     kind = classify_column(column_name, dtype, profile)
+    if kind == KIND_SYSTEM_TS:
+        return list(SYSTEM_TS_CHECKS[(column_name or "").strip().lower()])
     allowed = set(available_checks(column_name, dtype, profile))
     return [c for c in _DEFAULT_CHECKS.get(kind, ["NULL_SPIKE"]) if c in allowed]
 
@@ -343,3 +360,26 @@ def params_from_json(raw) -> dict:
         return value if isinstance(value, dict) else {}
     except (TypeError, ValueError):
         return {}
+
+
+# ── Column defaults that depend on the column itself ───────────────────────
+
+def default_thresholds(column_name: str):
+    """(warn, crit) a column starts with; None means use the wizard default."""
+    if (column_name or "").strip().lower() in SYSTEM_TS_CHECKS:
+        return SYSTEM_TS_THRESHOLDS
+    return None
+
+
+def default_params(column_name: str, all_column_names) -> dict:
+    """Pre-filled check settings, e.g. __END_AT must not be before __START_AT."""
+    if (column_name or "").strip().lower() == "__end_at":
+        for name in all_column_names or []:
+            if str(name).lower() == "__start_at":
+                return {"CROSS_COLUMN_CONSISTENCY": {"other_column": str(name), "operator": ">="}}
+    return {}
+
+
+def enabled_by_default(column_name: str, dtype: str, profile: dict = None) -> bool:
+    """Columns with no applicable check start switched off (nothing to configure)."""
+    return bool(available_checks(column_name, dtype, profile))
