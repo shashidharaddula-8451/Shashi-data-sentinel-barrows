@@ -119,6 +119,9 @@ MUTED_STYLE = {
     "fontSize": "12px",
 }
 
+# Secondary lines INSIDE a coloured alert: inherit the alert's text colour (grey on green is unreadable).
+_ALERT_SUBTEXT = {"fontSize": "12px", "opacity": 0.85}
+
 STEPS = [
     {"num": 1, "label": "Table Details"},
     {"num": 2, "label": "Column Config"},
@@ -852,13 +855,25 @@ def build_step1(prefill: dict = None, locked: bool = False) -> html.Div:
     date_options = (
         [_NO_DATE_COL_OPTION] if locked and date_col_value == _NO_DATE_COL_VALUE else _one(date_col_value)
     )
-    edit_banner = dbc.Alert(
-        [html.Strong(f"Editing {p.get('catalog')}.{p.get('schema')}.{p.get('table_name')}"),
-         html.Div("Catalog, schema and table name are locked. Everything else can be changed. "
-                  "Saving replaces the current setup; the previous one is kept as inactive rows.",
-                  style={"fontSize": "13px"})],
-        color="info", className="mb-3",
-    ) if locked else html.Div()
+    def _lbl(text):
+        return html.Label(f"🔒 {text}" if locked else text, style=LABEL_STYLE,
+                          title="Locked while editing" if locked else None)
+
+    registered = " · ".join(x for x in (
+        f"Registered {p.get('registered_at')}" if p.get("registered_at") else "",
+        f"by {p.get('registered_by')}" if p.get("registered_by") else "") if x)
+    edit_banner = html.Div([
+        html.Div([html.Span("🔒 ", style={"marginRight": "4px"}),
+                  html.Strong(f"Editing {p.get('catalog')}.{p.get('schema')}.{p.get('table_name')}")],
+                 style={"color": TEXT_HEADING, "fontSize": "15px"}),
+        html.Div("Catalog, schema and table name are locked. Everything else can be changed. "
+                 "Saving replaces the current setup; the previous one is kept as inactive rows.",
+                 style={"color": TEXT_PRIMARY, "fontSize": "13px", "marginTop": "4px"}),
+        html.Div(registered, style=MUTED_STYLE) if registered else html.Div(),
+    ], style={
+        "backgroundColor": "#1f2a3a", "borderLeft": "4px solid #4a9edd",
+        "borderRadius": "6px", "padding": "12px 16px", "marginBottom": "16px",
+    }) if locked else html.Div()
     return html.Div([
         html.Div([
             html.H4(
@@ -878,7 +893,7 @@ def build_step1(prefill: dict = None, locked: bool = False) -> html.Div:
         html.Div([
             dbc.Row([
                 dbc.Col([
-                    html.Label("Catalog", style=LABEL_STYLE),
+                    _lbl("Catalog"),
                     dcc.Dropdown(
                         id          = "ob-catalog",
                         options     = _one(p.get("catalog")),
@@ -886,11 +901,11 @@ def build_step1(prefill: dict = None, locked: bool = False) -> html.Div:
                         value       = p.get("catalog") or DEFAULT_ONBOARD_CATALOG,
                         clearable   = False,
                         disabled    = locked,
-                        className   = "ob-dropdown",
+                        className   = "ob-dropdown ob-locked" if locked else "ob-dropdown",
                     ),
                 ], md=6),
                 dbc.Col([
-                    html.Label("Schema", style=LABEL_STYLE),
+                    _lbl("Schema"),
                     dcc.Dropdown(
                         id          = "ob-schema",
                         options     = _one(p.get("schema")),
@@ -898,14 +913,14 @@ def build_step1(prefill: dict = None, locked: bool = False) -> html.Div:
                         value       = p.get("schema") or DEFAULT_ONBOARD_SCHEMA,
                         clearable   = False,
                         disabled    = locked,
-                        className   = "ob-dropdown",
+                        className   = "ob-dropdown ob-locked" if locked else "ob-dropdown",
                     ),
                 ], md=6),
             ], className="mb-3"),
 
             dbc.Row([
                 dbc.Col([
-                    html.Label("Table", style=LABEL_STYLE),
+                    _lbl("Table"),
                     dcc.Dropdown(
                         id          = "ob-table",
                         options     = _one(p.get("table_name")),
@@ -913,7 +928,7 @@ def build_step1(prefill: dict = None, locked: bool = False) -> html.Div:
                         value       = p.get("table_name"),
                         clearable   = False,
                         disabled    = locked,
-                        className   = "ob-dropdown",
+                        className   = "ob-dropdown ob-locked" if locked else "ob-dropdown",
                     ),
                 ], md=12),
             ], className="mb-3"),
@@ -980,9 +995,8 @@ def build_step1(prefill: dict = None, locked: bool = False) -> html.Div:
                         className   = "ob-dropdown",
                     ),
                     html.Small(
-                        "Pick the column that says which rows belong to each day. Only date-like "
-                        "columns are listed; the suggestion comes from team rules and the schema, "
-                        "and the box below shows how well the chosen column splits the data into days.",
+                        "The column that splits the data into days. A suggestion is pre-selected; "
+                        "the box below shows how well the chosen column works.",
                         style=MUTED_STYLE
                     ),
                     dcc.Loading(
@@ -992,6 +1006,8 @@ def build_step1(prefill: dict = None, locked: bool = False) -> html.Div:
                 ], md=6),
                 dbc.Col([
                     html.Label("Owner Email", style=LABEL_STYLE),
+                    html.Small("Receives the failure emails of this table's jobs.",
+                               style={**MUTED_STYLE, "display": "block", "marginBottom": "6px"}),
                     dbc.Input(
                         id          = "ob-owner",
                         placeholder = "e.g. name@company.com",
@@ -3829,13 +3845,13 @@ def show_date_justification(selected, analysis):
 
     lines = [html.Div(verdict["detail"], style={"fontSize": "13px"})]
     if verdict["range"]:
-        lines.append(html.Div(verdict["range"], style=MUTED_STYLE))
+        lines.append(html.Div(verdict["range"], style=_ALERT_SUBTEXT))
     if current_only:
-        lines.append(html.Div("Counted on current versions only (__END_AT IS NULL).", style=MUTED_STYLE))
+        lines.append(html.Div("Counted on current versions only (__END_AT IS NULL).", style=_ALERT_SUBTEXT))
     if selected == rec and source == "rule":
-        lines.append(html.Div(f"Suggested by team rule: {reason}", style=MUTED_STYLE))
+        lines.append(html.Div(f"Suggested by team rule: {reason}", style=_ALERT_SUBTEXT))
     elif rec and selected != rec:
-        lines.append(html.Div(f"Suggested instead: {rec}.", style=MUTED_STYLE))
+        lines.append(html.Div(f"Suggested instead: {rec}.", style=_ALERT_SUBTEXT))
     if verdict["warnings"]:
         lines.append(html.Ul([html.Li(w) for w in verdict["warnings"]], className="mt-2 mb-0"))
     icon = "✓ " if verdict["ok"] else "⚠ "
@@ -4921,6 +4937,8 @@ def _load_modify_state(fqn: str, table_meta: dict = None):
         out_table_meta["ingestion_frequency"] = str(r0.get("ingestion_frequency") or out_table_meta.get("ingestion_frequency", "DAILY"))
         biz_col = str(r0.get("business_date_column") or "").strip()
         out_table_meta["date_column"] = biz_col if biz_col else _NO_DATE_COL_VALUE
+        out_table_meta["registered_at"] = str(r0.get("registered_timestamp") or "")[:16]
+        out_table_meta["registered_by"] = str(r0.get("registered_by") or "")
 
     return out_table_meta, col_config, table_checks, baseline
 

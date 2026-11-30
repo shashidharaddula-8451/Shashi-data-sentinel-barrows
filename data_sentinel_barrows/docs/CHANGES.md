@@ -79,6 +79,12 @@ Files changed:
                       active one) with Previous Mean and % Change against the previous version
                       (new / same for schema, allowed-value and format rows). No table or notebook change.
 
+  Edit-mode step 1 polish (onboarding.py, assets/custom.css): only catalog, schema and table are locked
+                      and they now LOOK locked (padlock label, dashed dark field, no arrow, tooltip);
+                      layer, ingestion type, frequency, date column and owner stay normal and editable.
+                      New edit banner (table name, registered when/by). Fixed unreadable grey text inside
+                      the green date-column box. Shorter helper texts; owner field explains its purpose.
+
 No table/DDL changes (uses existing custom_parameters column; per-value baseline rows).
 
 Open items:

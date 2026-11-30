@@ -1006,3 +1006,19 @@ a:hover .lineage-card {
     padding: 16px;
 }
 
+/* ── Edit mode: catalog / schema / table are locked and must look locked ── */
+.ob-dropdown.ob-locked .Select-control,
+.ob-dropdown.ob-locked .Select-control.is-disabled {
+    background-color: #1b1c20 !important;
+    border: 1px dashed #4a4d55 !important;
+    cursor: not-allowed !important;
+    opacity: 1 !important;
+}
+.ob-dropdown.ob-locked .Select-value-label,
+.ob-dropdown.ob-locked .Select-placeholder {
+    color: #aeb0b8 !important;
+}
+.ob-dropdown.ob-locked .Select-arrow-zone,
+.ob-dropdown.ob-locked .Select-clear-zone {
+    display: none !important;
+}

@@ -386,8 +386,13 @@ def test_edit_mode_locks_only_catalog_schema_and_table():
     assert _find(locked, "ob-ingestion-type")["value"] == "API"          # registered values, not defaults
     assert _find(locked, "ob-frequency")["value"] == "HOURLY"
     assert _find(locked, "ob-date-col")["value"] == "start"
+    for cid in ("ob-catalog", "ob-schema", "ob-table"):          # locked fields must LOOK locked
+        assert "ob-locked" in _find(locked, cid)["className"], cid
+    for cid in ("ob-layer", "ob-ingestion-type", "ob-frequency", "ob-date-col"):
+        assert "ob-locked" not in _find(locked, cid)["className"], cid
     normal = onboarding.build_step1()
     assert not _find(normal, "ob-catalog").get("disabled") and not _find(normal, "ob-table").get("disabled")
+    assert "ob-locked" not in _find(normal, "ob-catalog")["className"]
 
 
 def test_wizard_opens_step1_locked_only_in_edit_mode():
@@ -568,3 +573,44 @@ def test_compare_shows_percent_change_new_and_same_rows(baselines_page):
     assert all(r["change"] == "—" for r in first)                   # first version: nothing to compare with
     zero_prev = cmp([_metric("a", "NULL_SPIKE", "null_rate", 0.2)], [_metric("a", "NULL_SPIKE", "null_rate", 0.0)])[0]
     assert zero_prev[0]["change"] == "n/a (was 0)"
+
+
+def _all_text(node):
+    import json
+    return json.dumps(node, default=str)
+
+
+def test_edit_banner_shows_who_registered_the_table_and_when():
+    meta = dict(EDIT_META, registered_at="2026-11-30 17:47", registered_by="onboarding_wizard")
+    text = _all_text(onboarding.build_step1(meta, locked=True))
+    assert "Registered 2026-11-30 17:47" in text and "by onboarding_wizard" in text
+    assert "locked" in text.lower()
+    assert "Editing" not in _all_text(onboarding.build_step1())          # normal onboarding has no banner
+
+
+def _styles(node, found=None):
+    found = [] if found is None else found
+    if isinstance(node, dict):
+        kw = node.get("kwargs")
+        if isinstance(kw, dict) and isinstance(kw.get("style"), dict):
+            found.append(kw["style"])
+        for value in node.values():
+            _styles(value, found)
+    elif isinstance(node, (list, tuple)):
+        for value in node:
+            _styles(value, found)
+    return found
+
+
+def test_text_inside_the_green_date_box_is_readable(monkeypatch):
+    stats = {"total_rows": 3536, "valid_dates": 3536, "days": 134,
+             "first_day": "2026-06-28", "last_day": "2026-11-30"}
+    monkeypatch.setattr(onboarding, "_date_column_stats", lambda *a, **k: stats)
+    analysis = {"fqn": "c.s.t", "recommended_column": "__START_AT", "recommended_source": "rule",
+                "explanation": "Team rule: campaign and placement tables are versioned.",
+                "candidates": [{"name": "__START_AT", "dtype": "string", "why": ""}], "is_scd2": True}
+    alert = onboarding.show_date_justification("__START_AT", analysis)
+    text = _all_text(alert)
+    assert "134 different days" in text and "Suggested by team rule" in text and "Dates run from" in text
+    # grey (muted) text on the green alert was unreadable: no inner line may use the muted colour
+    assert not [st for st in _styles(alert) if st.get("color") == onboarding.TEXT_MUTED]
