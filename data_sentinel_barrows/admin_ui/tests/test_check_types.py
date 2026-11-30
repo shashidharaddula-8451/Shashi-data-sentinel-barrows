@@ -614,3 +614,151 @@ def test_text_inside_the_green_date_box_is_readable(monkeypatch):
     assert "134 different days" in text and "Suggested by team rule" in text and "Dates run from" in text
     # grey (muted) text on the green alert was unreadable: no inner line may use the muted colour
     assert not [st for st in _styles(alert) if st.get("color") == onboarding.TEXT_MUTED]
+
+
+# ── Modify flow: every edit recomputes the baseline and updates both jobs ──
+
+MOD_BASELINE = {"is_modify_flow": True, "recompute": True, "recompute_checked": ["recompute"]}
+MOD_TBL = {"VOLUME_ANOMALY": {"enabled": True}, "SCHEMA_DRIFT": {"enabled": False}}
+MOD_COLS = {"reach": {"enabled": True, "checks": ["NULL_SPIKE"]}}
+
+
+def _step3(baseline):
+    out = onboarding.next_step3(
+        1, [True, False], [{"index": "VOLUME_ANOMALY"}, {"index": "SCHEMA_DRIFT"}], [20, None], [50, None],
+        MOD_COLS, baseline)
+    return out[2]
+
+
+def _step4(prior, mode=None, lag=1, start="2026-10-01", end="2026-11-01", options=()):
+    mode = mode or onboarding.BASELINE_MODE_CUSTOM
+    return onboarding.next_step4(1, mode, lag, 1, start, end, list(options), prior)[1]
+
+
+def test_any_edit_recomputes_the_baseline_even_if_only_a_threshold_changed():
+    assert _step3(dict(MOD_BASELINE, recompute=False))["recompute"] is True
+    default_window = _step4(dict(MOD_BASELINE, recompute=False), mode=onboarding.BASELINE_MODE_LAST30)
+    custom_window = _step4(dict(MOD_BASELINE, recompute=False), start="2026-10-16", end="2026-11-15")
+    for result in (default_window, custom_window):
+        assert result["recompute"] is True and result["recompute_checked"] == ["recompute"]
+        assert result["is_modify_flow"] is True
+    assert (custom_window["window_start"], custom_window["window_end"]) == ("2026-10-16", "2026-11-15")
+    assert default_window["baseline_mode"] == onboarding.BASELINE_MODE_LAST30
+
+
+def test_new_onboarding_still_follows_its_own_option():
+    assert _step4({}, options=["recompute"])["recompute"] is True
+    assert _step4({}, options=[])["recompute"] is False
+    assert _step4({}, options=["recompute"])["is_modify_flow"] is False
+
+
+def test_step4_tells_the_user_the_baseline_will_be_recomputed_when_editing():
+    edit = _all_text(onboarding.build_step4(dict(MOD_BASELINE, window_start="2026-10-01", window_end="2026-11-01")))
+    assert "The baseline will be recomputed." in edit and "last 30 complete days" in edit
+    assert _find(onboarding.build_step4(MOD_BASELINE), "ob-baseline-options-visible")["options"][0]["disabled"] is True
+    new = _all_text(onboarding.build_step4({}))
+    assert "The baseline will be recomputed." not in new and "always triggered for new onboarding" in new
+
+
+def test_review_texts_for_recompute_and_thresholds():
+    assert onboarding._recompute_summary({"is_modify_flow": True}, True).startswith("Yes: the table is being edited")
+    assert onboarding._recompute_summary({}, True) == "Yes"
+    assert onboarding._recompute_summary({}, False) == "No"
+    assert onboarding._fmt_threshold(5, "PARTITION_FRESHNESS") == "5 days"
+    assert onboarding._fmt_threshold(1.0, "PARTITION_FRESHNESS") == "1 day"
+    assert onboarding._fmt_threshold(20, "VOLUME_ANOMALY") == "20%"
+    assert onboarding._fmt_threshold(None, "VOLUME_ANOMALY") == "—"
+
+
+def test_review_says_whether_a_job_is_created_or_updated(fake_jobs):
+    meta = {"catalog": "c", "schema": "s", "table_name": "t", "fqn": "c.s.t"}
+    baseline = {"validation_schedule": {"enabled": True, "frequency": "DAILY", "hour": 15, "minute": 0,
+                                        "timezone": "UTC", "paused": False, "cron": "0 0 15 * * ?"}}
+    assert onboarding._job_review_line(meta, baseline, "validation").endswith("will create a new job")
+    onboarding._upsert_table_job(dict(meta, owner_email=""), "validation", baseline["validation_schedule"])
+    assert "will update the existing job (id" in onboarding._job_review_line(meta, baseline, "validation")
+    off = {"validation_schedule": {"enabled": False}}
+    assert onboarding._job_review_line(meta, off, "validation").startswith("Not scheduled")
+
+
+@pytest.fixture
+def save_flow(monkeypatch):
+    """run_onboarding with the registry write and the Databricks calls faked; records the order."""
+    calls = []
+    monkeypatch.setattr(onboarding, "_run_onboarding", lambda *a, **k: {"all_ok": True})
+
+    def upsert(table_meta, kind, schedule):
+        calls.append(("upsert", kind))
+        return {"ok": True, "kind": kind, "action": "updated", "job_id": 500 if kind == "baseline" else 600,
+                "name": f"t - {kind}", "cron": schedule.get("cron"), "timezone": "UTC", "paused": False}
+
+    def trigger(table_meta, baseline, job_id=None):
+        calls.append(("run_baseline", job_id, baseline.get("window_start"), baseline.get("window_end"),
+                      baseline.get("baseline_mode")))
+        return {"ok": True, "run_id": 9, "run_url": "u", "job_parameters": {}}
+
+    monkeypatch.setattr(onboarding, "_upsert_table_job", upsert)
+    monkeypatch.setattr(onboarding, "_trigger_agent1_baseline_job", trigger)
+    monkeypatch.setattr(onboarding, "_persist_last_baseline_run_id", lambda *a, **k: None)
+    return calls
+
+
+SAVE_META = {"catalog": "c", "schema": "s", "table_name": "t", "fqn": "c.s.t"}
+SCHEDULES = {"validation_schedule": {"enabled": True, "cron": "0 0 15 * * ?"},
+             "baseline_schedule": {"enabled": True, "cron": "0 0 2 1,15 * ?"}}
+
+
+def _save(baseline, sid):
+    return onboarding.run_onboarding({"pending": True, "submission_id": sid}, SAVE_META, {}, {}, baseline)
+
+
+def test_saving_an_edit_updates_the_baseline_job_runs_it_with_the_chosen_window_then_updates_validation(save_flow):
+    baseline = dict(SCHEDULES, is_modify_flow=True, recompute=True, baseline_mode="CUSTOM_DATES",
+                    window_start="2026-10-16", window_end="2026-11-15")
+    _, st, _, _ = _save(baseline, "edit-1")
+    assert save_flow == [("upsert", "baseline"),
+                         ("run_baseline", 500, "2026-10-16", "2026-11-15", "CUSTOM_DATES"),
+                         ("upsert", "validation")]
+    assert st["baseline_job_id"] == 500 and st["baseline_run_id"] == 9 and st["is_edit"] is True
+    assert st["baseline_job"]["action"] == "updated" and st["validation_job"]["action"] == "updated"
+    body = _all_text(onboarding._render_baseline_modal_status(st))
+    assert "Baseline recomputed because the table was edited." in body
+    assert "Baseline job updated" in body and "Validation job updated" in body
+
+
+def test_saving_an_edit_with_the_default_window_runs_the_baseline_too(save_flow):
+    baseline = dict(SCHEDULES, is_modify_flow=True, recompute=True, baseline_mode="LAST_30_COMPLETE_DAYS",
+                    window_start="2026-11-01", window_end="2026-11-30")
+    _, st, _, _ = _save(baseline, "edit-2")
+    assert ("run_baseline", 500, "2026-11-01", "2026-11-30", "LAST_30_COMPLETE_DAYS") in save_flow
+    assert st["baseline_run_id"] == 9
+
+
+def test_saving_without_a_schedule_step_still_recomputes_and_reports_the_jobs_unchanged(save_flow):
+    _, st, _, _ = _save({"is_modify_flow": True, "recompute": True, "window_start": "a", "window_end": "b"}, "edit-3")
+    assert [c[0] for c in save_flow] == ["run_baseline"] and save_flow[0][1] is None    # shared job as fallback
+    assert st["baseline_job"]["action"] == "unchanged" and st["validation_job"]["action"] == "unchanged"
+
+
+def test_a_failed_registry_save_touches_no_jobs_and_runs_no_baseline(save_flow, monkeypatch):
+    monkeypatch.setattr(onboarding, "_run_onboarding", lambda *a, **k: {"all_ok": False})
+    _, st, _, _ = _save(dict(SCHEDULES, is_modify_flow=True, recompute=True), "edit-4")
+    assert save_flow == [] and "validation_job" not in st and "baseline_job" not in st
+
+
+def test_an_edit_records_who_made_it():
+    assert onboarding._change_reason("me@x.com") == "modify by me@x.com"
+    assert onboarding._change_reason("") == "modify" and onboarding._change_reason(None) == "modify"
+    assert onboarding._change_reason("a@x.com'; DROP TABLE t; --") == "modify by a@x.com DROP TABLE t --"
+    assert len(onboarding._change_reason("x" * 500)) <= len("modify by ") + 120
+
+
+def test_the_editor_is_captured_at_click_time_and_reaches_the_save(monkeypatch, save_flow):
+    monkeypatch.setattr(onboarding, "_default_owner_email", lambda: "me@x.com")
+    pending = onboarding.open_exec_modal(1, {"table_name": "t", "fqn": "c.s.t"})[2]
+    assert pending["pending"] is True and pending["editor"] == "me@x.com"
+    seen = {}
+    monkeypatch.setattr(onboarding, "_run_onboarding", lambda *a, **k: seen.update(k) or {"all_ok": True})
+    onboarding.run_onboarding(dict(pending, submission_id="editor-1"), SAVE_META, {}, {},
+                              dict(SCHEDULES, is_modify_flow=True, recompute=True))
+    assert seen["editor"] == "me@x.com"

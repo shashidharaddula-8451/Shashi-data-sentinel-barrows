@@ -76,3 +76,9 @@ def test_hidden_validations_really_have_no_logic():
     # if logic is added for a hidden check, remove it from HIDDEN_VALIDATIONS
     for check in settings.HIDDEN_VALIDATIONS:
         assert not _validated(check), f"{check} now has logic - unhide it in config/settings.py"
+
+
+def test_baseline_job_fails_when_no_baseline_was_produced():
+    # a green job with 0 records would leave validation on a stale baseline unnoticed
+    assert "Baseline computation incomplete" in BASELINE
+    assert "tables_failed > 0" in BASELINE and "records_written == 0" in BASELINE

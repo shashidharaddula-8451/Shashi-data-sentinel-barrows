@@ -1775,9 +1775,17 @@ def build_step4(prefill: dict = None) -> html.Div:
 
             html.Div([
                 html.Label("Options", style=LABEL_STYLE),
+                (dbc.Alert(
+                    [html.Strong("The baseline will be recomputed. "),
+                     "Any change to a table can affect its active baseline, so saving runs the baseline job "
+                     "with the window above: the default (last 30 complete days) or the custom dates you chose. "
+                     "A new baseline version is created; the previous one stays in the history."],
+                    color="info", className="mb-2",
+                 ) if is_modify_flow else html.Div()),
                 dbc.Checklist(
                     id="ob-baseline-options-visible",
-                    options=[{"label": "Recompute baseline with the new configuration", "value": "recompute"}],
+                    options=[{"label": "Recompute baseline with the new configuration", "value": "recompute",
+                              "disabled": bool(is_modify_flow)}],
                     value=recompute,
                     style={
                         "color": TEXT_PRIMARY,
@@ -2202,13 +2210,13 @@ def build_step6(
                         ),
                         dbc.Col([
                             html.Small(
-                                f"{table_checks.get(chk['id'],{}).get('warn','—')}{_table_check_unit(chk['id'])}",
+                                _fmt_threshold(table_checks.get(chk['id'], {}).get('warn'), chk['id']),
                                 style={"color": "#ffa500", "fontWeight": "600"}
                             ) if chk["warn"] is not None else html.Small("—", style=MUTED_STYLE),
                         ], md=2),
                         dbc.Col([
                             html.Small(
-                                f"{table_checks.get(chk['id'],{}).get('crit','—')}{_table_check_unit(chk['id'])}",
+                                _fmt_threshold(table_checks.get(chk['id'], {}).get('crit'), chk['id']),
                                 style={"color": "#ff6b6b", "fontWeight": "600"}
                             ) if chk["warn"] is not None else html.Small("—", style=MUTED_STYLE),
                         ], md=2),
@@ -2240,9 +2248,9 @@ def build_step6(
             srow("Next refresh", f"{next_refresh} ({next_start} to {next_end})"),
             srow("First validation date", f"{first_validation_dt} (checks {bl_end})"),
             srow("Total Checks", f"{total_checks}"),
-            srow("Recompute",    "Yes" if recompute else "No"),
-            srow("Baseline job", _job_summary(table_meta, baseline, "baseline")),
-            srow("Validation job", _job_summary(table_meta, baseline, "validation")),
+            srow("Recompute",    _recompute_summary(baseline, recompute)),
+            srow("Baseline job", _job_review_line(table_meta, baseline, "baseline")),
+            srow("Validation job", _job_review_line(table_meta, baseline, "validation")),
             dbc.Alert(
                 f"⚠️ Only {days} days selected. "
                 f"Minimum {MIN_BASELINE_DAYS_RECOMMENDED} days recommended.",
@@ -2803,6 +2811,12 @@ def _render_baseline_modal_status(status: dict) -> html.Div:
         dbc.Alert("Registry saved ✓" if registry_ok else "Registry save failed.", color="success" if registry_ok else "danger", className="mb-2")
     ]
 
+    if st.get("is_edit") and (st.get("baseline_run_id") or st.get("baseline_error")):
+        rows.append(dbc.Alert("Baseline recomputed because the table was edited.",
+                              color="secondary", className="mb-2"))
+    if st.get("baseline_note"):
+        rows.append(dbc.Alert(st["baseline_note"], color="secondary", className="mb-2"))
+
     if run_id:
         status_text = f"Baseline job run {run_id}"
         if life_cycle:
@@ -2890,11 +2904,18 @@ def _trigger_agent1_baseline_job(table_meta: dict, baseline: dict, job_id=None) 
         "message": "Baseline recompute job queued.",
     }
 
+def _change_reason(editor: str) -> str:
+    """Stored in the registry on an edit: who changed the table (the row keeps its creator)."""
+    editor = _re.sub(r"[^A-Za-z0-9@._\- ]", "", str(editor or "")).strip()[:120]
+    return f"modify by {editor}" if editor else "modify"
+
+
 def _run_onboarding(
     table_meta  : dict,
     col_config  : dict,
     table_checks: dict,
     baseline    : dict,
+    editor      : str = "",
 ) -> dict:
     """
     Executes all onboarding steps and returns a structured
@@ -2972,6 +2993,7 @@ def _run_onboarding(
                 DEFAULT_VALIDATION_LAG_DAYS,
             ),
         }
+        table_params["change_reason"] = _change_reason(editor)
         table_params["bl_lag"] = table_params["baseline_lag_days"]
         table_params["val_lag"] = table_params["validation_lag_days"]
 
@@ -2992,7 +3014,7 @@ def _run_onboarding(
             if "validation_lag_days" in table_cols:
                 set_parts.append("validation_lag_days = :val_lag")
             if "change_reason" in table_cols:
-                set_parts.append("change_reason = 'modify'")
+                set_parts.append("change_reason = :change_reason")
 
             execute_write(
                 f"""
@@ -3425,7 +3447,9 @@ def open_exec_modal(n_clicks, table_meta):
                 "Registering columns",
                 "Configuring column validation rules",
                 "Configuring table-level checks",
-                "Triggering Agent1 baseline recompute (optional)",
+                "Creating or updating the baseline job (1st and 15th)",
+                "Recomputing the baseline",
+                "Creating or updating the validation job",
             ]
         ], style={"border"      : f"1px solid {BORDER_COLOR}",
                   "borderRadius": "8px",
@@ -3433,7 +3457,9 @@ def open_exec_modal(n_clicks, table_meta):
     ])
 
     submission_id = str(uuid.uuid4())
-    return True, pending_body, {"pending": True, "submission_id": submission_id}, True
+    # captured here (request context): the background save has no access to the request headers
+    return True, pending_body, {
+        "pending": True, "submission_id": submission_id, "editor": _default_owner_email()}, True
 
 @callback(
     Output("ob-exec-modal-body", "children", allow_duplicate=True),
@@ -3470,7 +3496,8 @@ def run_onboarding(
 
     # Run onboarding registry/config writes
     results = _run_onboarding(
-        table_meta, col_config, table_checks, baseline
+        table_meta, col_config, table_checks, baseline,
+        editor=str(status.get("editor") or ""),
     )
 
     ok = bool(results.get("all_ok", False))
@@ -3491,6 +3518,13 @@ def run_onboarding(
         if bl_info.get("ok") and bl_info.get("job_id"):
             bl_job_id = int(bl_info["job_id"])
             out_status["baseline_job_id"] = bl_job_id
+    elif ok:
+        out_status["baseline_job"] = {
+            "ok": True, "kind": "baseline", "action": "unchanged",
+            "name": _table_job_names(table_meta, "baseline")[0],
+            "message": "The schedule was not changed in this edit."}
+    if ok:
+        out_status["is_edit"] = bool((baseline or {}).get("is_modify_flow", False))
 
     should_queue_baseline = ok and baseline and (
         True if not bool((baseline or {}).get("is_modify_flow", False))
@@ -3518,9 +3552,16 @@ def run_onboarding(
                 "baseline_error": str(e),
                 "can_retry": True,
             })
+    elif ok:
+        out_status["baseline_note"] = "Baseline recompute was not requested."
     schedule = (baseline or {}).get("validation_schedule")
     if ok and schedule is not None:
         out_status["validation_job"] = _upsert_table_job(table_meta, "validation", schedule)
+    elif ok:
+        out_status["validation_job"] = {
+            "ok": True, "kind": "validation", "action": "unchanged",
+            "name": _table_job_names(table_meta, "validation")[0],
+            "message": "The schedule was not changed in this edit."}
     modal_body = _render_baseline_modal_status(out_status)
     return modal_body, out_status, (not out_status.get("baseline_run_active", False)), False
 
@@ -4562,14 +4603,8 @@ def next_step3(
 
     baseline_data = dict(baseline or {})
     if baseline_data.get("is_modify_flow"):
-        old_cols = baseline_data.get("_original_col_config") or {}
-        old_tbl = baseline_data.get("_original_table_checks") or {}
-        changed = (
-            json.dumps(old_cols, sort_keys=True, default=str) != json.dumps(col_config or {}, sort_keys=True, default=str)
-            or json.dumps(old_tbl, sort_keys=True, default=str) != json.dumps(new_tbl, sort_keys=True, default=str)
-        )
-        baseline_data["recompute"] = bool(changed)
-        baseline_data["recompute_checked"] = ["recompute"] if changed else []
+        baseline_data["recompute"] = True            # any edit can affect the active baseline
+        baseline_data["recompute_checked"] = ["recompute"]
 
     return 4, new_tbl, baseline_data, html.Div()
 
@@ -4612,17 +4647,22 @@ def next_step4(n_clicks, mode, bl_lag_days, val_lag_days, bl_start, bl_end, bl_o
     bl_start = str(start_dt)
     bl_end = str(end_dt)
 
+    prior = baseline_state or {}
+    is_modify = bool(prior.get("is_modify_flow", False))
+    # Editing a table always recomputes its baseline (default window or the custom dates chosen above).
+    recompute = is_modify or ("recompute" in (bl_options or []))
+
     new_bl = {
         "baseline_mode"    : mode,
         "baseline_lag_days" : baseline_lag_days,
         "validation_lag_days": validation_lag_days,
         "window_start"     : bl_start,
         "window_end"       : bl_end,
-        "recompute"        : "recompute" in (bl_options or []),
-        "recompute_checked": bl_options or [],
-        "is_modify_flow"   : bool((baseline_state or {}).get("is_modify_flow", False)),
-        "validation_schedule": (baseline_state or {}).get("validation_schedule"),
-        "baseline_schedule": (baseline_state or {}).get("baseline_schedule"),
+        "recompute"        : recompute,
+        "recompute_checked": ["recompute"] if recompute else [],
+        "is_modify_flow"   : is_modify,
+        "validation_schedule": prior.get("validation_schedule"),
+        "baseline_schedule": prior.get("baseline_schedule"),
     }
     return 5, new_bl, html.Div()
 
@@ -4747,6 +4787,38 @@ def handle_back(b2, b3, b4, b5, b6, b_ex):
 
 
 # ── Modify existing ────────────────────────────────────────────────────────
+
+def _recompute_summary(baseline: dict, recompute: bool) -> str:
+    if (baseline or {}).get("is_modify_flow"):
+        return "Yes: the table is being edited, so its baseline is recomputed with the window above"
+    return "Yes" if recompute else "No"
+
+
+def _fmt_threshold(value, chk_id: str) -> str:
+    """20 -> '20%', 1 -> '1 day', 5 -> '5 days'."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return "—"
+    unit = _table_check_unit(chk_id)
+    if unit == "days":
+        return f"{number:g} {'day' if number == 1 else 'days'}"
+    return f"{number:g}{unit}"
+
+
+def _job_review_line(table_meta: dict, baseline: dict, kind: str) -> str:
+    """Review-step text for a job, saying whether saving creates it or updates the existing one."""
+    line = _job_summary(table_meta, baseline, kind)
+    sched = (baseline or {}).get("baseline_schedule" if kind == "baseline" else "validation_schedule")
+    if not sched or not sched.get("enabled"):
+        return line
+    try:
+        existing, _ = _find_table_job(_workspace_client_pat(), table_meta, kind)
+    except Exception:
+        return line
+    return line + (f" — will update the existing job (id {existing.job_id})" if existing is not None
+                   else " — will create a new job")
+
 
 def _load_modify_state(fqn: str, table_meta: dict = None):
     """
@@ -4880,11 +4952,9 @@ def _load_modify_state(fqn: str, table_meta: dict = None):
         "validation_lag_days": DEFAULT_VALIDATION_LAG_DAYS,
         "window_start": str(m_start),
         "window_end": str(m_end),
-        "recompute": False,
-        "recompute_checked": [],
+        "recompute": True,                       # every edit recomputes the baseline
+        "recompute_checked": ["recompute"],
         "is_modify_flow": True,
-        "_original_col_config": col_config,
-        "_original_table_checks": table_checks,
     }
 
     if not df_table.empty:
@@ -4893,33 +4963,6 @@ def _load_modify_state(fqn: str, table_meta: dict = None):
             baseline["baseline_lag_days"] = _coerce_min_one_day(row.get("baseline_lag_days"), DEFAULT_BASELINE_LAG_DAYS)
         if "validation_lag_days" in df_table.columns and row.get("validation_lag_days") is not None:
             baseline["validation_lag_days"] = _coerce_min_one_day(row.get("validation_lag_days"), DEFAULT_VALIDATION_LAG_DAYS)
-
-    try:
-        df_latest_baseline = execute_query(
-            f"""
-            SELECT
-                baseline_version_id,
-                window_start,
-                window_end,
-                run_mode
-            FROM {PREFIX}uc1_baseline_metrics_b
-            WHERE fully_qualified_name = :fqn
-              AND baseline_version_id IS NOT NULL
-            ORDER BY effective_date DESC, computed_timestamp DESC
-            LIMIT 1
-            """,
-            {"fqn": fqn},
-        )
-        if not df_latest_baseline.empty:
-            b = df_latest_baseline.iloc[0]
-            ws = b.get("window_start")
-            we = b.get("window_end")
-            if ws and we:
-                baseline["baseline_mode"] = BASELINE_MODE_CUSTOM
-                baseline["window_start"] = str(ws)[:10]
-                baseline["window_end"] = str(we)[:10]
-    except Exception as e:
-        logger.warning(f"Baseline metadata prefill skipped for {fqn}: {e}")
 
     out_table_meta = dict(table_meta or {})
     parts = fqn.split(".")

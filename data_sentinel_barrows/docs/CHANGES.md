@@ -85,6 +85,23 @@ Files changed:
                       New edit banner (table name, registered when/by). Fixed unreadable grey text inside
                       the green date-column box. Shorter helper texts; owner field explains its purpose.
 
+  Modify flow = always recompute (onboarding.py, 01_baseline_computation): any edit to a registered
+                      table recomputes its baseline, because an edit can affect the active baseline. Step 4
+                      shows the window (default = last 30 complete days, or custom dates) and states that
+                      the baseline will be recomputed; the checkbox is locked on. Saving: registry ->
+                      update "<table> - baseline" job -> run it with the chosen window (creates a new
+                      baseline version, the previous one stays in the history) -> update "<table> -
+                      validation" job. The edit no longer pre-fills the old custom window. The save window
+                      lists the progress of both jobs and each job's outcome (created / updated / paused /
+                      unchanged); Review says whether each job will be created or updated and shows
+                      "5 days" instead of "5days". Impact-detection logic from the previous iteration
+                      was removed. The baseline notebook now FAILS the job when a table failed or no
+                      baseline rows were written, so a red/green job status is true (the wizard polls it).
+
+  Edit audit (onboarding.py): saving an edit records who made it in the registry's change_reason
+                      ("modify by <signed-in user>"); the editor is captured when Onboard is clicked
+                      because the background save has no request headers. registered_by keeps the creator.
+
 No table/DDL changes (uses existing custom_parameters column; per-value baseline rows).
 
 Open items:
