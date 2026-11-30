@@ -77,6 +77,14 @@ TABLE_LEVEL_VALIDATIONS = [
     "FILE_COMPLETENESS"
 ]
 
+# Validations that stay in the lists above but are NOT shown in the UI because the
+# Agent 1 notebooks have no logic for them yet. Remove a name from this set once
+# its logic exists in 01_baseline_computation / 02_validation_agent.
+HIDDEN_VALIDATIONS = {
+    "JOB_FAILURE",
+    "FILE_COMPLETENESS",
+}
+
 COLUMN_LEVEL_VALIDATIONS = [
     "NULL_SPIKE",
     "NUMERIC_RANGE",
@@ -89,6 +97,9 @@ COLUMN_LEVEL_VALIDATIONS = [
     "CARDINALITY_DRIFT"
 ]
 
+# LEGACY: the wizard no longer reads these maps for column-check availability.
+# Which checks apply to a column is decided by admin_ui/components/column_check_rules.py
+# (data type + column name + optional data profile). Kept for older imports only.
 COLUMN_CHECKS_BY_TYPE = {
     "STRING":    ["NULL_SPIKE", "FORMAT_PATTERN", "CATEGORICAL_DOMAIN", "CARDINALITY_DRIFT",
                   "DATE_VALIDITY", "REFERENTIAL_INTEGRITY", "CROSS_COLUMN_CONSISTENCY"],

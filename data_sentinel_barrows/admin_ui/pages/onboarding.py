@@ -18,6 +18,21 @@ from config.settings import (
     ID_NAME_REGEX,
 )
 from components.alerts import error_alert, warning_alert
+from components.column_check_rules import (
+    CHECK_LABELS as _RULE_CHECK_LABELS,
+    CHECK_HELP as _RULE_CHECK_HELP,
+    CROSS_OPERATORS,
+    CHECKS_WITH_PARAMS,
+    available_checks as _rule_available_checks,
+    default_checks as _rule_default_checks,
+    build_profile_sql,
+    parse_profile_row,
+    profile_candidates,
+    validate_check_params,
+    clean_check_params,
+    params_to_json,
+    params_from_json,
+)
 from components.date_column_advisor import (
     analyze_date_columns,
     profile_date_candidate as advisor_profile_date_candidate,
@@ -233,12 +248,8 @@ def _validate_table_check_thresholds(table_checks: dict) -> list:
             errors.append(f"{label}: warning ({warn:g}) must not be above critical ({crit:g}).")
     return errors
 
-COMING_SOON_CHECKS = {
-    "FORMAT_PATTERN",
-    "DISTRIBUTION_DRIFT",
-    "DATE_VALIDITY",
-    "REFERENTIAL_INTEGRITY",
-}
+# Every check the wizard offers is implemented in the Agent 1 notebooks.
+COMING_SOON_CHECKS = set()
 
 BASELINE_MODE_LAST30 = "LAST_30_COMPLETE_DAYS"
 BASELINE_MODE_CUSTOM = "CUSTOM_DATES"
@@ -351,36 +362,14 @@ def _window_validation(mode: str, lag_days: int, start_raw: str, end_raw: str):
     }
 
 
-def get_default_checks_for_dtype(dtype: str, column_name: str = None) -> list:
-    """Return the default-selected checks for a given data type."""
-    if is_complex_dtype(dtype):
-        defaults = list(COMPLEX_CHECK_DEFAULTS)
-    else:
-        dtype_upper = (dtype or "").upper().split("(")[0].strip()
-        defaults = COLUMN_CHECK_DEFAULTS.get(
-        dtype_upper, COLUMN_CHECK_DEFAULTS["DEFAULT"]
-        )
-
-    allowed = set(get_available_checks_for_dtype(dtype, column_name))
-    return [c for c in defaults if c in allowed]
+def get_default_checks_for_dtype(dtype: str, column_name: str = None, profile: dict = None) -> list:
+    """Default-selected checks for a column (rule based, see column_check_rules)."""
+    return _rule_default_checks(column_name or "", dtype, profile)
 
 
-def get_available_checks_for_dtype(dtype: str, column_name: str = None) -> list:
-    """Return the full list of available checks for a column type."""
-    if is_complex_dtype(dtype):
-        return list(COLUMN_CHECKS_BY_TYPE["COMPLEX"])
-
-    base = normalize_dtype(dtype)
-    family = TYPE_FAMILY.get(base, "DEFAULT")
-    allowed = list(COLUMN_CHECKS_BY_TYPE.get(
-        family,
-        COLUMN_CHECKS_BY_TYPE["DEFAULT"],
-    ))
-
-    if column_name and _re.search(ID_NAME_REGEX, _rule_name_segment(column_name)):
-        allowed = [c for c in ID_COLUMN_CHECKS if c in COLUMN_LEVEL_VALIDATIONS]
-
-    return list(allowed)
+def get_available_checks_for_dtype(dtype: str, column_name: str = None, profile: dict = None) -> list:
+    """Only the checks that make sense for this column's kind (type, name, profile)."""
+    return _rule_available_checks(column_name or "", dtype, profile)
 
 
 def normalize_dtype(dtype: str) -> str:
@@ -1214,16 +1203,7 @@ _STEP2_INPUT_STYLE = {
 }
 
 # Short, human labels for check chips (value stays the registry code)
-_CHECK_SHORT_LABELS = {
-    "NULL_SPIKE"              : "Null spike",
-    "NUMERIC_RANGE"           : "Range",
-    "DISTRIBUTION_DRIFT"      : "Distribution",
-    "FORMAT_PATTERN"          : "Format",
-    "CATEGORICAL_DOMAIN"      : "Domain",
-    "CARDINALITY_DRIFT"       : "Cardinality",
-    "CROSS_COLUMN_CONSISTENCY": "Cross-column",
-    "MALFORMED_RECORDS"       : "Malformed",
-}
+_CHECK_SHORT_LABELS = dict(_RULE_CHECK_LABELS, MALFORMED_RECORDS="Malformed")
 
 
 def _check_label(code: str) -> str:
@@ -1245,18 +1225,20 @@ def _lineage_label(path: str):
     ]
 
 
-def _step2_col_row(cname: str, dtype: str, existing: dict,
-                   id_prefix: str = "ob-col", n_children: int = 0,
-                   display_name=None, is_child: bool = False,
-                   id_extra: dict = None, depth: int = 0,
-                   type_label: str = None):
+def _step2_col_row_base(cname: str, dtype: str, existing: dict,
+                        id_prefix: str = "ob-col", n_children: int = 0,
+                        display_name=None, is_child: bool = False,
+                        id_extra: dict = None, depth: int = 0,
+                        type_label: str = None):
     norm_dt   = normalize_dtype(dtype)
     is_cplx   = is_complex_dtype(dtype)
-    available = get_available_checks_for_dtype(dtype, cname)
+    available = get_available_checks_for_dtype(dtype, cname, existing.get("profile"))
     # Complex parents with nested fields start OFF (collapsed)
     enabled   = existing.get("enabled", not bool(n_children))
     checks    = [
-        c for c in existing.get("checks", get_default_checks_for_dtype(dtype, cname))
+        c for c in existing.get(
+            "checks", get_default_checks_for_dtype(dtype, cname, existing.get("profile"))
+        )
         if _is_check_enabled_for_selection(c)
     ]
     extra     = id_extra or {}
@@ -1366,8 +1348,97 @@ def _step2_col_row(cname: str, dtype: str, existing: dict,
     )
 
 
+_PARAM_WRAP_STYLE = {
+    "display"        : "none",
+    "alignItems"     : "center",
+    "gap"            : "8px",
+    "flexWrap"       : "wrap",
+    "padding"        : "6px 4px 2px 44px",
+}
+
+
+def _param_wrap_style(show: bool) -> dict:
+    return {**_PARAM_WRAP_STYLE, "display": "flex" if show else "none"}
+
+
+def _param_wrap_styles(checks):
+    checks = checks or []
+    return (
+        _param_wrap_style("REFERENTIAL_INTEGRITY" in checks),
+        _param_wrap_style("CROSS_COLUMN_CONSISTENCY" in checks),
+    )
+
+
+def _step2_param_blocks(cname: str, existing: dict, id_prefix: str,
+                        id_extra: dict, peer_columns: list) -> list:
+    """Extra inputs for the checks that need them (hidden until the check is selected)."""
+    extra  = id_extra or {}
+    params = existing.get("params") or {}
+    ref    = params.get("REFERENTIAL_INTEGRITY") or {}
+    cross  = params.get("CROSS_COLUMN_CONSISTENCY") or {}
+    checks = existing.get("checks") or []
+
+    def pid(field):
+        return {"type": f"{id_prefix}-param", "index": cname, **extra, "field": field}
+
+    def wid(kind):
+        return {"type": f"{id_prefix}-{kind}", "index": cname, **extra}
+
+    label_style = {**MUTED_STYLE, "fontSize": "11px", "whiteSpace": "nowrap"}
+    small_input = {**_STEP2_INPUT_STYLE, "width": "230px", "height": "30px", "padding": "2px 8px"}
+    peers = [{"label": n, "value": n} for n in (peer_columns or []) if n != cname]
+
+    ref_block = html.Div([
+        html.Small("Referential integrity: values must exist in parent", style=label_style),
+        dbc.Input(id=pid("ref_table"), value=ref.get("ref_table"), type="text",
+                  placeholder="catalog.schema.parent_table", style=small_input),
+        dbc.Input(id=pid("ref_column"), value=ref.get("ref_column"), type="text",
+                  placeholder="parent key column (e.g. id)",
+                  style={**small_input, "width": "190px"}),
+    ], id=wid("refwrap"),
+       style=_param_wrap_style("REFERENTIAL_INTEGRITY" in checks))
+
+    cross_block = html.Div([
+        html.Small("Cross-column rule: this column must be", style=label_style),
+        dcc.Dropdown(id=pid("operator"), options=[{"label": o, "value": o} for o in CROSS_OPERATORS],
+                     value=cross.get("operator") or "<=", clearable=False,
+                     className="ob-dropdown", style={"width": "80px"}),
+        dcc.Dropdown(id=pid("other_column"), options=peers, value=cross.get("other_column"),
+                     placeholder="other column", clearable=True,
+                     className="ob-dropdown", style={"width": "260px"}),
+    ], id=wid("crosswrap"),
+       style=_param_wrap_style("CROSS_COLUMN_CONSISTENCY" in checks))
+
+    return [ref_block, cross_block]
+
+
+def _step2_col_row(cname: str, dtype: str, existing: dict,
+                   id_prefix: str = "ob-col", n_children: int = 0,
+                   display_name=None, is_child: bool = False,
+                   id_extra: dict = None, depth: int = 0,
+                   type_label: str = None, peer_columns: list = None):
+    row = _step2_col_row_base(
+        cname, dtype, existing, id_prefix=id_prefix, n_children=n_children,
+        display_name=display_name, is_child=is_child, id_extra=id_extra,
+        depth=depth, type_label=type_label,
+    )
+    if is_complex_dtype(dtype) or id_prefix == "ob-cplx":
+        return row
+    available = get_available_checks_for_dtype(dtype, cname, existing.get("profile"))
+    if not any(c in available for c in CHECKS_WITH_PARAMS):
+        return row
+    row.children = [row.children] + _step2_param_blocks(
+        cname, dict(existing, checks=[
+            c for c in existing.get("checks", get_default_checks_for_dtype(
+                dtype, cname, existing.get("profile"))) if c in available
+        ]),
+        id_prefix, id_extra, peer_columns,
+    )
+    return row
+
+
 def _step2_nested_panel(parent: str, parent_dtype: str, kids: list,
-                        p: dict, parent_on: bool):
+                        p: dict, parent_on: bool, peer_columns: list = None):
     """
     Nested fields of one complex column as a lineage tree that mirrors the
     Unity Catalog schema view:
@@ -1397,7 +1468,7 @@ def _step2_nested_panel(parent: str, parent_dtype: str, kids: list,
             k["name"], k["dtype"], p.get(k["name"], {}),
             id_prefix="ob-nest", display_name=_lineage_label(e["path"]),
             is_child=True, id_extra={"parent": parent},
-            type_label=e["dtype"],
+            type_label=e["dtype"], peer_columns=peer_columns,
         ))
 
     # Fields kept in the registry that are no longer in the table schema
@@ -1407,6 +1478,7 @@ def _step2_nested_panel(parent: str, parent_dtype: str, kids: list,
                 k["name"], k["dtype"], p.get(k["name"], {}),
                 id_prefix="ob-nest", display_name=_lineage_label(k["name"]),
                 is_child=True, id_extra={"parent": parent},
+                peer_columns=peer_columns,
             ))
 
     btn_style = {"fontSize": "11px", "padding": "2px 10px"}
@@ -1452,6 +1524,8 @@ def build_step2(columns: list, prefill_cols: dict = None) -> html.Div:
 
     complex_count = 0
     nested_count  = 0
+    # Columns a cross-column rule can point at (everything that isn't STRUCT/ARRAY/MAP)
+    peer_names = [c["name"] for c in columns if not is_complex_dtype(c["dtype"])]
 
     # Group nested leaf fields under their parent complex column
     children_by_parent = {}
@@ -1488,9 +1562,11 @@ def build_step2(columns: list, prefill_cols: dict = None) -> html.Div:
                 cname, dtype, existing,
                 id_prefix="ob-cplx", n_children=len(kids),
             ))
-            col_rows.append(_step2_nested_panel(cname, dtype, kids, p, parent_on))
+            col_rows.append(_step2_nested_panel(cname, dtype, kids, p, parent_on,
+                                                peer_columns=peer_names))
         else:
-            col_rows.append(_step2_col_row(cname, dtype, existing))
+            col_rows.append(_step2_col_row(cname, dtype, existing,
+                                           peer_columns=peer_names))
 
     return html.Div([
         html.Div([
@@ -2806,7 +2882,8 @@ def _run_onboarding(
             val_rows.append(f"""(
                 :column_validation_id_{i}, :fully_qualified_name, :column_name_{i},
                 :validation_name_{i}, true, :warning_threshold_{i},
-                :critical_threshold_{i}, 'PERCENT', current_timestamp(), 'onboarding_wizard'
+                :critical_threshold_{i}, 'PERCENT', :custom_parameters_{i},
+                current_timestamp(), 'onboarding_wizard'
             )""")
             val_params.update({
                 f"column_validation_id_{i}" : str(uuid.uuid4()),
@@ -2814,6 +2891,9 @@ def _run_onboarding(
                 f"validation_name_{i}"      : check_type,
                 f"warning_threshold_{i}"    : float(cfg.get("warn_threshold", 5)),
                 f"critical_threshold_{i}"   : float(cfg.get("crit_threshold", 10)),
+                f"custom_parameters_{i}"    : params_to_json(
+                    check_type, (cfg.get("params") or {}).get(check_type)
+                ),
             })
             i += 1
 
@@ -2830,6 +2910,7 @@ def _run_onboarding(
                     warning_threshold,
                     critical_threshold,
                     threshold_unit,
+                    custom_parameters,
                     created_timestamp,
                     created_by
                 ) VALUES {", ".join(val_rows)}
@@ -3823,7 +3904,38 @@ def sync_validation_lag_days(val):
 
 # ── Next 1 → 2 ────────────────────────────────────────────────────────────
 
-def _build_col_config_from_describe_df(df_desc):
+def _profile_columns_for_rules(fqn: str, df_desc) -> dict:
+    """
+    Best-effort data profile (one bounded sample query) used to tell categories
+    from free text and dates stored as strings. Returns {} on any problem; the
+    rules then fall back to data type + column name only.
+    """
+    try:
+        parts = [p for p in str(fqn).split(".")]
+        if len(parts) != 3:
+            return {}
+        quoted = ".".join("`" + p.replace("`", "``") + "`" for p in parts)
+        columns = []
+        for _, row in df_desc.iterrows():
+            name = str(row.iloc[0]).strip()
+            if not name or name.startswith("#"):
+                continue
+            dtype = str(row.iloc[1]).strip() if len(df_desc.columns) > 1 else "STRING"
+            columns.append({"name": name, "dtype": dtype})
+        sql, aliases = build_profile_sql(quoted, profile_candidates(columns))
+        if not sql:
+            return {}
+        df = execute_query(sql)
+        if df is None or len(df) == 0:
+            return {}
+        return parse_profile_row(df.iloc[0].to_dict(), aliases)
+    except Exception as e:
+        logger.warning(f"Column profiling skipped for {fqn}: {e}")
+        return {}
+
+
+def _build_col_config_from_describe_df(df_desc, profiles: dict = None):
+    profiles = profiles or {}
     col_config = {}
     for _, row in df_desc.iterrows():
         cname = str(row.iloc[0]).strip()
@@ -3836,7 +3948,8 @@ def _build_col_config_from_describe_df(df_desc):
             "nullable": True,
             "enabled": _type_base(dtype) not in ("STRUCT", "ARRAY"),
             "is_complex": is_complex_dtype(dtype),
-            "checks": get_default_checks_for_dtype(dtype, cname),
+            "profile": profiles.get(cname),
+            "checks": get_default_checks_for_dtype(dtype, cname, profiles.get(cname)),
             "warn_threshold": 5,
             "crit_threshold": 10,
         }
@@ -3973,7 +4086,8 @@ def next_step1(
             f"DESCRIBE TABLE {catalog}.{schema}.{table}"
         )
 
-        new_col_config = _build_col_config_from_describe_df(df_desc)
+        profiles = _profile_columns_for_rules(new_meta["fqn"], df_desc)
+        new_col_config = _build_col_config_from_describe_df(df_desc, profiles)
 
         return 2, new_meta, new_col_config, {}, html.Div()
 
@@ -4008,6 +4122,10 @@ def next_step1(
     State({"type": "ob-nest-checks",  "index": ALL, "parent": ALL}, "value"),
     State({"type": "ob-nest-warn",    "index": ALL, "parent": ALL}, "value"),
     State({"type": "ob-nest-crit",    "index": ALL, "parent": ALL}, "value"),
+    State({"type": "ob-col-param",    "index": ALL, "field": ALL}, "value"),
+    State({"type": "ob-col-param",    "index": ALL, "field": ALL}, "id"),
+    State({"type": "ob-nest-param",   "index": ALL, "parent": ALL, "field": ALL}, "value"),
+    State({"type": "ob-nest-param",   "index": ALL, "parent": ALL, "field": ALL}, "id"),
     State("ob-col-config",           "data"),
     prevent_initial_call=True,
 )
@@ -4016,6 +4134,7 @@ def next_step2(
     col_en_vals, col_en_ids, col_ch_vals, col_warn_vals, col_crit_vals,
     cx_en_vals, cx_en_ids, cx_ch_vals, cx_warn_vals, cx_crit_vals,
     nx_en_vals, nx_en_ids, nx_ch_vals, nx_warn_vals, nx_crit_vals,
+    col_p_vals, col_p_ids, nx_p_vals, nx_p_ids,
     col_config,
 ):
     if not n_clicks:
@@ -4031,7 +4150,9 @@ def next_step2(
             new_col[cname]["enabled"] = bool(en[i]) if i < len(en) else True
             selected = (ch[i] if i < len(ch) else []) or []
             dtype = new_col[cname].get("dtype", "STRING")
-            allowed = set(get_available_checks_for_dtype(dtype, cname))
+            allowed = set(get_available_checks_for_dtype(
+                dtype, cname, new_col[cname].get("profile")
+            ))
             new_col[cname]["checks"] = [
                 c for c in selected
                 if c in allowed and _is_check_enabled_for_selection(c)
@@ -4055,10 +4176,58 @@ def next_step2(
             if not new_col.get(parent, {}).get("enabled", False):
                 cfg["enabled"] = False
 
+    # Per-check parameters (referential integrity parent, cross-column rule)
+    raw_params = {}
+    for vals, ids in ((col_p_vals, col_p_ids), (nx_p_vals, nx_p_ids)):
+        for i, id_dict in enumerate(ids or []):
+            cname = id_dict["index"]
+            raw_params.setdefault(cname, {})[id_dict["field"]] = vals[i] if i < len(vals) else None
+
+    param_errors = []
+    for cname, cfg in new_col.items():
+        cfg["params"] = {}
+        if not cfg.get("enabled", False):
+            continue
+        for check in cfg.get("checks", []):
+            if check not in CHECKS_WITH_PARAMS:
+                continue
+            fields = raw_params.get(cname, {})
+            err = validate_check_params(check, fields, own_column=cname)
+            if err:
+                param_errors.append(f"{cname} / {_check_label(check)}: {err}")
+            else:
+                cfg["params"][check] = clean_check_params(check, fields)
+    if param_errors:
+        return (
+            dash.no_update, dash.no_update,
+            error_alert("Complete the check settings: " + "; ".join(param_errors[:6])
+                        + (" …" if len(param_errors) > 6 else "")),
+        )
+
     return 3, new_col, html.Div()
 
 
 # ── Step 2 interactivity: enable/disable controls, expand nested panel ───
+
+@callback(
+    Output({"type": "ob-col-refwrap",   "index": MATCH}, "style"),
+    Output({"type": "ob-col-crosswrap", "index": MATCH}, "style"),
+    Input({"type": "ob-col-checks",     "index": MATCH}, "value"),
+    prevent_initial_call=True,
+)
+def toggle_col_param_blocks(checks):
+    return _param_wrap_styles(checks)
+
+
+@callback(
+    Output({"type": "ob-nest-refwrap",   "index": MATCH, "parent": MATCH}, "style"),
+    Output({"type": "ob-nest-crosswrap", "index": MATCH, "parent": MATCH}, "style"),
+    Input({"type": "ob-nest-checks",     "index": MATCH, "parent": MATCH}, "value"),
+    prevent_initial_call=True,
+)
+def toggle_nested_param_blocks(checks):
+    return _param_wrap_styles(checks)
+
 
 @callback(
     Output({"type": "ob-col-checks", "index": MATCH}, "disabled"),
@@ -4337,13 +4506,15 @@ def handle_modify(n_clicks, table_meta, existing):
                 validation_name,
                 warning_threshold,
                 critical_threshold,
-                is_active
+                is_active,
+                custom_parameters
             FROM {PREFIX}uc1_column_validation_registry_b
             WHERE fully_qualified_name = :fqn
             """,
             {"fqn": fqn},
         )
         rules_by_col = {}
+        params_by_col = {}
         thr_by_col = {}
         for _, row in df_col_rules.iterrows():
             if not bool(row.get("is_active", True)):
@@ -4355,6 +4526,9 @@ def handle_modify(n_clicks, table_meta, existing):
             if not _is_check_enabled_for_selection(check):
                 continue
             rules_by_col.setdefault(cname, []).append(check)
+            _p = params_from_json(row.get("custom_parameters"))
+            if _p and check in CHECKS_WITH_PARAMS:
+                params_by_col.setdefault(cname, {})[check] = _p
             if cname not in thr_by_col:
                 thr_by_col[cname] = (
                     row.get("warning_threshold"),
@@ -4367,6 +4541,7 @@ def handle_modify(n_clicks, table_meta, existing):
                 if _is_check_enabled_for_selection(c)
             ]
             cfg["checks"] = checks
+            cfg["params"] = params_by_col.get(cname, {})
             warn, crit = thr_by_col.get(cname, (cfg.get("warn_threshold", 5), cfg.get("crit_threshold", 10)))
             cfg["warn_threshold"] = 5 if warn is None else float(warn)
             cfg["crit_threshold"] = 10 if crit is None else float(crit)

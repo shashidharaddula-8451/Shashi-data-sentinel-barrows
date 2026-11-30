@@ -19,19 +19,15 @@ from db.queries import (
 from config.settings import (
     TABLE_LEVEL_VALIDATIONS,
     COLUMN_LEVEL_VALIDATIONS,
+    HIDDEN_VALIDATIONS,
     THRESHOLD_UNITS
 )
 from components.alerts import success_alert, error_alert, ag_grid_props
 
 logger = logging.getLogger(__name__)
 
-COMING_SOON_VALIDATIONS = {
-    "FORMAT_PATTERN",
-    "DISTRIBUTION_DRIFT",
-    "DATE_VALIDITY",
-    "REFERENTIAL_INTEGRITY",
-    "DUPLICATE_CHECK",
-}
+# Every validation listed in config.settings is implemented in the Agent 1 notebooks.
+COMING_SOON_VALIDATIONS = set()
 
 
 def _validation_option(code: str) -> dict:
@@ -115,6 +111,7 @@ layout = dbc.Container([
                                     options=[
                                         _validation_option(v)
                                         for v in TABLE_LEVEL_VALIDATIONS
+                                        if v not in HIDDEN_VALIDATIONS
                                     ],
                                     placeholder="Select validation...",
                                     clearable=False
@@ -227,6 +224,7 @@ layout = dbc.Container([
                                     options=[
                                         _validation_option(v)
                                         for v in COLUMN_LEVEL_VALIDATIONS
+                                        if v not in HIDDEN_VALIDATIONS
                                     ],
                                     placeholder="Select validation...",
                                     clearable=False

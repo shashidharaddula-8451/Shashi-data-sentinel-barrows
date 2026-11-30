@@ -72,15 +72,17 @@ settings = importlib.import_module("config.settings")
 @pytest.mark.parametrize(
     "dtype,column_name,expected",
     [
-        ("STRING", "name", settings.COLUMN_CHECKS_BY_TYPE["STRING"]),
-        ("STRING", "id", settings.ID_COLUMN_CHECKS),
-        ("STRING", "partnerId", settings.ID_COLUMN_CHECKS),
-        ("DOUBLE", "budget", settings.COLUMN_CHECKS_BY_TYPE["DECIMAL"]),
-        ("BIGINT", "accounts.items.id", settings.ID_COLUMN_CHECKS),
-        ("INT", "stores.selected.items.id", settings.ID_COLUMN_CHECKS),
-        ("INT", "tickets.items", settings.COLUMN_CHECKS_BY_TYPE["INTEGER"]),
-        ("BOOLEAN", "accounts.items.agency.billable", settings.COLUMN_CHECKS_BY_TYPE["BOOLEAN"]),
-        ("TIMESTAMP", "x", settings.COLUMN_CHECKS_BY_TYPE["DATETIME"]),
+        # no profile: text-like strings may be category or free text
+        ("STRING", "name", ["NULL_SPIKE", "CATEGORICAL_DOMAIN", "CARDINALITY_DRIFT", "FORMAT_PATTERN"]),
+        ("STRING", "id", ["NULL_SPIKE", "CARDINALITY_DRIFT", "REFERENTIAL_INTEGRITY", "FORMAT_PATTERN"]),
+        ("STRING", "partnerId", ["NULL_SPIKE", "CARDINALITY_DRIFT", "REFERENTIAL_INTEGRITY", "FORMAT_PATTERN"]),
+        ("DOUBLE", "budget", ["NULL_SPIKE", "NUMERIC_RANGE", "DISTRIBUTION_DRIFT", "CROSS_COLUMN_CONSISTENCY"]),
+        # numeric ids never get range / distribution / format checks
+        ("BIGINT", "accounts.items.id", ["NULL_SPIKE", "CARDINALITY_DRIFT", "REFERENTIAL_INTEGRITY"]),
+        ("INT", "stores.selected.items.id", ["NULL_SPIKE", "CARDINALITY_DRIFT", "REFERENTIAL_INTEGRITY"]),
+        ("INT", "tickets.items", ["NULL_SPIKE", "NUMERIC_RANGE", "DISTRIBUTION_DRIFT", "CROSS_COLUMN_CONSISTENCY"]),
+        ("BOOLEAN", "accounts.items.agency.billable", ["NULL_SPIKE", "DISTRIBUTION_DRIFT"]),
+        ("TIMESTAMP", "x", ["NULL_SPIKE", "DATE_VALIDITY", "CROSS_COLUMN_CONSISTENCY"]),
         ("ARRAY<STRUCT<id:BIGINT>>", "accounts", ["NULL_SPIKE"]),
     ],
 )
@@ -89,22 +91,42 @@ def test_get_available_checks_for_dtype(dtype, column_name, expected):
     assert actual == expected
 
 
-
 def test_decimal_has_numeric_range_not_format_pattern():
     checks = onboarding.get_available_checks_for_dtype("DOUBLE", "budget")
     assert "NUMERIC_RANGE" in checks
     assert "FORMAT_PATTERN" not in checks
 
 
-
-def test_bigint_nested_id_has_no_numeric_range():
+def test_bigint_id_has_no_numeric_range():
     checks = onboarding.get_available_checks_for_dtype("BIGINT", "accounts.items.id")
-    assert checks == settings.ID_COLUMN_CHECKS
     assert "NUMERIC_RANGE" not in checks
-
+    assert "FORMAT_PATTERN" not in checks
 
 
 def test_int_id_defaults_exclude_numeric_and_distribution():
     defaults = onboarding.get_default_checks_for_dtype("INT", "id")
     assert "NUMERIC_RANGE" not in defaults
     assert "DISTRIBUTION_DRIFT" not in defaults
+
+
+def test_nothing_is_coming_soon():
+    assert not onboarding.COMING_SOON_CHECKS
+
+
+def test_every_offered_table_check_has_a_unit():
+    for chk in onboarding.TABLE_CHECK_TYPES:
+        assert chk.get("unit") is not None
+        assert chk.get("unit_code")
+
+
+def test_table_check_threshold_validation():
+    ok = {"VOLUME_ANOMALY": {"enabled": True, "warn": 20, "crit": 50}}
+    assert onboarding._validate_table_check_thresholds(ok) == []
+    bad_order = {"VOLUME_ANOMALY": {"enabled": True, "warn": 60, "crit": 50}}
+    assert onboarding._validate_table_check_thresholds(bad_order)
+    blank = {"VOLUME_ANOMALY": {"enabled": True, "warn": None, "crit": 50}}
+    assert onboarding._validate_table_check_thresholds(blank)
+    off = {"VOLUME_ANOMALY": {"enabled": False, "warn": None, "crit": None}}
+    assert onboarding._validate_table_check_thresholds(off) == []
+    no_thr = {"SCHEMA_DRIFT": {"enabled": True, "warn": None, "crit": None}}
+    assert onboarding._validate_table_check_thresholds(no_thr) == []
