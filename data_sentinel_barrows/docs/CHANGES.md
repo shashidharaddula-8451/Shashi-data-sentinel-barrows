@@ -49,6 +49,18 @@ Files changed:
                       with no applicable check (_rescued_data ...) start switched off.
   02_validation_agent : a threshold of 0 now means zero tolerance for the new column checks.
 
+  admin_ui/pages/onboarding.py (new step 5 "Job Schedules", Review is now step 6): every table gets
+                      TWO jobs named after it: "<table> - baseline" (refreshes the baseline on the 1st
+                      and 15th, cron 0 M H 1,15 * ?) and "<table> - validation" (validation -> shared
+                      agent_1_ai_summary job: AI summary + Teams alert; frequency/time/cron chosen in the
+                      wizard). Both are cloned from the shared agent_1_baseline / agent_1_validation jobs,
+                      pinned to the table via table_filter, tagged table/kind/owner, failure email to the
+                      owner. The initial baseline run now runs on the table's own baseline job. Modify /
+                      re-onboard UPDATES the same jobs (found by name + table tag); if another
+                      catalog/schema owns the short name the full "<catalog.schema.table> - <kind>" name is
+                      used. Scheduling off pauses an existing job, never deletes it. Job id/schedule live in
+                      the job itself (no registry change). Modal and Review show both jobs.
+
 No table/DDL changes (uses existing custom_parameters column; per-value baseline rows).
 
 Open items:
