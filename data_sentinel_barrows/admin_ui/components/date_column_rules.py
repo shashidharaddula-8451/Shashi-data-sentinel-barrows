@@ -13,6 +13,9 @@
 #   2. HEURISTIC: rank the date-like columns of the schema (type, name hints).
 #   3. NONE: nothing date-like found -> user can pick any column or "no date".
 #
+# After a column is chosen, ONE aggregate query (about a second) justifies it: how many
+# rows fall on how many different days. No LLM anywhere.
+#
 # Pure Python (no Dash / Spark imports) so it is unit-testable.
 
 import re
@@ -156,4 +159,66 @@ def suggest_date_column(table_name: str, columns: list) -> dict:
         "is_scd2": is_scd2,
         "use_current_versions_only": bool(is_scd2 and (recommended or "").lower() != "__start_at"),
         "suggested_validation_lag_days": 1,
+    }
+
+
+# ── Justification for the chosen column ────────────────────────────────────
+
+MIN_ROWS_PER_DAY = 5       # a day with fewer rows is too thin to judge
+MIN_DISTINCT_DAYS = 7      # fewer different days cannot give a baseline
+MIN_VALID_RATIO = 0.90     # share of rows whose value parses as a date
+
+
+def build_date_stats_sql(quoted_fqn: str, column: str, current_versions_only: bool = False) -> str:
+    """One aggregate query. `column` must already be checked against the table's
+    candidate list; it is still backtick-quoted here."""
+    col = "`" + str(column).replace("`", "``") + "`"
+    where = " WHERE `__END_AT` IS NULL" if current_versions_only else ""
+    return (
+        f"SELECT count(*) AS total_rows, "
+        f"count(try_cast({col} AS DATE)) AS valid_dates, "
+        f"count(DISTINCT try_cast({col} AS DATE)) AS days, "
+        f"cast(min(try_cast({col} AS DATE)) AS string) AS first_day, "
+        f"cast(max(try_cast({col} AS DATE)) AS string) AS last_day "
+        f"FROM {quoted_fqn}{where}"
+    )
+
+
+def evaluate_date_column(column: str, stats: dict) -> dict:
+    """Turn the aggregate row into a verdict a user can read at a glance."""
+    stats = stats or {}
+    total = int(stats.get("total_rows") or 0)
+    valid = int(stats.get("valid_dates") or 0)
+    days = int(stats.get("days") or 0)
+    first_day, last_day = stats.get("first_day"), stats.get("last_day")
+    avg = valid / days if days else 0.0
+    ratio = valid / total if total else 0.0
+
+    warnings = []
+    if total == 0:
+        warnings.append("The table has no rows.")
+    elif ratio < MIN_VALID_RATIO:
+        warnings.append(f"Only {ratio * 100:.0f}% of rows hold a valid date in this column.")
+    if days and days < MIN_DISTINCT_DAYS:
+        warnings.append(
+            f"Only {days} different days - too few for a reliable baseline "
+            f"(aim for at least {MIN_DISTINCT_DAYS}).")
+    if days and avg < MIN_ROWS_PER_DAY:
+        warnings.append(
+            f"About {avg:.1f} rows per day is below {MIN_ROWS_PER_DAY}; "
+            "daily rates and ranges will be unreliable.")
+    if str(column).lower() == "__end_at":
+        warnings.append("__END_AT is NULL for current rows, so it rarely works as a business date.")
+
+    ok = not warnings
+    return {
+        "ok": ok,
+        "headline": f"{column} splits the data into days" if ok
+                    else f"{column} may not be a good date column",
+        "detail": (f"{valid:,} rows fall on {days} different days "
+                   f"(about {avg:.1f} rows per day)." if days else "No valid dates found."),
+        "range": f"Dates run from {first_day} to {last_day}." if first_day and last_day else "",
+        "warnings": warnings,
+        "rows_per_day": round(avg, 1),
+        "days": days,
     }

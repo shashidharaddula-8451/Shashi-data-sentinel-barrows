@@ -34,12 +34,15 @@ Files changed:
   admin_ui/components/date_column_rules.py : NEW. Instant Date Column suggestion from team
                       rules (bronze campaign/placement -> __START_AT, bronze measurement -> date,
                       silver/gold measurement -> measurement_date) or schema heuristics; one
-                      DESCRIBE, no data scan, no LLM. AI profiling is behind "Deep analyse (AI)".
+                      DESCRIBE, no LLM. Also holds the justification (rows per day) logic.
   admin_ui/pages/onboarding.py (step 1) : starting values for catalog, schema, layer, ingestion
                       type, frequency (env: DS_DEFAULT_CATALOG/SCHEMA/LAYER/INGESTION/FREQUENCY);
                       owner email from the signed-in user (X-Forwarded-Email) or
-                      DS_DEFAULT_OWNER_EMAIL. Suggestion box lists date-like columns; any column
-                      can be picked.
+                      DS_DEFAULT_OWNER_EMAIL. Date Column dropdown lists ONLY date-like columns;
+                      choosing one shows one aggregate query result ("N rows fall on D different
+                      days, about R rows per day") with warnings. Removed: Re-analyse / Deep
+                      analyse (AI), Apply-lag button, analysis status, spinner and the unused
+                      advisor/LLM code paths in this page.
   column checks on SCD2 timestamps: __START_AT (NULL_SPIKE + DATE_VALIDITY), __END_AT
                       (DATE_VALIDITY + CROSS_COLUMN __END_AT >= __START_AT, prefilled),
                       _commit_timestamp (DATE_VALIDITY); zero-tolerance 0/1 thresholds; columns

@@ -5,7 +5,9 @@ ADMIN_UI_ROOT = pathlib.Path(__file__).resolve().parents[1]
 if str(ADMIN_UI_ROOT) not in sys.path:
     sys.path.insert(0, str(ADMIN_UI_ROOT))
 
-from components.date_column_rules import suggest_date_column  # noqa: E402
+from components.date_column_rules import (  # noqa: E402
+    suggest_date_column, build_date_stats_sql, evaluate_date_column,
+)
 
 BRONZE_MEASUREMENT = [
     {"name": "reachPercent", "dtype": "double"}, {"name": "updated", "dtype": "string"},
@@ -86,3 +88,30 @@ def test_response_shape_matches_wizard_store():
     for key in ("recommended_column", "recommended_source", "explanation", "candidates",
                 "is_scd2", "use_current_versions_only", "suggested_validation_lag_days", "fast"):
         assert key in a
+
+
+def test_stats_sql_is_one_aggregate_and_quotes_the_column():
+    sql = build_date_stats_sql("`c`.`s`.`t`", "we`ird")
+    assert sql.count("SELECT") == 1 and "`we``ird`" in sql and "WHERE" not in sql
+    assert "WHERE `__END_AT` IS NULL" in build_date_stats_sql("`c`.`s`.`t`", "date", True)
+
+
+def test_good_date_column_is_justified_like_the_reference_screen():
+    v = evaluate_date_column("end", {"total_rows": 1656, "valid_dates": 1656, "days": 59,
+                                    "first_day": "2026-01-01", "last_day": "2026-11-27"})
+    assert v["ok"] and v["headline"] == "end splits the data into days"
+    assert v["detail"] == "1,656 rows fall on 59 different days (about 28.1 rows per day)."
+    assert v["warnings"] == [] and "2026-11-27" in v["range"]
+
+
+def test_bad_date_columns_get_specific_warnings():
+    thin = evaluate_date_column("d", {"total_rows": 100, "valid_dates": 100, "days": 50})
+    assert not thin["ok"] and any("rows per day" in w for w in thin["warnings"])
+    few_days = evaluate_date_column("d", {"total_rows": 5000, "valid_dates": 5000, "days": 3})
+    assert any("different days" in w for w in few_days["warnings"])
+    unparsed = evaluate_date_column("d", {"total_rows": 1000, "valid_dates": 400, "days": 40})
+    assert any("valid date" in w for w in unparsed["warnings"])
+    end_at = evaluate_date_column("__END_AT", {"total_rows": 1000, "valid_dates": 1000, "days": 40})
+    assert any("NULL for current rows" in w for w in end_at["warnings"])
+    empty = evaluate_date_column("d", {})
+    assert not empty["ok"] and empty["detail"] == "No valid dates found."

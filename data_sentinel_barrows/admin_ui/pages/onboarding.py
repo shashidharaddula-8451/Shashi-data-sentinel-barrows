@@ -20,7 +20,6 @@ from config.settings import (
 from components.alerts import error_alert, warning_alert
 from components.column_check_rules import (
     CHECK_LABELS as _RULE_CHECK_LABELS,
-    CHECK_HELP as _RULE_CHECK_HELP,
     CROSS_OPERATORS,
     CHECKS_WITH_PARAMS,
     available_checks as _rule_available_checks,
@@ -36,12 +35,10 @@ from components.column_check_rules import (
     default_params,
     enabled_by_default,
 )
-from components.date_column_rules import suggest_date_column
-from components.date_column_advisor import (
-    analyze_date_columns,
-    profile_date_candidate as advisor_profile_date_candidate,
-    llm_date_recommendation as advisor_llm_date_recommendation,
-    dev_helper_barrows as advisor_dev_helper_barrows,
+from components.date_column_rules import (
+    suggest_date_column,
+    build_date_stats_sql,
+    evaluate_date_column,
 )
 from components.baseline_window_policy import (
     WINDOW_POLICY_MONTH,
@@ -160,32 +157,6 @@ _NO_DATE_COL_OPTION = {
     "label": "— No date column (use full table)",
     "value": _NO_DATE_COL_VALUE,
 }
-
-DATE_TYPES = {
-    "DATE", "TIMESTAMP", "TIMESTAMP_NTZ", "DATETIME", "TIMESTAMP_LTZ"
-}
-
-DATE_NAME_HINTS = {
-    "date", "created", "updated", "modified", "timestamp",
-    "created_at", "updated_at", "event_time", "event_date",
-    "load_date", "inserted_dt", "business_date", "run_date",
-    "partition_date", "record_date", "file_date", "transaction_date",
-    "start", "end", "__start_at", "__end_at", "_commit_timestamp",
-}
-
-DATE_PRIORITY = [
-    "business_date", "inserted_dt", "updated_dt", "created", "updated",
-    "created_at", "updated_at", "transaction_date", "event_date",
-    "load_date", "created_date", "modified_date", "run_date",
-    "partition_date", "record_date", "file_date", "__start_at",
-]
-
-DATE_PARSE_MIN_RATIO = 0.80
-DATE_NULL_MAX_RATIO = 0.50
-
-DATE_LLM_ENDPOINT = os.environ.get("DS_DATE_SUGGESTION_ENDPOINT", "databricks-gpt-oss-20b").strip()
-DATE_LLM_TIMEOUT_SECONDS = int(os.environ.get("DS_DATE_SUGGESTION_TIMEOUT", "45"))
-DATE_SAMPLE_LIMIT = int(os.environ.get("DS_DATE_SUGGESTION_SAMPLES", "12"))
 
 TABLE_CHECK_TYPES = [
     {
@@ -498,290 +469,6 @@ def _find_col(df, candidates, fallback_idx=0):
         if candidate.lower() in cols_lower:
             return cols_lower[candidate.lower()]
     return df.columns[fallback_idx]
-
-
-def _profile_date_candidate(fqn: str, column_name: str, dtype_norm: str) -> dict:
-    return advisor_profile_date_candidate(
-        fqn=fqn,
-        column_name=column_name,
-        dtype_norm=dtype_norm,
-        sampled=False,
-        arrival_column=None,
-        is_scd2=False,
-    )
-
-
-def _recommend_date_column(fqn: str, date_candidates: list) -> tuple:
-    analysis = analyze_date_columns(fqn=fqn, reanalyse=False)
-    profiles = list(analysis.get("profiles", []))
-    if date_candidates:
-        names = {str(c.get("name") or "") for c in date_candidates}
-        profiles = [p for p in profiles if str(p.get("name") or "") in names]
-    recommended = analysis.get("recommended_column")
-    return recommended, profiles
-
-
-def _llm_date_recommendation(fqn: str, profiles: list) -> dict:
-    if not profiles:
-        return {"used": False, "reason": "no_profiles"}
-    payload = {
-        "table_name": fqn.split(".")[-1],
-        "table_type": "UNKNOWN",
-        "is_scd2": False,
-        "scd2_stats": {},
-        "arrival_column": None,
-        "commit_pattern": {},
-        "candidates": [
-            {
-                "name": p.get("name"),
-                "dtype": p.get("dtype"),
-                "role": p.get("role"),
-                "parse_ratio": p.get("parse_ratio"),
-                "null_ratio": p.get("null_ratio"),
-                "future_ratio": p.get("future_ratio"),
-                "distinct_days": p.get("distinct_days"),
-                "min_date": p.get("min_date"),
-                "max_date": p.get("max_date"),
-                "rows_per_day_median": p.get("rows_per_day_median"),
-                "rows_per_day_cv": p.get("rows_per_day_cv"),
-                "recent_completeness": p.get("recent_completeness"),
-                "lag_p50": p.get("lag_p50"),
-                "lag_p90": p.get("lag_p90"),
-                "lag_p95": p.get("lag_p95"),
-                "lag_max": p.get("lag_max"),
-                "share_negative_lag": p.get("share_negative_lag"),
-                "sample_dates": p.get("sample_dates", []),
-            }
-            for p in profiles
-        ],
-    }
-    valid = {str(p.get("name") or "") for p in profiles}
-    return advisor_llm_date_recommendation(fqn, payload, valid)
-
-
-def _fast_date_analysis(fqn: str, table: str) -> dict:
-    """Instant suggestion: one DESCRIBE TABLE + team rules / schema heuristics (no data scan, no LLM)."""
-    df = execute_query(f"DESCRIBE TABLE {fqn}")
-    columns = []
-    for _, row in df.iterrows():
-        name = str(row.iloc[0]).strip()
-        if not name or name.startswith("#"):
-            continue
-        columns.append({"name": name,
-                        "dtype": str(row.iloc[1]).strip() if len(df.columns) > 1 else ""})
-    analysis = suggest_date_column(table, columns)
-    analysis["fqn"] = fqn
-    analysis["profiles"] = []
-    return analysis
-
-
-def _fast_date_options(analysis: dict) -> list:
-    rec = analysis.get("recommended_column")
-    options = []
-    for c in analysis.get("candidates", []):
-        star = "  ★ Suggested" if c["name"] == rec else ""
-        options.append({"label": f"{c['name']}  ({c['dtype']}){star}", "value": c["name"]})
-    for c in analysis.get("other_columns", []):
-        options.append({"label": f"{c['name']}  ({c['dtype']})  · other column", "value": c["name"]})
-    options.append(_NO_DATE_COL_OPTION)
-    return options
-
-
-def _fast_date_block(selected_col: str, analysis: dict, chosen_validation_lag_days: int = None):
-    rec = analysis.get("recommended_column")
-    source = str(analysis.get("recommended_source") or "none")
-    candidates = analysis.get("candidates", [])
-    others = analysis.get("other_columns", [])
-    likely_names = {c["name"] for c in candidates}
-    suggested_lag = int(analysis.get("suggested_validation_lag_days") or 1)
-
-    warnings = []
-    if selected_col == _NO_DATE_COL_VALUE:
-        if rec:
-            warnings.append(f"'No date column' is selected but '{rec}' is a likely business date. "
-                            "Baselines will run over the full table.")
-    else:
-        if rec and selected_col != rec:
-            warnings.append(f"You selected '{selected_col}' instead of the suggested '{rec}'.")
-        if selected_col and selected_col not in likely_names:
-            warnings.append(f"'{selected_col}' is not a date/timestamp column. Values that cannot be "
-                            "parsed as dates are ignored, so days may look empty.")
-        if str(selected_col).lower() == "__end_at":
-            warnings.append("__END_AT is NULL for current rows; it is rarely a usable business date.")
-
-    if rec:
-        headline = f"Suggested: {rec}"
-        if analysis.get("explanation"):
-            headline += f" - {analysis['explanation']}"
-    else:
-        headline = "No date-like column found. Pick a column below or choose 'No date column'."
-
-    badges = [dbc.Badge(f"source {source.upper()}", color="secondary", className="me-2"),
-              dbc.Badge(f"SCD2 {'yes' if analysis.get('is_scd2') else 'no'}", color="secondary", className="me-2")]
-
-    def _li(c):
-        label = f"{c['name']} ({c['dtype']}) - {c.get('why') or ''}"
-        return html.Li(html.Strong(label) if c["name"] == selected_col else label)
-
-    candidate_block = html.Details([
-        html.Summary(f"Date-like columns in this table ({len(candidates)})"),
-        html.Ul([_li(c) for c in candidates]) if candidates else html.Div("None found."),
-    ], className="mt-2", open=bool(candidates))
-    other_block = html.Details([
-        html.Summary(f"Other columns you can pick ({len(others)})"),
-        html.Ul([html.Li(f"{c['name']} ({c['dtype']})") for c in others[:60]]),
-    ], className="mt-1") if others else html.Div()
-
-    return dbc.Alert(
-        [
-            html.Strong(headline),
-            html.Div(badges, className="mt-2 mb-1"),
-            html.Div(f"Suggested validation lag: {suggested_lag} days"),
-            html.Div("Validate current versions only (__END_AT IS NULL)",
-                     className="mt-1", style={"fontWeight": "600"})
-            if analysis.get("use_current_versions_only") else html.Div(),
-            candidate_block,
-            other_block,
-            html.Ul([html.Li(w) for w in warnings], className="mt-2 mb-1") if warnings else html.Div(),
-            html.Small("Instant suggestion from team rules and the table schema. "
-                       "Use 'Deep analyse (AI)' to profile the data for a second opinion.",
-                       style=MUTED_STYLE),
-        ],
-        color="warning" if warnings else "success",
-        className="mt-2",
-    )
-
-
-def _date_disclaimer_block(selected_col: str, analysis, chosen_validation_lag_days: int = None):
-    if isinstance(analysis, dict) and analysis.get("fast"):
-        return _fast_date_block(selected_col, analysis, chosen_validation_lag_days)
-    if isinstance(analysis, list):
-        analysis = {
-            "profiles": analysis,
-            "recommended_column": analysis[0].get("name") if analysis else None,
-            "recommended_source": "rule",
-            "llm": {"used": False},
-        }
-
-    profiles = (analysis or {}).get("profiles", [])
-    llm = (analysis or {}).get("llm", {})
-    recommended_column = (analysis or {}).get("recommended_column")
-    recommended_source = (analysis or {}).get("recommended_source", "rule")
-
-    if not profiles:
-        return html.Div()
-
-    profile_map = {str(p.get("name") or ""): p for p in profiles}
-    selected = profile_map.get(selected_col) if selected_col else None
-
-    suggested_lag = int((analysis or {}).get("suggested_validation_lag_days") or 1)
-    is_scd2 = bool((analysis or {}).get("is_scd2"))
-    confidence = str((analysis or {}).get("confidence") or "medium")
-    explanation = str((analysis or {}).get("explanation") or "")
-    alternatives = list((analysis or {}).get("alternatives") or [])
-    use_current_versions_only = bool((analysis or {}).get("use_current_versions_only"))
-    source = str((analysis or {}).get("recommended_source") or "rule").upper()
-
-    if chosen_validation_lag_days is None:
-        chosen_validation_lag_days = suggested_lag
-    try:
-        chosen_validation_lag_days = max(1, int(chosen_validation_lag_days))
-    except Exception:
-        chosen_validation_lag_days = suggested_lag
-
-    if selected_col == _NO_DATE_COL_VALUE:
-        top = profiles[0] if profiles else {}
-        return dbc.Alert(
-            [
-                html.Strong("Selection warning: "),
-                (
-                    f"A likely business date column exists ({top.get('name', 'N/A')}) "
-                    "but 'No date column' is selected. This may degrade baseline quality."
-                ),
-                html.Br(),
-                html.Small(
-                    "Analysed column names, aggregate statistics and common dates only. "
-                    "Columns that may contain personal data were skipped.",
-                    style=MUTED_STYLE,
-                ),
-            ],
-            color="warning",
-            className="mt-2",
-        )
-
-    role_badge = dbc.Badge(f"Role: {str((selected or {}).get('role') or 'N/A')}", color="secondary", className="me-2")
-    parse_badge = dbc.Badge(f"parse {(selected or {}).get('parse_ratio', 0.0) * 100:.1f}%", color="info", className="me-2") if selected else html.Span()
-    null_badge = dbc.Badge(f"null {(selected or {}).get('null_ratio', 1.0) * 100:.1f}%", color="dark", className="me-2") if selected else html.Span()
-    lag_badge = dbc.Badge(
-        f"lag p50/p90 {((selected or {}).get('lag_p50') if (selected or {}).get('lag_p50') is not None else 'n/a')}/"
-        f"{((selected or {}).get('lag_p90') if (selected or {}).get('lag_p90') is not None else 'n/a')}",
-        color="warning",
-        className="me-2",
-    ) if selected else html.Span()
-    scd2_badge = dbc.Badge(f"SCD2 {'yes' if is_scd2 else 'no'}", color="secondary", className="me-2")
-    src_badge = dbc.Badge(f"source {source}", color="secondary", className="me-2")
-    conf_badge = dbc.Badge(f"confidence {confidence}", color="secondary", className="me-2")
-
-    warning_items = []
-    if selected_col and recommended_column and selected_col != recommended_column and selected_col != _NO_DATE_COL_VALUE:
-        warning_items.append(f"Selected column differs from suggested column '{recommended_column}'.")
-    if selected and str(selected.get("role") or "") == "LIFECYCLE":
-        warning_items.append("This looks like a lifecycle date; daily validation slices may be incomplete.")
-    if selected and (selected.get("lag_p90") is not None) and float(selected.get("lag_p90") or 0) > chosen_validation_lag_days:
-        warning_items.append("Recent days will look incomplete with the current validation lag.")
-
-    alt_block = html.Details([
-        html.Summary("Alternatives"),
-        html.Ul([
-            html.Li(f"{a.get('column')}: {a.get('why_not')}")
-            for a in alternatives
-            if a.get("column")
-        ]) if alternatives else html.Div("No alternatives available."),
-    ], className="mt-2")
-
-    excluded = (analysis or {}).get("excluded_columns", [])
-    excluded_block = html.Div([
-        html.Small(
-            "Not analysed (possible PII): " + ", ".join(
-                f"{e.get('name')} ({e.get('reason')})" for e in excluded[:8]
-            ),
-            style=MUTED_STYLE,
-        )
-    ]) if excluded else html.Div()
-
-    return dbc.Alert(
-        [
-            html.Div([
-                html.Strong(f"Suggested: {recommended_column} - {explanation}"),
-                html.Div([
-                    role_badge, parse_badge, null_badge, lag_badge,
-                    scd2_badge, src_badge, conf_badge,
-                ], className="mt-2 mb-2"),
-                html.Div([
-                    html.Span(f"Suggested validation lag: {suggested_lag} days"),
-                ]),
-                html.Div(
-                    "Validate current versions only (__END_AT IS NULL)",
-                    className="mt-1",
-                    style={"display": "block" if use_current_versions_only else "none", "fontWeight": "600"},
-                ),
-                alt_block,
-                excluded_block,
-                html.Small(
-                    "Analysed column names, aggregate statistics and common dates only. "
-                    "Columns that may contain personal data were skipped.",
-                    style=MUTED_STYLE,
-                ),
-            ]),
-            html.Ul([html.Li(w) for w in warning_items], className="mt-2 mb-0") if warning_items else html.Div(),
-        ],
-        color="warning" if warning_items else "success",
-        className="mt-2",
-    )
-
-
-def _run_date_advisor_dev_helper(catalog: str = "comms_media_prd", schema: str = "exposure_data_asset"):
-    return advisor_dev_helper_barrows(catalog=catalog, schema=schema)
 
 
 # ── Progress bar ───────────────────────────────────────────────────────────
@@ -1227,37 +914,7 @@ def build_step1(prefill: dict = None) -> html.Div:
 
             dbc.Row([
                 dbc.Col([
-                    html.Div([
-                        html.Label("Date Column", style={**LABEL_STYLE, "marginBottom": "0"}),
-                        html.Div([
-                            dbc.Button(
-                                "Deep analyse (AI)",
-                                id="ob-date-reanalyse-btn",
-                                color="secondary",
-                                outline=True,
-                                size="sm",
-                                n_clicks=0,
-                                style={"display": "none"},
-                            ),
-                            html.Button(
-                                "Apply",
-                                id="ob-date-apply-lag-btn",
-                                n_clicks=0,
-                                style={
-                                    "display": "none",
-                                    "background": "none",
-                                    "border": "none",
-                                    "padding": "0",
-                                    "margin": "0",
-                                    "color": "#4a9edd",
-                                    "textDecoration": "underline",
-                                    "cursor": "pointer",
-                                    "fontWeight": "600",
-                                },
-                            ),
-                            html.Span(id="ob-date-apply-lag-label", style={**MUTED_STYLE, "marginLeft": "4px"}),
-                        ], style={"display": "flex", "gap": "10px", "alignItems": "center"}),
-                    ], style={"display": "flex", "justifyContent": "space-between", "alignItems": "center", "marginBottom": "6px"}),
+                    html.Label("Date Column", style=LABEL_STYLE),
                     dcc.Dropdown(
                         id          = "ob-date-col",
                         options     = [],
@@ -1267,20 +924,14 @@ def build_step1(prefill: dict = None) -> html.Div:
                         className   = "ob-dropdown",
                     ),
                     html.Small(
-                        "Date column for the baseline window. A suggestion appears instantly "
-                        "from team rules and the table schema; pick any other column if you prefer, "
-                        "or 'No date column' to baseline over the full table.",
+                        "Pick the column that says which rows belong to each day. Only date-like "
+                        "columns are listed; the suggestion comes from team rules and the schema, "
+                        "and the box below shows how well the chosen column splits the data into days.",
                         style=MUTED_STYLE
                     ),
-                    html.Div(id="ob-date-analysis-status", style={**MUTED_STYLE, "marginTop": "4px"}),
                     dcc.Loading(
-                        id="ob-date-analysis-loading",
                         type="circle",
-                        custom_spinner=html.Div([
-                            dbc.Spinner(size="sm", color="primary", spinner_style={"marginRight": "8px"}),
-                            html.Span("Analysing date columns...", style={"color": TEXT_PRIMARY, "fontWeight": "600"}),
-                        ], style={"display": "flex", "alignItems": "center", "gap": "6px", "padding": "8px 0"}),
-                        children=html.Div(id="ob-date-col-disclaimer"),
+                        children=html.Div(id="ob-date-col-disclaimer", style={"minHeight": "8px"}),
                     ),
                 ], md=6),
                 dbc.Col([
@@ -3592,182 +3243,113 @@ def load_tables(schema, catalog):
 
 # ── Date column options ────────────────────────────────────────────────────
 
-def _fallback_date_options_from_describe(fqn: str):
-    options = []
-    try:
-        df = execute_query(f"DESCRIBE TABLE {fqn}")
-        if df.empty:
-            return options
-        for _, row in df.iterrows():
-            cname = str(row.iloc[0]).strip()
-            dtype = str(row.iloc[1]).strip() if len(df.columns) > 1 else ""
-            dtype_norm = dtype.upper().split("(")[0].split("<")[0].strip()
-            if not cname or cname.startswith("#"):
-                continue
-            if dtype_norm in DATE_TYPES:
-                options.append({"label": f"{cname}  ({dtype_norm})", "value": cname})
-            elif dtype_norm == "STRING" and cname.lower() in DATE_NAME_HINTS:
-                options.append({"label": f"{cname}  (STRING -> DATE)", "value": cname})
-    except Exception:
-        return []
-    return options
+# ── Date column: fast suggestion + justification (no LLM) ──────────────────
+
+_DATE_STATS_CACHE = {}          # (fqn, column) -> (epoch seconds, stats row)
+_DATE_STATS_TTL_SECONDS = 300
+
+
+def _quote_fqn(fqn: str) -> str:
+    return ".".join("`" + part.replace("`", "``") + "`" for part in fqn.split("."))
+
+
+def _date_column_stats(fqn: str, column: str, current_versions_only: bool) -> dict:
+    key = (fqn, column, current_versions_only)
+    hit = _DATE_STATS_CACHE.get(key)
+    if hit and time.time() - hit[0] < _DATE_STATS_TTL_SECONDS:
+        return hit[1]
+    df = execute_query(build_date_stats_sql(_quote_fqn(fqn), column, current_versions_only))
+    stats = df.iloc[0].to_dict() if df is not None and len(df) else {}
+    _DATE_STATS_CACHE[key] = (time.time(), stats)
+    return stats
+
 
 @callback(
     Output("ob-date-col", "options"),
     Output("ob-date-col", "value"),
-    Output("ob-date-col-disclaimer", "children"),
     Output("ob-date-col-analysis", "data"),
-    Output("ob-date-reanalyse-btn", "style"),
-    Output("ob-date-apply-lag-btn", "style"),
-    Output("ob-date-apply-lag-label", "children"),
     Input("ob-table",     "value"),
-    Input("ob-date-reanalyse-btn", "n_clicks"),
     State("ob-catalog",   "value"),
     State("ob-schema",    "value"),
-    State("ob-date-col-analysis", "data"),
-    running=[
-        (Output("ob-date-col", "disabled"), True, False),
-        (Output("ob-date-analysis-status", "children"), "Analysing date columns...", ""),
-    ],
-    background=True,
 )
-def load_date_columns(table, _reanalyse_clicks, catalog, schema, existing_analysis):
+def load_date_columns(table, catalog, schema):
+    """One DESCRIBE TABLE; lists ONLY date-like columns and pre-selects the suggestion."""
     if not table or not catalog or not schema:
-        return [], None, html.Div(), {}, {"display": "none"}, {"display": "none"}, ""
+        return [], None, {}
     try:
         fqn = f"{catalog}.{schema}.{table}"
         validate_identifier(fqn)
-
-        analysis_fqn = str((existing_analysis or {}).get("fqn") or "")
-        triggered = str(ctx.triggered_id or "")
-        try:
-            curr_reanalyse_clicks = int(_reanalyse_clicks or 0)
-        except Exception:
-            curr_reanalyse_clicks = 0
-        try:
-            prev_reanalyse_clicks = int((existing_analysis or {}).get("_reanalyse_clicks") or 0)
-        except Exception:
-            prev_reanalyse_clicks = 0
-        force_reanalyse = bool(
-            triggered == "ob-date-reanalyse-btn"
-            or curr_reanalyse_clicks > prev_reanalyse_clicks
-        )
-
-        if analysis_fqn == fqn and not force_reanalyse:
-            analysis = existing_analysis or {}
-        elif force_reanalyse:
-            # slow path, only on the "Deep analyse (AI)" button: data profiling + LLM
-            analysis = analyze_date_columns(fqn=fqn, reanalyse=True)
-        else:
-            analysis = _fast_date_analysis(fqn, table)
-        analysis = dict(analysis or {})
-        analysis["_reanalyse_clicks"] = curr_reanalyse_clicks
-
-        if analysis.get("fast"):
-            options = _fast_date_options(analysis)
-            selected = analysis.get("recommended_column") or _NO_DATE_COL_VALUE
-            has_candidates = bool(analysis.get("candidates"))
-            lag = int(analysis.get("suggested_validation_lag_days") or 1)
-            return (
-                options,
-                selected,
-                _fast_date_block(selected, analysis),
-                analysis,
-                {"display": "inline-block"},
-                {"display": "inline-block"} if has_candidates else {"display": "none"},
-                f"Suggested validation lag: {lag} days" if has_candidates else "",
-            )
-
-        candidates = list(analysis.get("candidates", []))
-        profiles = {str(p.get("name") or ""): p for p in (analysis.get("profiles") or [])}
-        recommended_column = str(analysis.get("recommended_column") or "")
-
-        options = []
-        has_non_excluded = False
-        for c in candidates:
-            cname = str(c.get("name") or "")
-            if not cname:
+        df = execute_query(f"DESCRIBE TABLE {fqn}")
+        columns = []
+        for _, row in df.iterrows():
+            name = str(row.iloc[0]).strip()
+            if not name or name.startswith("#"):
                 continue
-
-            if bool(c.get("excluded")):
-                options.append({
-                    "label": f"{cname} (Not analysed (possible PII) - {c.get('exclude_reason')})",
-                    "value": cname,
-                    "disabled": True,
-                })
-                continue
-
-            has_non_excluded = True
-            role = str((profiles.get(cname) or {}).get("role") or c.get("role") or "AUDIT")
-            is_rec = cname == recommended_column
-            rec_suffix = " (Recommended)" if is_rec else ""
-            options.append({
-                "label": f"{cname}{rec_suffix} [{role}]",
-                "value": cname,
-            })
-
+            columns.append({"name": name,
+                            "dtype": str(row.iloc[1]).strip() if len(df.columns) > 1 else ""})
+        analysis = suggest_date_column(table, columns)
+        analysis["fqn"] = fqn
+        rec = analysis.get("recommended_column")
+        options = [
+            {"label": f"{c['name']} ({_type_base(c['dtype'])})" + ("  ★ suggested" if c["name"] == rec else ""),
+             "value": c["name"]}
+            for c in analysis.get("candidates", [])
+        ]
         options.append(_NO_DATE_COL_OPTION)
-
-        reanalyse_style = {"display": "inline-block"}
-        suggested_lag = int((analysis or {}).get("suggested_validation_lag_days") or 1)
-        apply_style = {"display": "inline-block"} if has_non_excluded else {"display": "none"}
-        apply_label = f"Suggested validation lag: {suggested_lag} days"
-
-        if not has_non_excluded:
-            no_date_msg = dbc.Alert(
-                [
-                    html.Strong("No reliable business date column detected."),
-                    html.Br(),
-                    html.Small(
-                        "You can proceed with full-table baselines or add a date column.",
-                        style=MUTED_STYLE,
-                    ),
-                ],
-                color="warning",
-                className="mt-2",
-            )
-            fallback_analysis = dict(analysis or {})
-            fallback_analysis["recommended_column"] = _NO_DATE_COL_VALUE
-            return (
-                options,
-                _NO_DATE_COL_VALUE,
-                no_date_msg,
-                fallback_analysis,
-                reanalyse_style,
-                {"display": "none"},
-                "",
-            )
-
-        selected = recommended_column if recommended_column else options[0]["value"]
-        disclaimer = _date_disclaimer_block(selected, analysis)
-
-        return (
-            options,
-            selected,
-            disclaimer,
-            analysis,
-            reanalyse_style,
-            apply_style,
-            apply_label,
-        )
-
+        return options, (rec or _NO_DATE_COL_VALUE), analysis
     except Exception as e:
         logger.error(f"load_date_columns failed: {e}")
-        try:
-            fqn = f"{catalog}.{schema}.{table}"
-            fallback_opts = _fallback_date_options_from_describe(fqn)
-        except Exception:
-            fallback_opts = []
-        fallback_opts.append(_NO_DATE_COL_OPTION)
-        return (
-            fallback_opts,
-            (fallback_opts[0]["value"] if fallback_opts and fallback_opts[0].get("value") != _NO_DATE_COL_VALUE else _NO_DATE_COL_VALUE),
-            warning_alert("Date analysis failed; showing describe-based date options."),
-            {},
-            {"display": "inline-block" if table else "none"},
-            {"display": "none"},
-            "",
-        )
+        return [_NO_DATE_COL_OPTION], _NO_DATE_COL_VALUE, {}
+
+
+@callback(
+    Output("ob-date-col-disclaimer", "children"),
+    Input("ob-date-col",          "value"),
+    Input("ob-date-col-analysis", "data"),
+    prevent_initial_call=True,
+)
+def show_date_justification(selected, analysis):
+    """Why this column? One aggregate query: rows, days, rows per day."""
+    analysis = analysis or {}
+    fqn = analysis.get("fqn")
+    if not selected or not fqn:
+        return html.Div()
+    rec = analysis.get("recommended_column")
+    source = analysis.get("recommended_source")
+    reason = analysis.get("explanation") or ""
+    if selected == _NO_DATE_COL_VALUE:
+        msg = "No date column: every run checks the whole table, so there is no day-by-day baseline."
+        if rec:
+            msg += f" '{rec}' looks like a business date."
+        return dbc.Alert(msg, color="warning", className="mt-2")
+
+    candidates = {c["name"] for c in analysis.get("candidates", [])}
+    if selected not in candidates:          # the dropdown value comes from the browser
+        return html.Div()
+    try:
+        current_only = bool(analysis.get("is_scd2")) and selected.lower() != "__start_at"
+        verdict = evaluate_date_column(selected, _date_column_stats(fqn, selected, current_only))
+    except Exception as e:
+        logger.warning(f"date justification failed for {fqn}.{selected}: {e}")
+        return warning_alert(f"Could not profile '{selected}': {str(e)[:160]}")
+
+    lines = [html.Div(verdict["detail"], style={"fontSize": "13px"})]
+    if verdict["range"]:
+        lines.append(html.Div(verdict["range"], style=MUTED_STYLE))
+    if current_only:
+        lines.append(html.Div("Counted on current versions only (__END_AT IS NULL).", style=MUTED_STYLE))
+    if selected == rec and source == "rule":
+        lines.append(html.Div(f"Suggested by team rule: {reason}", style=MUTED_STYLE))
+    elif rec and selected != rec:
+        lines.append(html.Div(f"Suggested instead: {rec}.", style=MUTED_STYLE))
+    if verdict["warnings"]:
+        lines.append(html.Ul([html.Li(w) for w in verdict["warnings"]], className="mt-2 mb-0"))
+    icon = "✓ " if verdict["ok"] else "⚠ "
+    return dbc.Alert(
+        [html.Strong(icon + verdict["headline"])] + lines,
+        color="success" if verdict["ok"] else "warning",
+        className="mt-2",
+    )
 
 
 # ── Baseline warning (reads from visible pickers) ─────────────────────────
@@ -3859,48 +3441,6 @@ def apply_date_presets(n_prev, n_30, n_60, lag_days):
 def disable_review_for_invalid_baseline(mode, lag_days, start, end):
     status = _window_validation(mode, lag_days, start, end)
     return not status["valid"]
-
-
-@callback(
-    Output("ob-date-col-disclaimer", "children", allow_duplicate=True),
-    Input("ob-date-col", "value"),
-    State("ob-date-col-analysis", "data"),
-    State("ob-validation-lag-days", "data"),
-    prevent_initial_call=True,
-)
-def update_date_col_disclaimer(selected_col, analysis, validation_lag_days):
-    if not analysis:
-        return html.Div()
-    try:
-        return _date_disclaimer_block(selected_col, analysis, validation_lag_days)
-    except Exception as e:
-        logger.warning(f"update_date_col_disclaimer failed: {e}")
-        return html.Div()
-
-
-@callback(
-    Output("ob-validation-lag-days", "data", allow_duplicate=True),
-    Output("ob-baseline", "data", allow_duplicate=True),
-    Output("ob-date-col-disclaimer", "children", allow_duplicate=True),
-    Input("ob-date-apply-lag-btn", "n_clicks"),
-    State("ob-date-col-analysis", "data"),
-    State("ob-baseline", "data"),
-    State("ob-date-col", "value"),
-    prevent_initial_call=True,
-)
-def apply_suggested_validation_lag(n_clicks, analysis, baseline, selected_col):
-    if not n_clicks or not analysis:
-        raise dash.exceptions.PreventUpdate
-
-    try:
-        suggested = max(1, int((analysis or {}).get("suggested_validation_lag_days") or 1))
-    except Exception:
-        suggested = 1
-
-    new_baseline = dict(baseline or {})
-    new_baseline["validation_lag_days"] = suggested
-    new_disclaimer = _date_disclaimer_block(selected_col, analysis, suggested)
-    return suggested, new_baseline, new_disclaimer
 
 
 # ══════════════════════════════════════════════════════════════════════════
