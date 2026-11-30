@@ -69,6 +69,16 @@ Files changed:
                       setup (old rows kept inactive) and updates the same two jobs. The wizard's own
                       "Modify" button now also goes through step 1. Loader shared in _load_modify_state().
 
+  admin_ui/pages/baselines.py + db/queries.py (baseline version history): the Baselines page now lists
+                      one row per baseline version (state Active / Superseded / Scheduled / Not usable,
+                      effective date, window start-end and days, run mode, computed at, checks, metrics,
+                      data quality, "in use from -> until", job run link). Active is CALCULATED with the
+                      validation agent's rule (latest version effective on or before the business date,
+                      window ended before it, usable metrics; business date = today - the table's
+                      validation lag), nothing stored. Clicking a version shows its metrics (default: the
+                      active one) with Previous Mean and % Change against the previous version
+                      (new / same for schema, allowed-value and format rows). No table or notebook change.
+
 No table/DDL changes (uses existing custom_parameters column; per-value baseline rows).
 
 Open items:

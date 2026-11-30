@@ -476,3 +476,95 @@ def test_history_edit_action(monkeypatch):
     assert href is sys.modules["dash"].no_update and alert                  # nothing selected -> message
     href, alert = history.edit_selected_table(1, [{"fully_qualified": fqn, "status": "Inactive"}])
     assert href is sys.modules["dash"].no_update and alert                  # inactive tables are not edited
+
+
+# ── Baselines page: version history, active state, compare ────────────────
+
+@pytest.fixture
+def baselines_page(monkeypatch):
+    monkeypatch.setitem(sys.modules, "dash_ag_grid", types.ModuleType("dash_ag_grid"))
+    try:
+        return importlib.import_module("pages.baselines")
+    except ImportError as exc:
+        pytest.skip(f"baselines page not importable here: {exc}")
+
+
+def _version(vid, eff, end, valid=10, insufficient=0, other=0, computed=None):
+    return {"baseline_version_id": vid, "effective_date": eff, "window_end": end,
+            "window_start": "2026-10-01", "window_days": 32, "run_mode": "SCHEDULED",
+            "computed_timestamp": computed or f"{eff} 02:00:00", "job_run_id": 1,
+            "valid_rows": valid, "insufficient_rows": insufficient, "other_rows": other,
+            "metric_rows": valid + insufficient + other, "checks": 5}
+
+
+def _states(page, versions, business_date):
+    from datetime import date as _d
+    out = page.derive_version_states(versions, _d.fromisoformat(business_date))
+    return {v["baseline_version_id"]: v for v in out}
+
+
+def test_latest_usable_version_is_active_and_the_older_one_is_superseded(baselines_page):
+    v1 = _version("v1", "2026-11-02", "2026-11-01")
+    v2 = _version("v2", "2026-11-17", "2026-11-16")
+    s = _states(baselines_page, [v1, v2], "2026-11-30")
+    assert s["v2"]["state"] == "Active" and s["v2"]["in_use_until"] == "now"
+    assert s["v1"]["state"] == "Superseded"
+    assert (s["v1"]["in_use_from"], s["v1"]["in_use_until"]) == ("2026-11-02", "2026-11-17")
+
+
+def test_future_version_is_scheduled_and_the_old_one_stays_active(baselines_page):
+    s = _states(baselines_page, [_version("v1", "2026-11-02", "2026-11-01"),
+                                 _version("v2", "2026-11-17", "2026-11-16")], "2026-11-10")
+    assert s["v1"]["state"] == "Active" and s["v2"]["state"] == "Scheduled"
+
+
+def test_version_is_not_usable_when_window_not_finished_or_no_usable_metrics(baselines_page):
+    s = _states(baselines_page, [_version("old", "2026-11-02", "2026-11-01"),
+                                 _version("open", "2026-11-17", "2026-11-30"),            # window ends on the business date
+                                 _version("empty", "2026-11-20", "2026-11-19", valid=0, insufficient=0, other=4)],
+                "2026-11-30")
+    assert s["open"]["state"] == "Not usable" and s["empty"]["state"] == "Not usable"
+    assert s["old"]["state"] == "Active"                       # falls back, exactly like validation does
+
+
+def test_no_usable_version_means_nothing_is_active(baselines_page):
+    s = _states(baselines_page, [_version("only", "2026-12-05", "2026-12-04")], "2026-11-30")
+    assert s["only"]["state"] == "Scheduled"
+    assert not [v for v in s.values() if v["state"] == "Active"]
+
+
+def test_insufficient_only_version_still_counts_as_usable(baselines_page):
+    s = _states(baselines_page, [_version("thin", "2026-11-02", "2026-11-01", valid=0, insufficient=7)], "2026-11-30")
+    assert s["thin"]["state"] == "Active"                      # validation accepts INSUFFICIENT_DATA baselines
+    rows = baselines_page._version_grid_rows(list(s.values()))
+    assert rows[0]["data_quality"] == "7 of 7 metrics need more data"
+
+
+def _metric(col, check, metric, mean):
+    return {"column_name": col, "check_type": check, "metric_name": metric,
+            "mean_value": str(mean), "mean_raw": mean}
+
+
+def test_compare_shows_percent_change_new_and_same_rows(baselines_page):
+    cmp = baselines_page.compare_with_previous
+    prev = [_metric("__table__", "VOLUME_ANOMALY", "daily_row_count", 1000.0),
+            _metric("reach", "NULL_SPIKE", "null_rate", 0.0977),
+            _metric("id", "SCHEMA_CONFORMANCE", "schema_col:bigint", 1.0),
+            _metric("gone", "NULL_SPIKE", "null_rate", 0.1)]
+    cur = [_metric("__table__", "VOLUME_ANOMALY", "daily_row_count", 1250.0),
+           _metric("reach", "NULL_SPIKE", "null_rate", 0.0977),
+           _metric("id", "SCHEMA_CONFORMANCE", "schema_col:bigint", 1.0),
+           _metric("placementId", "SCHEMA_CONFORMANCE", "schema_col:string", 1.0),
+           _metric("x", "NUMERIC_RANGE", "value_distribution", 5.0)]
+    rows, only_prev = cmp(cur, prev)
+    by = {(r["column_name"], r["metric_name"]): r for r in rows}
+    assert by[("__table__", "daily_row_count")]["change"] == "+25.0%"
+    assert by[("reach", "null_rate")]["change"] == "+0.0%"          # raw values, not the rounded 0.10
+    assert by[("id", "schema_col:bigint")]["change"] == "same"
+    assert by[("placementId", "schema_col:string")]["change"] == "new"
+    assert by[("x", "value_distribution")]["change"] == "new"
+    assert only_prev == 1                                           # 'gone' only exists in the previous version
+    first, _ = cmp(cur, [])
+    assert all(r["change"] == "—" for r in first)                   # first version: nothing to compare with
+    zero_prev = cmp([_metric("a", "NULL_SPIKE", "null_rate", 0.2)], [_metric("a", "NULL_SPIKE", "null_rate", 0.0)])[0]
+    assert zero_prev[0]["change"] == "n/a (was 0)"

@@ -377,6 +377,34 @@ def insert_table_validation(
 # AGENT 1: BASELINE METRICS
 # ═══════════════════════════════════════════════════════════════════════════
 
+def get_baseline_versions_for_table(fully_qualified_name: str):
+    """One row per baseline version (history), newest first."""
+    query = f"""
+        SELECT
+            baseline_version_id,
+            min(effective_date)         AS effective_date,
+            min(window_start)           AS window_start,
+            max(window_end)             AS window_end,
+            max(baseline_window_days)   AS window_days,
+            min(run_mode)               AS run_mode,
+            min(computed_timestamp)     AS computed_timestamp,
+            max(job_run_id)             AS job_run_id,
+            min(computed_by)            AS computed_by,
+            count(*)                    AS metric_rows,
+            count(DISTINCT check_type)  AS checks,
+            count_if(baseline_status = 'VALID')             AS valid_rows,
+            count_if(baseline_status = 'INSUFFICIENT_DATA') AS insufficient_rows,
+            count_if(baseline_status NOT IN ('VALID', 'INSUFFICIENT_DATA')
+                     OR baseline_status IS NULL)            AS other_rows
+        FROM {BASELINE_METRICS}
+        WHERE fully_qualified_name = :fully_qualified_name
+          AND baseline_version_id IS NOT NULL
+        GROUP BY baseline_version_id
+        ORDER BY effective_date DESC, computed_timestamp DESC
+    """
+    return query, {"fully_qualified_name": fully_qualified_name}
+
+
 def get_baselines_for_table(fully_qualified_name: str):
     query = f"""
         SELECT
