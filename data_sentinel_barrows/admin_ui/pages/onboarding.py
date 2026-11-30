@@ -152,51 +152,92 @@ TABLE_CHECK_TYPES = [
     {
         "id"         : "VOLUME_ANOMALY",
         "label"      : "Volume Anomaly",
-        "description": "Detects unexpected row count changes vs baseline",
+        "description": "Detects unexpected row count changes vs baseline (% deviation from the baseline daily mean)",
         "default_on" : True,
         "warn"       : 20,
         "crit"       : 50,
+        "unit"       : "%",
+        "unit_code"  : "PERCENT",
     },
     {
         "id"         : "SCHEMA_DRIFT",
         "label"      : "Schema Drift",
-        "description": "Detects unexpected column additions or removals",
+        "description": "Compares column names and types with the baseline snapshot "
+                       "(added column = warning; dropped or retyped column = critical)",
         "default_on" : True,
         "warn"       : None,
         "crit"       : None,
+        "unit"       : "",
+        "unit_code"  : "NONE",
     },
     {
         "id"         : "DUPLICATE_CHECK",
         "label"      : "Duplicate Check",
-        "description": "Detects duplicate rows above threshold",
+        "description": "Detects fully duplicated rows for the business date (% of rows that are duplicates)",
         "default_on" : False,
         "warn"       : 1,
         "crit"       : 5,
+        "unit"       : "%",
+        "unit_code"  : "PERCENT",
     },
     {
         "id"         : "PARTITION_FRESHNESS",
         "label"      : "Partition Freshness",
-        "description": "Detects stale partitions beyond expected frequency",
+        "description": "Detects a missing or late business-date partition (days the latest partition is behind)",
         "default_on" : False,
         "warn"       : 1,
         "crit"       : 2,
+        "unit"       : "days",
+        "unit_code"  : "DAYS",
     },
     {
         "id"         : "MALFORMED_RECORDS",
         "label"      : "Malformed Records",
-        "description": "Detects records that failed schema parsing",
+        "description": "Detects records that failed schema parsing (% of rows with real _rescued_data content)",
         "default_on" : True,
         "warn"       : 1,
         "crit"       : 5,
+        "unit"       : "%",
+        "unit_code"  : "PERCENT",
     },
 ]
+
+_TABLE_CHECK_BY_ID = {c["id"]: c for c in TABLE_CHECK_TYPES}
+
+
+def _table_check_unit(chk_id: str) -> str:
+    return _TABLE_CHECK_BY_ID.get(chk_id, {}).get("unit", "%")
+
+
+def _table_check_unit_code(chk_id: str) -> str:
+    return _TABLE_CHECK_BY_ID.get(chk_id, {}).get("unit_code", "PERCENT")
+
+
+def _validate_table_check_thresholds(table_checks: dict) -> list:
+    """Return human-readable errors for enabled table checks with bad thresholds."""
+    errors = []
+    for chk_id, cfg in (table_checks or {}).items():
+        chk = _TABLE_CHECK_BY_ID.get(chk_id)
+        if not chk or not cfg.get("enabled") or chk.get("warn") is None:
+            continue
+        label = chk["label"]
+        try:
+            warn = float(cfg.get("warn"))
+            crit = float(cfg.get("crit"))
+        except (TypeError, ValueError):
+            errors.append(f"{label}: enter both a warning and a critical threshold.")
+            continue
+        if warn < 0 or crit < 0:
+            errors.append(f"{label}: thresholds cannot be negative.")
+        elif warn > crit:
+            errors.append(f"{label}: warning ({warn:g}) must not be above critical ({crit:g}).")
+    return errors
 
 COMING_SOON_CHECKS = {
     "FORMAT_PATTERN",
     "DISTRIBUTION_DRIFT",
     "DATE_VALIDITY",
     "REFERENTIAL_INTEGRITY",
-    "DUPLICATE_CHECK",
 }
 
 BASELINE_MODE_LAST30 = "LAST_30_COMPLETE_DAYS"
@@ -1559,11 +1600,11 @@ def build_step3(prefill: dict = None) -> html.Div:
                         dbc.Input(
                             id          = {"type": "ob-tbl-check-warn",
                                            "index": chk_id},
-                            placeholder = "Warn %",
+                            placeholder = f"Warn {_table_check_unit(chk_id)}".strip(),
                             value       = warn_val,
                             type        = "number",
                             min         = 0,
-                            max         = 100,
+                            max         = 100 if _table_check_unit(chk_id) == "%" else 365,
                             disabled    = not has_thr or not enabled,
                             style       = {
                                 "backgroundColor": "#2C2E33",
@@ -1578,11 +1619,11 @@ def build_step3(prefill: dict = None) -> html.Div:
                         dbc.Input(
                             id          = {"type": "ob-tbl-check-crit",
                                            "index": chk_id},
-                            placeholder = "Crit %",
+                            placeholder = f"Crit {_table_check_unit(chk_id)}".strip(),
                             value       = crit_val,
                             type        = "number",
                             min         = 0,
-                            max         = 100,
+                            max         = 100 if _table_check_unit(chk_id) == "%" else 365,
                             disabled    = not has_thr or not enabled,
                             style       = {
                                 "backgroundColor": "#2C2E33",
@@ -1608,7 +1649,8 @@ def build_step3(prefill: dict = None) -> html.Div:
                        "marginBottom": "4px"}
             ),
             html.P(
-                "Configure checks that apply to the whole table.",
+                "Configure checks that apply to the whole table. Turn any check on or off; "
+                "thresholds use each check's unit (% or days).",
                 style=MUTED_STYLE
             ),
         ], style={"marginBottom": "24px"}),
@@ -1622,10 +1664,10 @@ def build_step3(prefill: dict = None) -> html.Div:
                     dbc.Col(html.Small("Check / Description",
                         style={**MUTED_STYLE, "fontWeight": "600"}),
                         md=6),
-                    dbc.Col(html.Small("Warn %",
+                    dbc.Col(html.Small("Warn",
                         style={**MUTED_STYLE, "fontWeight": "600"}),
                         md=2),
-                    dbc.Col(html.Small("Crit %",
+                    dbc.Col(html.Small("Crit",
                         style={**MUTED_STYLE, "fontWeight": "600"}),
                         md=2),
                 ])
@@ -2101,13 +2143,13 @@ def build_step5(
                         ),
                         dbc.Col([
                             html.Small(
-                                f"{table_checks.get(chk['id'],{}).get('warn','—')}%",
+                                f"{table_checks.get(chk['id'],{}).get('warn','—')}{_table_check_unit(chk['id'])}",
                                 style={"color": "#ffa500", "fontWeight": "600"}
                             ) if chk["warn"] is not None else html.Small("—", style=MUTED_STYLE),
                         ], md=2),
                         dbc.Col([
                             html.Small(
-                                f"{table_checks.get(chk['id'],{}).get('crit','—')}%",
+                                f"{table_checks.get(chk['id'],{}).get('crit','—')}{_table_check_unit(chk['id'])}",
                                 style={"color": "#ff6b6b", "fontWeight": "600"}
                             ) if chk["warn"] is not None else html.Small("—", style=MUTED_STYLE),
                         ], md=2),
@@ -2823,11 +2865,12 @@ def _run_onboarding(
         tval_rows.append(f"""(
             :table_validation_id_{i}, :fully_qualified_name, :validation_name_{i},
             true, :warning_threshold_{i}, :critical_threshold_{i},
-            'PERCENT', current_timestamp(), 'onboarding_wizard'
+            :threshold_unit_{i}, current_timestamp(), 'onboarding_wizard'
         )""")
         tval_params.update({
             f"table_validation_id_{i}" : str(uuid.uuid4()),
             f"validation_name_{i}"     : chk_id,
+            f"threshold_unit_{i}"      : _table_check_unit_code(chk_id),
             f"warning_threshold_{i}"   : None if warn is None else float(warn),
             f"critical_threshold_{i}"  : None if crit is None else float(crit),
         })
@@ -4115,6 +4158,13 @@ def next_step3(
             ),
         }
 
+    threshold_errors = _validate_table_check_thresholds(new_tbl)
+    if threshold_errors:
+        return (
+            dash.no_update, dash.no_update, dash.no_update,
+            error_alert("Fix the table-check thresholds: " + " ".join(threshold_errors)),
+        )
+
     baseline_data = dict(baseline or {})
     if baseline_data.get("is_modify_flow"):
         old_cols = baseline_data.get("_original_col_config") or {}
@@ -4339,6 +4389,9 @@ def handle_modify(n_clicks, table_meta, existing):
         )
         for _, row in df_tbl_rules.iterrows():
             chk_id = str(row.get("validation_name") or "").strip()
+            # Rows saved under the pipeline's canonical names map back to the UI ids.
+            chk_id = {"SCHEMA_CONFORMANCE": "SCHEMA_DRIFT",
+                      "DUPLICATE_INGESTION": "DUPLICATE_CHECK"}.get(chk_id, chk_id)
             if chk_id not in table_checks or not _is_check_enabled_for_selection(chk_id):
                 continue
             table_checks[chk_id] = {
