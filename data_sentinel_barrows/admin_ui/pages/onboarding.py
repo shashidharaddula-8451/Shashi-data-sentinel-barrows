@@ -608,7 +608,35 @@ def _nav_buttons(step: int, show_back: bool = True) -> dbc.Row:
 
 # ── Layout ─────────────────────────────────────────────────────────────────
 
-def layout():
+def _initial_wizard_state(modify):
+    """
+    (state, error message). With ?modify=<catalog.schema.table> (the Onboarding History
+    "Edit" link) the wizard opens in edit mode for that active table.
+    """
+    state = {"step": 1, "meta": {}, "cols": {}, "checks": {}, "baseline": {}}
+    if not modify:
+        return state, None
+    try:
+        fqn = validate_identifier(str(modify))
+        active = execute_query(
+            f"""
+            SELECT 1 FROM {PREFIX}uc1_table_registry_b
+            WHERE fully_qualified_name = :fqn AND is_active = true LIMIT 1
+            """,
+            {"fqn": fqn},
+        )
+        if active.empty:
+            return state, f"{fqn} is not an active registered table, so it cannot be edited."
+        meta, cols, checks, baseline = _load_modify_state(fqn, {})
+        state.update(meta=meta, cols=cols, checks=checks, baseline=baseline)
+        return state, None
+    except Exception as e:
+        logger.error(f"opening edit mode failed: {e}")
+        return state, f"Could not open the table for editing: {e}"
+
+
+def layout(modify=None, **_query):
+    init, init_error = _initial_wizard_state(modify)
     today    = date.today()
     end_dt   = today - timedelta(days=1)
     start_dt = end_dt - timedelta(days=29)
@@ -626,13 +654,15 @@ def layout():
             "zIndex"         : -1,
         }),
 
+        dbc.Alert(init_error, color="danger", className="mb-3") if init_error else html.Div(),
+
         # ── Stores ────────────────────────────────────────────────────────
-        dcc.Store(id="ob-step",         data=1),
-        dcc.Store(id="ob-table-meta",   data={}),
-        dcc.Store(id="ob-col-config",   data={}),
-        dcc.Store(id="ob-table-checks", data={}),
+        dcc.Store(id="ob-step",         data=init["step"]),
+        dcc.Store(id="ob-table-meta",   data=init["meta"]),
+        dcc.Store(id="ob-col-config",   data=init["cols"]),
+        dcc.Store(id="ob-table-checks", data=init["checks"]),
         dcc.Store(id="ob-date-col-analysis", data={}),
-        dcc.Store(id="ob-baseline",     data={}),
+        dcc.Store(id="ob-baseline",     data=init["baseline"]),
         dcc.Store(id="ob-baseline-mode", data=BASELINE_MODE_LAST30),
         dcc.Store(id="ob-baseline-lag-days", data=DEFAULT_BASELINE_LAG_DAYS),
         dcc.Store(id="ob-validation-lag-days", data=DEFAULT_VALIDATION_LAG_DAYS),
@@ -811,8 +841,24 @@ def layout():
 
 # ── Step 1 — Table Details ─────────────────────────────────────────────────
 
-def build_step1(prefill: dict = None) -> html.Div:
+def build_step1(prefill: dict = None, locked: bool = False) -> html.Div:
+    """locked=True (edit mode): catalog, schema and table are fixed; everything else is editable."""
     p = prefill or {}
+
+    def _one(value):
+        return [{"label": value, "value": value}] if locked and value else []
+
+    date_col_value = p.get("date_column")
+    date_options = (
+        [_NO_DATE_COL_OPTION] if locked and date_col_value == _NO_DATE_COL_VALUE else _one(date_col_value)
+    )
+    edit_banner = dbc.Alert(
+        [html.Strong(f"Editing {p.get('catalog')}.{p.get('schema')}.{p.get('table_name')}"),
+         html.Div("Catalog, schema and table name are locked. Everything else can be changed. "
+                  "Saving replaces the current setup; the previous one is kept as inactive rows.",
+                  style={"fontSize": "13px"})],
+        color="info", className="mb-3",
+    ) if locked else html.Div()
     return html.Div([
         html.Div([
             html.H4(
@@ -827,16 +873,19 @@ def build_step1(prefill: dict = None) -> html.Div:
             ),
         ], style={"marginBottom": "24px"}),
 
+        edit_banner,
+
         html.Div([
             dbc.Row([
                 dbc.Col([
                     html.Label("Catalog", style=LABEL_STYLE),
                     dcc.Dropdown(
                         id          = "ob-catalog",
-                        options     = [],
+                        options     = _one(p.get("catalog")),
                         placeholder = "Loading catalogs…",
                         value       = p.get("catalog") or DEFAULT_ONBOARD_CATALOG,
                         clearable   = False,
+                        disabled    = locked,
                         className   = "ob-dropdown",
                     ),
                 ], md=6),
@@ -844,10 +893,11 @@ def build_step1(prefill: dict = None) -> html.Div:
                     html.Label("Schema", style=LABEL_STYLE),
                     dcc.Dropdown(
                         id          = "ob-schema",
-                        options     = [],
+                        options     = _one(p.get("schema")),
                         placeholder = "Select catalog first…",
                         value       = p.get("schema") or DEFAULT_ONBOARD_SCHEMA,
                         clearable   = False,
+                        disabled    = locked,
                         className   = "ob-dropdown",
                     ),
                 ], md=6),
@@ -858,10 +908,11 @@ def build_step1(prefill: dict = None) -> html.Div:
                     html.Label("Table", style=LABEL_STYLE),
                     dcc.Dropdown(
                         id          = "ob-table",
-                        options     = [],
+                        options     = _one(p.get("table_name")),
                         placeholder = "Select schema first…",
                         value       = p.get("table_name"),
                         clearable   = False,
+                        disabled    = locked,
                         className   = "ob-dropdown",
                     ),
                 ], md=12),
@@ -922,7 +973,7 @@ def build_step1(prefill: dict = None) -> html.Div:
                     html.Label("Date Column", style=LABEL_STYLE),
                     dcc.Dropdown(
                         id          = "ob-date-col",
-                        options     = [],
+                        options     = date_options,
                         placeholder = "Select table first…",
                         value       = p.get("date_column"),
                         clearable   = False,
@@ -3578,8 +3629,9 @@ def retry_baseline_only(n_clicks, status):
     Output("ob-catalog", "options"),
     Output("ob-catalog", "value"),
     Input("ob-wizard-page", "id"),
+    State("ob-catalog", "value"),
 )
-def load_catalogs(_):
+def load_catalogs(_, current_catalog):
     try:
         df = execute_query("SHOW CATALOGS")
         logger.info(f"load_catalogs: {df.columns.tolist()} "
@@ -3593,7 +3645,7 @@ def load_catalogs(_):
         options = [{"label": r, "value": r}
                    for r in df[col].tolist()]
         available = {o["value"] for o in options}
-        default = next(
+        default = current_catalog if current_catalog in available else next(
             (c for c in (DEFAULT_ONBOARD_CATALOG, TARGET_CATALOG) if c in available), None
         )
         return options, default
@@ -3702,8 +3754,10 @@ def _date_column_stats(fqn: str, column: str, current_versions_only: bool) -> di
     Input("ob-table",     "value"),
     State("ob-catalog",   "value"),
     State("ob-schema",    "value"),
+    State("ob-date-col",  "value"),
+    State("ob-baseline",  "data"),
 )
-def load_date_columns(table, catalog, schema):
+def load_date_columns(table, catalog, schema, current_date_col, baseline):
     """One DESCRIBE TABLE; lists ONLY date-like columns and pre-selects the suggestion."""
     if not table or not catalog or not schema:
         return [], None, {}
@@ -3727,7 +3781,16 @@ def load_date_columns(table, catalog, schema):
             for c in analysis.get("candidates", [])
         ]
         options.append(_NO_DATE_COL_OPTION)
-        return options, (rec or _NO_DATE_COL_VALUE), analysis
+        selected = rec or _NO_DATE_COL_VALUE
+        if (baseline or {}).get("is_modify_flow") and current_date_col:
+            # edit mode: keep the date column that is registered, even if it is not date-like
+            values = {o["value"] for o in options}
+            if current_date_col not in values:
+                options.insert(0, {"label": f"{current_date_col}  (current setting)", "value": current_date_col})
+                analysis.setdefault("candidates", []).insert(
+                    0, {"name": current_date_col, "dtype": "", "why": "current setting", "recommended": False})
+            selected = current_date_col
+        return options, selected, analysis
     except Exception as e:
         logger.error(f"load_date_columns failed: {e}")
         return [_NO_DATE_COL_OPTION], _NO_DATE_COL_VALUE, {}
@@ -4172,6 +4235,11 @@ def next_step1(
         "owner_email"        : owner or "",
         "fqn"                : f"{catalog}.{schema}.{table}",
     }
+
+    if (baseline or {}).get("is_modify_flow"):
+        # Edit mode: the table is already registered. Keep its loaded configuration and go on to
+        # the columns; the changed table details above are saved with the rest.
+        return 2, new_meta, col_config, {}, html.Div()
 
     try:
         # Check if already registered
@@ -4664,6 +4732,200 @@ def handle_back(b2, b3, b4, b5, b6, b_ex):
 
 # ── Modify existing ────────────────────────────────────────────────────────
 
+def _load_modify_state(fqn: str, table_meta: dict = None):
+    """
+    Registry-backed state for editing an onboarded table:
+    (table_meta, col_config, table_checks, baseline). Shared by the wizard's Modify
+    button and the Onboarding History "Edit" action.
+    """
+    safe_fqn = validate_identifier(fqn)
+
+    df_desc = execute_query(f"DESCRIBE TABLE {safe_fqn}")
+    col_config = _build_col_config_from_describe_df(df_desc)
+
+    df_table = execute_query(
+        f"""
+        SELECT *
+        FROM {PREFIX}uc1_table_registry_b
+        WHERE fully_qualified_name = :fqn
+        ORDER BY registered_timestamp DESC
+        LIMIT 1
+        """,
+        {"fqn": fqn},
+    )
+
+    df_cols = execute_query(
+        f"""
+        SELECT column_name, expected_data_type, is_nullable, is_active
+        FROM {PREFIX}uc1_column_registry_b
+        WHERE fully_qualified_name = :fqn
+        """,
+        {"fqn": fqn},
+    )
+    for _, row in df_cols.iterrows():
+        cname = str(row.get("column_name") or "").strip()
+        if not cname:
+            continue
+        dtype = str(row.get("expected_data_type") or "STRING")
+        cfg = col_config.get(cname, {
+            "dtype": dtype,
+            "nullable": bool(row.get("is_nullable", True)),
+            "enabled": bool(row.get("is_active", True)),
+            "is_complex": is_complex_dtype(dtype),
+            "checks": get_default_checks_for_dtype(dtype, cname),
+            "warn_threshold": 5,
+            "crit_threshold": 10,
+        })
+        cfg["dtype"] = dtype
+        cfg["nullable"] = bool(row.get("is_nullable", True))
+        cfg["enabled"] = bool(row.get("is_active", True))
+        col_config[cname] = cfg
+
+    df_col_rules = execute_query(
+        f"""
+        SELECT
+            column_name,
+            validation_name,
+            warning_threshold,
+            critical_threshold,
+            is_active,
+            custom_parameters
+        FROM {PREFIX}uc1_column_validation_registry_b
+        WHERE fully_qualified_name = :fqn
+        """,
+        {"fqn": fqn},
+    )
+    rules_by_col = {}
+    params_by_col = {}
+    thr_by_col = {}
+    for _, row in df_col_rules.iterrows():
+        if not bool(row.get("is_active", True)):
+            continue
+        cname = str(row.get("column_name") or "").strip()
+        check = str(row.get("validation_name") or "").strip()
+        if not cname or not check:
+            continue
+        if not _is_check_enabled_for_selection(check):
+            continue
+        rules_by_col.setdefault(cname, []).append(check)
+        _p = params_from_json(row.get("custom_parameters"))
+        if _p and check in CHECKS_WITH_PARAMS:
+            params_by_col.setdefault(cname, {})[check] = _p
+        if cname not in thr_by_col:
+            thr_by_col[cname] = (
+                row.get("warning_threshold"),
+                row.get("critical_threshold"),
+            )
+
+    for cname, cfg in col_config.items():
+        checks = [
+            c for c in rules_by_col.get(cname, cfg.get("checks", []))
+            if _is_check_enabled_for_selection(c)
+        ]
+        cfg["checks"] = checks
+        cfg["params"] = params_by_col.get(cname, {})
+        warn, crit = thr_by_col.get(cname, (cfg.get("warn_threshold", 5), cfg.get("crit_threshold", 10)))
+        cfg["warn_threshold"] = 5 if warn is None else float(warn)
+        cfg["crit_threshold"] = 10 if crit is None else float(crit)
+
+    table_checks = {
+        chk["id"]: {
+            "enabled": chk["default_on"] and _is_check_enabled_for_selection(chk["id"]),
+            "warn": chk["warn"],
+            "crit": chk["crit"],
+        }
+        for chk in TABLE_CHECK_TYPES
+    }
+    df_tbl_rules = execute_query(
+        f"""
+        SELECT validation_name, warning_threshold, critical_threshold, is_active
+        FROM {PREFIX}uc1_table_validation_registry_b
+        WHERE fully_qualified_name = :fqn
+        """,
+        {"fqn": fqn},
+    )
+    for _, row in df_tbl_rules.iterrows():
+        chk_id = str(row.get("validation_name") or "").strip()
+        # Rows saved under the pipeline's canonical names map back to the UI ids.
+        chk_id = {"SCHEMA_CONFORMANCE": "SCHEMA_DRIFT",
+                  "DUPLICATE_INGESTION": "DUPLICATE_CHECK"}.get(chk_id, chk_id)
+        if chk_id not in table_checks or not _is_check_enabled_for_selection(chk_id):
+            continue
+        table_checks[chk_id] = {
+            "enabled": bool(row.get("is_active", True)),
+            "warn": row.get("warning_threshold"),
+            "crit": row.get("critical_threshold"),
+        }
+
+    m_start, m_end = _compute_option_a_window(DEFAULT_BASELINE_LAG_DAYS)
+    baseline = {
+        "baseline_mode": BASELINE_MODE_LAST30,
+        "baseline_lag_days": DEFAULT_BASELINE_LAG_DAYS,
+        "validation_lag_days": DEFAULT_VALIDATION_LAG_DAYS,
+        "window_start": str(m_start),
+        "window_end": str(m_end),
+        "recompute": False,
+        "recompute_checked": [],
+        "is_modify_flow": True,
+        "_original_col_config": col_config,
+        "_original_table_checks": table_checks,
+    }
+
+    if not df_table.empty:
+        row = df_table.iloc[0]
+        if "baseline_lag_days" in df_table.columns and row.get("baseline_lag_days") is not None:
+            baseline["baseline_lag_days"] = _coerce_min_one_day(row.get("baseline_lag_days"), DEFAULT_BASELINE_LAG_DAYS)
+        if "validation_lag_days" in df_table.columns and row.get("validation_lag_days") is not None:
+            baseline["validation_lag_days"] = _coerce_min_one_day(row.get("validation_lag_days"), DEFAULT_VALIDATION_LAG_DAYS)
+
+    try:
+        df_latest_baseline = execute_query(
+            f"""
+            SELECT
+                baseline_version_id,
+                window_start,
+                window_end,
+                run_mode
+            FROM {PREFIX}uc1_baseline_metrics_b
+            WHERE fully_qualified_name = :fqn
+              AND baseline_version_id IS NOT NULL
+            ORDER BY effective_date DESC, computed_timestamp DESC
+            LIMIT 1
+            """,
+            {"fqn": fqn},
+        )
+        if not df_latest_baseline.empty:
+            b = df_latest_baseline.iloc[0]
+            ws = b.get("window_start")
+            we = b.get("window_end")
+            if ws and we:
+                baseline["baseline_mode"] = BASELINE_MODE_CUSTOM
+                baseline["window_start"] = str(ws)[:10]
+                baseline["window_end"] = str(we)[:10]
+    except Exception as e:
+        logger.warning(f"Baseline metadata prefill skipped for {fqn}: {e}")
+
+    out_table_meta = dict(table_meta or {})
+    parts = fqn.split(".")
+    if len(parts) == 3:
+        out_table_meta.update({
+            "catalog": parts[0],
+            "schema": parts[1],
+            "table_name": parts[2],
+            "fqn": fqn,
+        })
+    if not df_table.empty:
+        r0 = df_table.iloc[0]
+        out_table_meta["ingestion_type"] = str(r0.get("source_type") or out_table_meta.get("ingestion_type", "FILE"))
+        out_table_meta["layer"] = str(r0.get("ingestion_pattern") or out_table_meta.get("layer", "BRONZE"))
+        out_table_meta["ingestion_frequency"] = str(r0.get("ingestion_frequency") or out_table_meta.get("ingestion_frequency", "DAILY"))
+        biz_col = str(r0.get("business_date_column") or "").strip()
+        out_table_meta["date_column"] = biz_col if biz_col else _NO_DATE_COL_VALUE
+
+    return out_table_meta, col_config, table_checks, baseline
+
+
+
 @callback(
     Output("ob-step",     "data",     allow_duplicate=True),
     Output("ob-table-meta", "data",   allow_duplicate=True),
@@ -4694,191 +4956,9 @@ def handle_modify(n_clicks, table_meta, existing):
         )
 
     try:
-        safe_fqn = validate_identifier(fqn)
-
-        df_desc = execute_query(f"DESCRIBE TABLE {safe_fqn}")
-        col_config = _build_col_config_from_describe_df(df_desc)
-
-        df_table = execute_query(
-            f"""
-            SELECT *
-            FROM {PREFIX}uc1_table_registry_b
-            WHERE fully_qualified_name = :fqn
-            ORDER BY registered_timestamp DESC
-            LIMIT 1
-            """,
-            {"fqn": fqn},
-        )
-
-        df_cols = execute_query(
-            f"""
-            SELECT column_name, expected_data_type, is_nullable, is_active
-            FROM {PREFIX}uc1_column_registry_b
-            WHERE fully_qualified_name = :fqn
-            """,
-            {"fqn": fqn},
-        )
-        for _, row in df_cols.iterrows():
-            cname = str(row.get("column_name") or "").strip()
-            if not cname:
-                continue
-            dtype = str(row.get("expected_data_type") or "STRING")
-            cfg = col_config.get(cname, {
-                "dtype": dtype,
-                "nullable": bool(row.get("is_nullable", True)),
-                "enabled": bool(row.get("is_active", True)),
-                "is_complex": is_complex_dtype(dtype),
-                "checks": get_default_checks_for_dtype(dtype, cname),
-                "warn_threshold": 5,
-                "crit_threshold": 10,
-            })
-            cfg["dtype"] = dtype
-            cfg["nullable"] = bool(row.get("is_nullable", True))
-            cfg["enabled"] = bool(row.get("is_active", True))
-            col_config[cname] = cfg
-
-        df_col_rules = execute_query(
-            f"""
-            SELECT
-                column_name,
-                validation_name,
-                warning_threshold,
-                critical_threshold,
-                is_active,
-                custom_parameters
-            FROM {PREFIX}uc1_column_validation_registry_b
-            WHERE fully_qualified_name = :fqn
-            """,
-            {"fqn": fqn},
-        )
-        rules_by_col = {}
-        params_by_col = {}
-        thr_by_col = {}
-        for _, row in df_col_rules.iterrows():
-            if not bool(row.get("is_active", True)):
-                continue
-            cname = str(row.get("column_name") or "").strip()
-            check = str(row.get("validation_name") or "").strip()
-            if not cname or not check:
-                continue
-            if not _is_check_enabled_for_selection(check):
-                continue
-            rules_by_col.setdefault(cname, []).append(check)
-            _p = params_from_json(row.get("custom_parameters"))
-            if _p and check in CHECKS_WITH_PARAMS:
-                params_by_col.setdefault(cname, {})[check] = _p
-            if cname not in thr_by_col:
-                thr_by_col[cname] = (
-                    row.get("warning_threshold"),
-                    row.get("critical_threshold"),
-                )
-
-        for cname, cfg in col_config.items():
-            checks = [
-                c for c in rules_by_col.get(cname, cfg.get("checks", []))
-                if _is_check_enabled_for_selection(c)
-            ]
-            cfg["checks"] = checks
-            cfg["params"] = params_by_col.get(cname, {})
-            warn, crit = thr_by_col.get(cname, (cfg.get("warn_threshold", 5), cfg.get("crit_threshold", 10)))
-            cfg["warn_threshold"] = 5 if warn is None else float(warn)
-            cfg["crit_threshold"] = 10 if crit is None else float(crit)
-
-        table_checks = {
-            chk["id"]: {
-                "enabled": chk["default_on"] and _is_check_enabled_for_selection(chk["id"]),
-                "warn": chk["warn"],
-                "crit": chk["crit"],
-            }
-            for chk in TABLE_CHECK_TYPES
-        }
-        df_tbl_rules = execute_query(
-            f"""
-            SELECT validation_name, warning_threshold, critical_threshold, is_active
-            FROM {PREFIX}uc1_table_validation_registry_b
-            WHERE fully_qualified_name = :fqn
-            """,
-            {"fqn": fqn},
-        )
-        for _, row in df_tbl_rules.iterrows():
-            chk_id = str(row.get("validation_name") or "").strip()
-            # Rows saved under the pipeline's canonical names map back to the UI ids.
-            chk_id = {"SCHEMA_CONFORMANCE": "SCHEMA_DRIFT",
-                      "DUPLICATE_INGESTION": "DUPLICATE_CHECK"}.get(chk_id, chk_id)
-            if chk_id not in table_checks or not _is_check_enabled_for_selection(chk_id):
-                continue
-            table_checks[chk_id] = {
-                "enabled": bool(row.get("is_active", True)),
-                "warn": row.get("warning_threshold"),
-                "crit": row.get("critical_threshold"),
-            }
-
-        m_start, m_end = _compute_option_a_window(DEFAULT_BASELINE_LAG_DAYS)
-        baseline = {
-            "baseline_mode": BASELINE_MODE_LAST30,
-            "baseline_lag_days": DEFAULT_BASELINE_LAG_DAYS,
-            "validation_lag_days": DEFAULT_VALIDATION_LAG_DAYS,
-            "window_start": str(m_start),
-            "window_end": str(m_end),
-            "recompute": False,
-            "recompute_checked": [],
-            "is_modify_flow": True,
-            "_original_col_config": col_config,
-            "_original_table_checks": table_checks,
-        }
-
-        if not df_table.empty:
-            row = df_table.iloc[0]
-            if "baseline_lag_days" in df_table.columns and row.get("baseline_lag_days") is not None:
-                baseline["baseline_lag_days"] = _coerce_min_one_day(row.get("baseline_lag_days"), DEFAULT_BASELINE_LAG_DAYS)
-            if "validation_lag_days" in df_table.columns and row.get("validation_lag_days") is not None:
-                baseline["validation_lag_days"] = _coerce_min_one_day(row.get("validation_lag_days"), DEFAULT_VALIDATION_LAG_DAYS)
-
-        try:
-            df_latest_baseline = execute_query(
-                f"""
-                SELECT
-                    baseline_version_id,
-                    window_start,
-                    window_end,
-                    run_mode
-                FROM {PREFIX}uc1_baseline_metrics_b
-                WHERE fully_qualified_name = :fqn
-                  AND baseline_version_id IS NOT NULL
-                ORDER BY effective_date DESC, computed_timestamp DESC
-                LIMIT 1
-                """,
-                {"fqn": fqn},
-            )
-            if not df_latest_baseline.empty:
-                b = df_latest_baseline.iloc[0]
-                ws = b.get("window_start")
-                we = b.get("window_end")
-                if ws and we:
-                    baseline["baseline_mode"] = BASELINE_MODE_CUSTOM
-                    baseline["window_start"] = str(ws)[:10]
-                    baseline["window_end"] = str(we)[:10]
-        except Exception as e:
-            logger.warning(f"Baseline metadata prefill skipped for {fqn}: {e}")
-
-        out_table_meta = dict(table_meta or {})
-        parts = fqn.split(".")
-        if len(parts) == 3:
-            out_table_meta.update({
-                "catalog": parts[0],
-                "schema": parts[1],
-                "table_name": parts[2],
-                "fqn": fqn,
-            })
-        if not df_table.empty:
-            r0 = df_table.iloc[0]
-            out_table_meta["ingestion_type"] = str(r0.get("source_type") or out_table_meta.get("ingestion_type", "FILE"))
-            out_table_meta["layer"] = str(r0.get("ingestion_pattern") or out_table_meta.get("layer", "BRONZE"))
-            out_table_meta["ingestion_frequency"] = str(r0.get("ingestion_frequency") or out_table_meta.get("ingestion_frequency", "DAILY"))
-            biz_col = str(r0.get("business_date_column") or "").strip()
-            out_table_meta["date_column"] = biz_col if biz_col else _NO_DATE_COL_VALUE
-
-        return 2, out_table_meta, col_config, table_checks, baseline, {}, html.Div()
+        out_table_meta, col_config, table_checks, baseline = _load_modify_state(fqn, table_meta)
+        # Step 1 first: catalog / schema / table are locked, every other field can be changed.
+        return 1, out_table_meta, col_config, table_checks, baseline, {}, html.Div()
     except Exception as e:
         logger.error(f"handle_modify failed: {e}")
         return (
@@ -4936,6 +5016,8 @@ def render_step(
     progress = build_progress_bar(display_step)
 
     if step == 1:
+        if (baseline or {}).get("is_modify_flow") and (table_meta or {}).get("table_name"):
+            return build_step1(table_meta, locked=True), progress
         return build_step1(), progress
 
     if step == "existing":

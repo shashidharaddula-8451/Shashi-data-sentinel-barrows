@@ -1,13 +1,14 @@
 # pages/onboarding_history.py
 
 import dash
-from dash import dcc, html, Input, Output, callback
+from dash import dcc, html, Input, Output, State, callback
 import dash_bootstrap_components as dbc
 import dash_ag_grid as dag
 from db.connection import execute_query
 from config.settings import TARGET_CATALOG, TARGET_SCHEMA
 from components.alerts import error_alert, info_alert, ag_grid_props, AG_GRID_DEFAULT_COL_DEF, AG_GRID_THEME
 from datetime import date, timedelta
+from urllib.parse import quote
 import logging
 
 logger = logging.getLogger(__name__)
@@ -41,7 +42,10 @@ def layout():
             ])
         ]),
 
-        # Refresh button
+        # Navigation to the wizard in edit mode
+        dcc.Location(id="oh-nav", refresh=True),
+
+        # Refresh + edit
         dbc.Row([
             dbc.Col([
                 dbc.Button(
@@ -52,7 +56,25 @@ def layout():
                     n_clicks = 0,
                 )
             ], width="auto"),
-        ], className="mb-3"),
+            dbc.Col([
+                dbc.Button(
+                    "✏️ Edit selected table",
+                    id    = "oh-edit-btn",
+                    color = "success",
+                    size  = "sm",
+                    n_clicks = 0,
+                )
+            ], width="auto"),
+            dbc.Col(
+                html.Small(
+                    "Select a row, then Edit to change its configuration. "
+                    "Catalog, schema and table name stay locked.",
+                    className="text-muted",
+                ),
+                className="d-flex align-items-center",
+            ),
+        ], className="mb-2 g-2"),
+        html.Div(id="oh-edit-alert", className="mb-2"),
 
         # Summary cards
         dcc.Loading(
@@ -293,6 +315,7 @@ def _build_history_table(df) -> html.Div:
                     row_data=rows,
                     col_defs=col_defs,
                     page_size=20,
+                    selection="single",
                 )
             )
         ])
@@ -329,3 +352,29 @@ def load_history(n_clicks, _):
     table   = _build_history_table(df)
 
     return summary, table
+
+
+# ── Edit a registered table ────────────────────────────────────────────────
+
+@callback(
+    Output("oh-nav",        "href"),
+    Output("oh-edit-alert", "children"),
+    Input("oh-edit-btn",    "n_clicks"),
+    State("oh-table",       "selectedRows"),
+    prevent_initial_call=True,
+)
+def edit_selected_table(n_clicks, selected_rows):
+    """Open the onboarding wizard in edit mode (?modify=<fqn>) for the selected table."""
+    if not n_clicks:
+        raise dash.exceptions.PreventUpdate
+    if not selected_rows:
+        return dash.no_update, info_alert("Select a table row first, then click Edit.")
+    row = selected_rows[0]
+    fqn = str(row.get("fully_qualified") or "")
+    if not fqn or fqn == "—":
+        return dash.no_update, error_alert("The selected row has no table name.")
+    if row.get("status") != "Active":
+        return dash.no_update, error_alert(
+            f"{fqn} is inactive. Reactivate it in Table Registry before editing it."
+        )
+    return f"/onboarding?modify={quote(fqn, safe='.')}", html.Div()

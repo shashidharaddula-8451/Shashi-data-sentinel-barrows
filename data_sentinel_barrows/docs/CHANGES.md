@@ -61,6 +61,14 @@ Files changed:
                       used. Scheduling off pauses an existing job, never deletes it. Job id/schedule live in
                       the job itself (no registry change). Modal and Review show both jobs.
 
+  admin_ui/pages/onboarding_history.py + onboarding.py (edit from history): select a row on Onboarding
+                      History and click "Edit selected table" -> /onboarding?modify=<fqn> opens the wizard
+                      in edit mode (active tables only). Step 1 shows the registered values with catalog,
+                      schema and table LOCKED; layer, ingestion type, frequency, date column, owner,
+                      columns, checks, baseline and job schedules are all editable. Saving replaces the
+                      setup (old rows kept inactive) and updates the same two jobs. The wizard's own
+                      "Modify" button now also goes through step 1. Loader shared in _load_modify_state().
+
 No table/DDL changes (uses existing custom_parameters column; per-value baseline rows).
 
 Open items:

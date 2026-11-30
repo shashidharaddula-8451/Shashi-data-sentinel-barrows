@@ -344,3 +344,135 @@ def test_review_summary_names_both_jobs():
         "validation")
     assert val == "t - validation · Every day at 15:00 UTC · paused"
     assert onboarding._job_summary(meta, {}, "baseline").startswith("Not scheduled")
+
+
+# ── Edit mode: open a registered table from Onboarding History ────────────
+
+def _find(node, component_id):
+    """First stub component whose id is component_id (components are {'args', 'kwargs'} dicts)."""
+    if isinstance(node, dict):
+        kw = node.get("kwargs") if "kwargs" in node else None
+        if isinstance(kw, dict) and kw.get("id") == component_id:
+            return kw
+        for value in node.values():
+            found = _find(value, component_id)
+            if found is not None:
+                return found
+    elif isinstance(node, (list, tuple)):
+        for value in node:
+            found = _find(value, component_id)
+            if found is not None:
+                return found
+    return None
+
+
+EDIT_META = {"catalog": "comms_media_prd", "schema": "exposure_data_asset",
+             "table_name": "bronze_barrows_campaign", "layer": "BRONZE",
+             "ingestion_type": "API", "ingestion_frequency": "HOURLY", "date_column": "start",
+             "fqn": "comms_media_prd.exposure_data_asset.bronze_barrows_campaign"}
+
+
+def test_edit_mode_locks_only_catalog_schema_and_table():
+    locked = onboarding.build_step1(EDIT_META, locked=True)
+    for cid in ("ob-catalog", "ob-schema", "ob-table"):
+        assert _find(locked, cid)["disabled"] is True, cid
+        assert _find(locked, cid)["value"] == EDIT_META[{"ob-catalog": "catalog", "ob-schema": "schema",
+                                                         "ob-table": "table_name"}[cid]]
+    assert _find(locked, "ob-table")["options"] == [
+        {"label": "bronze_barrows_campaign", "value": "bronze_barrows_campaign"}]
+    for cid in ("ob-layer", "ob-ingestion-type", "ob-frequency", "ob-date-col", "ob-owner"):
+        assert not _find(locked, cid).get("disabled"), cid
+    assert _find(locked, "ob-layer")["value"] == "BRONZE"
+    assert _find(locked, "ob-ingestion-type")["value"] == "API"          # registered values, not defaults
+    assert _find(locked, "ob-frequency")["value"] == "HOURLY"
+    assert _find(locked, "ob-date-col")["value"] == "start"
+    normal = onboarding.build_step1()
+    assert not _find(normal, "ob-catalog").get("disabled") and not _find(normal, "ob-table").get("disabled")
+
+
+def test_wizard_opens_step1_locked_only_in_edit_mode():
+    content, _ = onboarding.render_step(1, EDIT_META, {}, {}, {"is_modify_flow": True}, {})
+    assert _find(content, "ob-table")["disabled"] is True
+    content, _ = onboarding.render_step(1, {}, {}, {}, {}, {})
+    assert not _find(content, "ob-table").get("disabled")
+
+
+def test_edit_mode_next_skips_the_already_registered_page_and_saves_changed_details():
+    cfg = {"id": {"enabled": True}}
+    out = onboarding.next_step1(
+        1, "comms_media_prd", "exposure_data_asset", "bronze_barrows_campaign", "SILVER", "FILE", "DAILY",
+        "__START_AT", "me@x.com", {}, cfg, {}, {"is_modify_flow": True})
+    step, meta, cols = out[0], out[1], out[2]
+    assert step == 2 and cols == cfg                              # straight to columns, config kept
+    assert (meta["layer"], meta["ingestion_type"], meta["ingestion_frequency"], meta["date_column"]) == (
+        "SILVER", "FILE", "DAILY", "__START_AT")                  # edited details are carried forward
+    assert meta["fqn"] == EDIT_META["fqn"]
+
+
+def test_initial_state_defaults_and_edit_requests(monkeypatch):
+    state, err = onboarding._initial_wizard_state(None)
+    assert state["step"] == 1 and state["baseline"] == {} and err is None
+
+    monkeypatch.setattr(onboarding, "execute_query", lambda *a, **k: _NS(empty=True))
+    state, err = onboarding._initial_wizard_state("c.s.t")
+    assert "not an active registered table" in err and state["baseline"] == {}
+
+    monkeypatch.setattr(onboarding, "execute_query", lambda *a, **k: _NS(empty=False))
+    monkeypatch.setattr(onboarding, "_load_modify_state",
+                        lambda fqn, meta: (EDIT_META, {"id": {}}, {"VOLUME_ANOMALY": {}}, {"is_modify_flow": True}))
+    state, err = onboarding._initial_wizard_state("c.s.t")
+    assert err is None and state["step"] == 1 and state["meta"] == EDIT_META
+    assert state["baseline"]["is_modify_flow"] is True and state["cols"] == {"id": {}}
+
+    state, err = onboarding._initial_wizard_state("c.s.t; DROP TABLE x")   # unsafe name never reaches SQL
+    assert err and state["baseline"] == {}
+
+
+class _FakeRow:
+    def __init__(self, *vals):
+        self.iloc = list(vals)
+
+
+class _FakeDescribe:
+    columns = [0, 1, 2]
+
+    def __init__(self, cols):
+        self._cols = cols
+
+    def iterrows(self):
+        return iter((i, _FakeRow(n, t, "")) for i, (n, t) in enumerate(self._cols))
+
+
+def test_edit_mode_keeps_the_registered_date_column(monkeypatch):
+    describe = _FakeDescribe([("id", "string"), ("start", "string"), ("end", "string"),
+                              ("budget", "double"), ("__START_AT", "string"), ("__END_AT", "string")])
+    monkeypatch.setattr(onboarding, "execute_query", lambda *a, **k: describe)
+    args = ("bronze_barrows_campaign", "comms_media_prd", "exposure_data_asset")
+    # normal flow: the suggestion wins
+    options, value, _ = onboarding.load_date_columns(*args, "start", {})
+    assert value == "__START_AT"
+    # edit mode: what is registered is kept
+    options, value, _ = onboarding.load_date_columns(*args, "start", {"is_modify_flow": True})
+    assert value == "start"
+    # edit mode with a registered column that is not date-like: kept and labelled, not replaced
+    options, value, analysis = onboarding.load_date_columns(*args, "budget", {"is_modify_flow": True})
+    assert value == "budget" and options[0]["value"] == "budget" and "current setting" in options[0]["label"]
+    assert analysis["candidates"][0]["name"] == "budget"
+    # edit mode, nothing registered: falls back to the suggestion
+    assert onboarding.load_date_columns(*args, "", {"is_modify_flow": True})[1] == "__START_AT"
+
+
+def test_history_edit_action(monkeypatch):
+    for name in ("dash_ag_grid",):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    try:
+        history = importlib.import_module("pages.onboarding_history")
+    except ImportError as exc:                      # a dependency of the page is not in this sandbox
+        pytest.skip(f"history page not importable here: {exc}")
+    fqn = "comms_media_prd.exposure_data_asset.bronze_barrows_campaign"
+    href, alert = history.edit_selected_table(1, [{"fully_qualified": fqn, "status": "Active"}])
+    assert href == f"/onboarding?modify={fqn}"
+    href, alert = history.edit_selected_table(1, [])
+    assert href is sys.modules["dash"].no_update and alert                  # nothing selected -> message
+    href, alert = history.edit_selected_table(1, [{"fully_qualified": fqn, "status": "Inactive"}])
+    assert href is sys.modules["dash"].no_update and alert                  # inactive tables are not edited
