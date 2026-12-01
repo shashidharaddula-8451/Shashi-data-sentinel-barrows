@@ -5,7 +5,7 @@ from dash import dcc, html, Input, Output, State, callback
 import dash_bootstrap_components as dbc
 import dash_ag_grid as dag
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from config.settings import DATABRICKS_HOST
 from db.connection import execute_query
 from db.queries import (
@@ -164,7 +164,7 @@ def derive_version_states(versions: list) -> list:
         v["active_from"] = str(v.get("computed_timestamp") or "")[:19].replace("T", " ") or "—"
         v["active_until"] = "—"
         if v["baseline_version_id"] == active_id:
-            v["state"], v["state_note"], v["active_until"] = "Active", "used by validation", "now"
+            v["state"], v["state_note"], v["active_until"] = "Active", "used by validation", "Until the next baseline"
         elif not usable(v):
             v["state"], v["state_note"], v["active_from"] = "Inactive", "never active: no usable metrics", "—"
         else:
@@ -177,39 +177,13 @@ def derive_version_states(versions: list) -> list:
     return ordered
 
 
-def compare_with_previous(selected_rows: list, previous_rows: list):
-    """
-    Adds `prev_mean` and `change` to each metric row of the selected version.
-    Numeric metrics: % change of the mean. Value rows (schema columns, allowed values, value
-    shapes): new / same. Returns (rows, number of metrics that exist only in the previous version).
-    """
-    prev = {(r["column_name"], r["check_type"], r["metric_name"]): r for r in (previous_rows or [])}
-    out, seen = [], set()
-    for r in selected_rows:
-        row = dict(r)
-        key = (r["column_name"], r["check_type"], r["metric_name"])
-        seen.add(key)
-        row["prev_mean"], row["change"] = "—", "—"
-        if previous_rows:
-            old = prev.get(key)
-            if str(r["metric_name"]).startswith(STRUCTURAL_PREFIXES):
-                row["change"] = "same" if old else "new"
-            elif old is None:
-                row["change"] = "new"
-            else:
-                # use the raw numbers: the displayed ones are rounded (0.0977 shows as 0.10)
-                new_raw = r["mean_raw"] if r.get("mean_raw") is not None else r.get("mean_value")
-                old_raw = old["mean_raw"] if old.get("mean_raw") is not None else old.get("mean_value")
-                row["prev_mean"] = fmt_number(old_raw)
-                new_mean, old_mean = _num(new_raw), _num(old_raw)
-                if new_mean is not None and old_mean is not None:
-                    if old_mean == 0:
-                        row["change"] = "0.0%" if new_mean == 0 else "n/a (was 0)"
-                    else:
-                        row["change"] = f"{(new_mean - old_mean) / abs(old_mean) * 100:+.1f}%"
-        out.append(row)
-    only_previous = len([k for k in prev if k not in seen])
-    return out, only_previous
+def next_scheduled_refresh(today: date, refresh_days=(1, 15)) -> date:
+    """Next date on the default 1st/15th baseline schedule, after `today`."""
+    later = [d for d in sorted(refresh_days) if d > today.day]
+    if later:
+        return today.replace(day=later[0])
+    first = (today.replace(day=1) + timedelta(days=32)).replace(day=1)
+    return first.replace(day=min(refresh_days))
 
 
 def _run_link(run_id) -> str:
@@ -303,6 +277,9 @@ def load_versions(n_clicks, fqn):
                       (f"version {active['version']} ({active['run_mode']}, window {active['window_start']} to "
                        f"{active['window_end']}, computed {active['active_from']})" if active else
                        "no version yet, so validation would report NO_BASELINE")]),
+            html.Div(f"Active until the next baseline is computed; next scheduled run (1st/15th): "
+                     f"{next_scheduled_refresh(date.today())}, sooner if someone recomputes.",
+                     className="text-muted", style={"fontSize": "12px"}) if active else html.Div(),
             html.Div(f"{inactive} older version(s) are inactive: kept for history, not used by validation.",
                      className="text-muted", style={"fontSize": "12px"}) if inactive else html.Div(),
         ], className="mt-2")
@@ -369,10 +346,7 @@ def show_version_metrics(selected_rows, store):
 
         df = execute_query(*get_baselines_for_table(fqn)).dropna(how="all")
         selected_df = df[df["baseline_version_id"] == version_id]
-        order = store["ordered_version_ids"]
-        previous_id = order[order.index(version_id) + 1] if version_id in order and order.index(version_id) + 1 < len(order) else None
-        previous_rows = _metric_rows(df[df["baseline_version_id"] == previous_id]) if previous_id else []
-        rows, only_previous = compare_with_previous(_metric_rows(selected_df), previous_rows)
+        rows = _metric_rows(selected_df)
         for r in rows:
             r.pop("mean_raw", None)
 
@@ -380,11 +354,8 @@ def show_version_metrics(selected_rows, store):
         caption = html.Div([
             html.Strong(f"Version {version_id[:8]} · {state}"),
             html.Span(f"  ·  window {store['windows'].get(version_id, '—')}", className="text-muted"),
-            html.Div(
-                (f"Compared with the previous version {previous_id[:8]}"
-                 + (f"; {only_previous} metric(s) exist only in the previous version." if only_previous else ".")
-                 ) if previous_id else "This is the first version, so there is nothing to compare with.",
-                className="text-muted", style={"fontSize": "12px"}),
+            html.Div("Values exactly as computed for this version.", className="text-muted",
+                     style={"fontSize": "12px"}),
         ])
 
         table = dag.AgGrid(
@@ -396,18 +367,6 @@ def show_version_metrics(selected_rows, store):
                     {"field": "check_type",         "headerName": "Check Type", "minWidth": 200},
                     {"field": "metric_name",        "headerName": "Metric",        "flex": 2, "minWidth": 220},
                     {"field": "mean_value",         "headerName": "Mean",          "width": 110},
-                    {"field": "prev_mean",          "headerName": "Previous Mean", "width": 130},
-                    {"field": "change",             "headerName": "Change",        "width": 120,
-                     "cellStyle": {"function": """
-                         function(params) {
-                             var v = params.value || '';
-                             if (v === 'new')  return {color: '#4a9edd', fontWeight: '600'};
-                             if (v === 'same' || v === '—') return null;
-                             var n = parseFloat(v);
-                             if (!isNaN(n) && Math.abs(n) >= 25) return {color: '#ffa500', fontWeight: '700'};
-                             return null;
-                         }
-                     """}},
                     {"field": "stddev_value",       "headerName": "Std Dev",       "width": 110},
                     {"field": "min_value",          "headerName": "Min",           "width": 110},
                     {"field": "max_value",          "headerName": "Max",           "width": 110},

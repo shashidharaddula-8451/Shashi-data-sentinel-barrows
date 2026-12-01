@@ -119,8 +119,9 @@ Files changed:
                       values). Run mode (manual / custom / scheduled), window dates and business date no longer
                       play a part (e.g. Oct 1 -> Nov 1 is replaced by a new Oct 15 -> Nov 14). Baselines page:
                       one row per version with State, window start/end/days, run mode, Active From/Until,
-                      checks, metrics, data quality and job run; click a version for the values it holds and
-                      the change against the previous one. Validation Results page: every date uses the active
+                      checks, metrics, data quality and job run; click a version for the values it holds exactly
+                      as computed (no comparison columns). The active row reads "Until the next baseline"
+                      and a note shows the next scheduled 1st/15th run. Validation Results page: every date uses the active
                       baseline (no earliest-date restriction). Baseline Explorer: shows the active version only.
                       "Pending"/"Superseded" and the effective-date rule are removed.
 

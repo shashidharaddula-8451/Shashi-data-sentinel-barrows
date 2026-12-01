@@ -505,36 +505,6 @@ def _version(vid, eff, end, valid=10, insufficient=0, other=0, computed=None):
             "metric_rows": valid + insufficient + other, "checks": 5}
 
 
-def _metric(col, check, metric, mean):
-    return {"column_name": col, "check_type": check, "metric_name": metric,
-            "mean_value": str(mean), "mean_raw": mean}
-
-
-def test_compare_shows_percent_change_new_and_same_rows(baselines_page):
-    cmp = baselines_page.compare_with_previous
-    prev = [_metric("__table__", "VOLUME_ANOMALY", "daily_row_count", 1000.0),
-            _metric("reach", "NULL_SPIKE", "null_rate", 0.0977),
-            _metric("id", "SCHEMA_CONFORMANCE", "schema_col:bigint", 1.0),
-            _metric("gone", "NULL_SPIKE", "null_rate", 0.1)]
-    cur = [_metric("__table__", "VOLUME_ANOMALY", "daily_row_count", 1250.0),
-           _metric("reach", "NULL_SPIKE", "null_rate", 0.0977),
-           _metric("id", "SCHEMA_CONFORMANCE", "schema_col:bigint", 1.0),
-           _metric("placementId", "SCHEMA_CONFORMANCE", "schema_col:string", 1.0),
-           _metric("x", "NUMERIC_RANGE", "value_distribution", 5.0)]
-    rows, only_prev = cmp(cur, prev)
-    by = {(r["column_name"], r["metric_name"]): r for r in rows}
-    assert by[("__table__", "daily_row_count")]["change"] == "+25.0%"
-    assert by[("reach", "null_rate")]["change"] == "+0.0%"          # raw values, not the rounded 0.10
-    assert by[("id", "schema_col:bigint")]["change"] == "same"
-    assert by[("placementId", "schema_col:string")]["change"] == "new"
-    assert by[("x", "value_distribution")]["change"] == "new"
-    assert only_prev == 1                                           # 'gone' only exists in the previous version
-    first, _ = cmp(cur, [])
-    assert all(r["change"] == "—" for r in first)                   # first version: nothing to compare with
-    zero_prev = cmp([_metric("a", "NULL_SPIKE", "null_rate", 0.2)], [_metric("a", "NULL_SPIKE", "null_rate", 0.0)])[0]
-    assert zero_prev[0]["change"] == "n/a (was 0)"
-
-
 def _all_text(node):
     import json
     return json.dumps(node, default=str)
@@ -931,7 +901,7 @@ def test_a_new_baseline_becomes_active_at_once_and_the_old_one_becomes_inactive(
     assert s["newbasel"]["state"] == "Active" and s["oldbasel"]["state"] == "Inactive"
     assert s["oldbasel"]["state_note"] == "replaced by newbasel"
     assert (s["oldbasel"]["active_from"], s["oldbasel"]["active_until"]) == ("2026-11-02 02:00:00", "2026-11-15 02:00:00")
-    assert (s["newbasel"]["active_from"], s["newbasel"]["active_until"]) == ("2026-11-15 02:00:00", "now")
+    assert (s["newbasel"]["active_from"], s["newbasel"]["active_until"]) == ("2026-11-15 02:00:00", "Until the next baseline")
     rows = {r["version_id"]: r for r in baselines_page._version_grid_rows(list(s.values()))}
     assert (rows["oldbasel"]["window_start"], rows["oldbasel"]["window_end"]) == ("2026-10-01", "2026-11-01")
     assert (rows["newbasel"]["window_start"], rows["newbasel"]["window_end"]) == ("2026-10-15", "2026-11-14")
@@ -987,3 +957,11 @@ def test_the_page_names_the_active_version_and_counts_the_inactive_ones(baseline
         assert retired_word not in text
     assert store["states"] == {"newbasel0": "Active", "oldbasel0": "Inactive"}
     assert store["active_version_id"] == "newbasel0"
+
+
+def test_next_scheduled_refresh_follows_the_1st_15th_schedule(baselines_page):
+    from datetime import date
+    f = baselines_page.next_scheduled_refresh
+    assert f(date(2026, 12, 1)) == date(2026, 12, 15)
+    assert f(date(2026, 12, 15)) == date(2027, 1, 1)
+    assert f(date(2026, 12, 20)) == date(2027, 1, 1)
