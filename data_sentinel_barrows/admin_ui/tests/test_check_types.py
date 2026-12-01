@@ -762,3 +762,191 @@ def test_the_editor_is_captured_at_click_time_and_reaches_the_save(monkeypatch, 
     onboarding.run_onboarding(dict(pending, submission_id="editor-1"), SAVE_META, {}, {},
                               dict(SCHEDULES, is_modify_flow=True, recompute=True))
     assert seen["editor"] == "me@x.com"
+
+
+# ── The save: previous config deactivated by row id (the pandas-Timestamp crash) ──
+
+class _Frame:
+    """Tiny DataFrame stand-in: a list of dict rows."""
+    def __init__(self, rows, columns=None):
+        self.rows = rows
+        self.columns = columns if columns is not None else (list(rows[0].keys()) if rows else [])
+
+    @property
+    def empty(self):
+        return not self.rows
+
+    @property
+    def iloc(self):
+        return self.rows
+
+    def iterrows(self):
+        return iter(enumerate(self.rows))
+
+
+SAVE_TABLE_META = {"catalog": "c", "schema": "s", "table_name": "t", "fqn": "c.s.t", "ingestion_type": "FILE",
+                   "layer": "BRONZE", "ingestion_frequency": "DAILY", "date_column": "date"}
+SAVE_COLS = {
+    "reach": {"dtype": "INT", "nullable": True, "enabled": True,
+              "checks": ["NULL_SPIKE", "NULL_SPIKE", "NUMERIC_RANGE"], "warn_threshold": 5, "crit_threshold": 10},
+    "id": {"dtype": "BIGINT", "nullable": True, "enabled": True, "checks": ["NULL_SPIKE"],
+           "warn_threshold": 5, "crit_threshold": 10},
+}
+SAVE_TABLE_CHECKS = {"VOLUME_ANOMALY": {"enabled": True, "warn": 20, "crit": 50}}
+
+
+@pytest.fixture
+def save_env(monkeypatch):
+    env = types.SimpleNamespace(writes=[], existing_active=True, fail_deactivation=False)
+    monkeypatch.setattr(onboarding, "get_connection", lambda: _NS(close=lambda: None))
+
+    def fake_query(sql, params=None, conn=None):
+        if "uc1_table_registry_b" in sql and "is_active = true" in sql:
+            return _Frame([{"x": 1}] if env.existing_active else [])
+        return _Frame([])
+
+    def fake_write(sql, params=None, conn=None):
+        if env.fail_deactivation and "SET is_active = false" in sql:
+            raise RuntimeError("warehouse said no")
+        env.writes.append((sql, dict(params or {})))
+        return True
+
+    monkeypatch.setattr(onboarding, "execute_query", fake_query)
+    monkeypatch.setattr(onboarding, "execute_write", fake_write)
+    monkeypatch.setattr(onboarding, "_table_columns",
+                        lambda *a, **k: {"baseline_lag_days", "validation_lag_days", "change_reason"})
+    monkeypatch.setattr(onboarding, "_active_config_counts",
+                        lambda *a, **k: {"columns": 2, "column_validations": 3, "table_validations": 1})
+    monkeypatch.setattr(onboarding, "_verify_active_config_uniqueness", lambda *a, **k: [])
+    monkeypatch.setattr(onboarding, "_persist_table_lags", lambda *a, **k: None)
+    return env
+
+
+def _save_registry(editor="me@x.com"):
+    return onboarding._run_onboarding(SAVE_TABLE_META, SAVE_COLS, SAVE_TABLE_CHECKS,
+                                      {"is_modify_flow": True, "recompute": True}, editor=editor)
+
+
+def _inserted_ids(writes, table, prefix):
+    for sql, params in writes:
+        if sql.lstrip().startswith("INSERT INTO") and table in sql:
+            return {v for k, v in params.items() if k.startswith(prefix)}
+    return set()
+
+
+def test_deactivate_sql_keeps_only_the_new_rows_and_rejects_odd_ids():
+    new = "11111111-2222-4333-8444-555555555555"
+    sql = onboarding._deactivate_previous_sql("uc1_table_validation_registry_b", "table_validation_id", [new])
+    assert "SET is_active = false" in sql and f"table_validation_id NOT IN ('{new}')" in sql
+    assert "NOT IN" not in onboarding._deactivate_previous_sql("uc1_column_registry_b", "column_id", [])
+    with pytest.raises(ValueError):
+        onboarding._deactivate_previous_sql("t", "id", ["x'); DROP TABLE y; --"])
+
+
+def test_an_edit_deactivates_the_previous_config_by_id_without_timestamp_parameters(save_env):
+    result = _save_registry()
+    assert result["all_ok"] is True
+    # the pandas-Timestamp bind parameter made the old step crash; nothing like it may be sent now
+    for _, params in save_env.writes:
+        assert "batch_ts" not in params
+        assert all(isinstance(v, (str, int, float, bool, type(None))) for v in params.values())
+    deactivations = [(sql, p) for sql, p in save_env.writes if "SET is_active = false" in sql]
+    assert len(deactivations) == 3
+    expected = {
+        "uc1_column_registry_b": _inserted_ids(save_env.writes, "uc1_column_registry_b", "column_id_"),
+        "uc1_column_validation_registry_b": _inserted_ids(save_env.writes, "uc1_column_validation_registry_b",
+                                                          "column_validation_id_"),
+        "uc1_table_validation_registry_b": _inserted_ids(save_env.writes, "uc1_table_validation_registry_b",
+                                                         "table_validation_id_"),
+    }
+    for table, ids in expected.items():
+        sql = next(s for s, _ in deactivations if table in s)
+        assert ids and all(f"'{i}'" in sql for i in ids), table       # every NEW row is kept
+    assert next(s for s in result["steps"] if s["label"] == "Replaced previous configuration")["state"] == "done"
+
+
+def test_the_same_check_is_never_inserted_twice_and_the_editor_is_recorded(save_env):
+    _save_registry()
+    inserts = [p for sql, p in save_env.writes if "INSERT INTO" in sql and "uc1_column_validation_registry_b" in sql]
+    pairs = [(p[f"column_name_{i}"], p[f"validation_name_{i}"]) for p in inserts for i in range(20)
+             if f"column_name_{i}" in p]
+    assert sorted(pairs) == sorted(set(pairs)) and len(pairs) == 3
+    registry_update = next(p for sql, p in save_env.writes if "UPDATE" in sql and "uc1_table_registry_b" in sql)
+    assert registry_update["change_reason"] == "modify by me@x.com"
+
+
+def test_a_deactivation_failure_is_reported_not_raised(save_env):
+    save_env.fail_deactivation = True
+    result = _save_registry()                                         # used to raise out of the callback
+    step = next(s for s in result["steps"] if s["label"] == "Replaced previous configuration")
+    assert result["all_ok"] is False and step["state"] == "error" and "warehouse said no" in step["detail"]
+
+
+def test_a_new_registration_deactivates_nothing(save_env):
+    save_env.existing_active = False
+    assert _save_registry()["all_ok"] is True
+    assert not [1 for sql, _ in save_env.writes if "SET is_active = false" in sql]
+
+
+def test_a_crash_in_the_save_is_shown_in_the_window_and_the_button_comes_back(monkeypatch):
+    def boom(*a, **k):
+        raise RuntimeError("could not infer parameter type")
+    monkeypatch.setattr(onboarding, "_run_onboarding", boom)
+    body, status, poll_disabled, button_disabled = onboarding.run_onboarding(
+        {"pending": True, "submission_id": "crash-1"}, SAVE_META, {}, {}, {"is_modify_flow": True})
+    text = _all_text(body)
+    assert "Registry save failed." in text and "could not infer parameter type" in text
+    assert "no baseline, no jobs" in text
+    assert status["registry_ok"] is False and poll_disabled is True and button_disabled is False
+
+
+# ── Loading an edit: duplicates in the registry never show twice ──────────
+
+def test_edit_mode_shows_each_previously_selected_check_once_with_the_newest_settings(monkeypatch):
+    describe = _FakeDescribe([("start", "string"), ("end", "string")])
+    registry_row = {"source_type": "FILE", "ingestion_pattern": "BRONZE", "ingestion_frequency": "DAILY",
+                    "business_date_column": "start", "registered_timestamp": "2026-11-30 19:08:03",
+                    "registered_by": "onboarding_wizard", "baseline_lag_days": 1, "validation_lag_days": 1}
+    newest = {"column_name": "start", "is_active": True, "custom_parameters": None}
+    old = dict(newest)
+
+    def rule(check, warn, crit, base=newest):
+        return dict(base, validation_name=check, warning_threshold=warn, critical_threshold=crit)
+
+    frames = {
+        "DESCRIBE TABLE": describe,
+        "uc1_table_registry_b": _Frame([registry_row]),
+        "uc1_column_registry_b": _Frame([                                    # newest first
+            {"column_name": "start", "expected_data_type": "string", "is_nullable": True, "is_active": True},
+            {"column_name": "start", "expected_data_type": "string", "is_nullable": True, "is_active": False},
+            {"column_name": "end", "expected_data_type": "string", "is_nullable": True, "is_active": True}]),
+        "uc1_column_validation_registry_b": _Frame(
+            [rule("NULL_SPIKE", 7, 12), rule("DATE_VALIDITY", 7, 12)]
+            + [rule("NULL_SPIKE", 5, 10, old), rule("DATE_VALIDITY", 5, 10, old)] * 3),   # 4 copies saved so far
+        "uc1_table_validation_registry_b": _Frame(
+            [{"validation_name": "VOLUME_ANOMALY", "warning_threshold": 25, "critical_threshold": 60, "is_active": True}]
+            + [{"validation_name": "VOLUME_ANOMALY", "warning_threshold": 20, "critical_threshold": 50,
+                "is_active": True}] * 3),
+    }
+
+    def fake_query(sql, params=None, conn=None):
+        for key, frame in frames.items():
+            if key in sql:
+                return frame
+        return _Frame([])
+
+    monkeypatch.setattr(onboarding, "execute_query", fake_query)
+    meta, cols, checks, baseline = onboarding._load_modify_state("c.s.t", {})
+    assert cols["start"]["checks"] == ["NULL_SPIKE", "DATE_VALIDITY"]            # once each, not 4 times
+    assert (cols["start"]["warn_threshold"], cols["start"]["crit_threshold"]) == (7.0, 12.0)   # newest settings
+    assert cols["start"]["enabled"] is True                                       # newest row decides
+    assert (checks["VOLUME_ANOMALY"]["warn"], checks["VOLUME_ANOMALY"]["crit"]) == (25, 60)
+    assert meta["date_column"] == "start" and meta["layer"] == "BRONZE"
+    assert baseline["recompute"] is True and baseline["baseline_mode"] == onboarding.BASELINE_MODE_LAST30
+    assert not [k for k in baseline if k.startswith("_original")]
+
+
+def test_step2_never_renders_the_same_check_chip_twice():
+    row = onboarding._step2_col_row_base(
+        "start", "STRING", {"enabled": True, "checks": ["NULL_SPIKE", "DATE_VALIDITY", "NULL_SPIKE", "DATE_VALIDITY"]})
+    assert _find(row, {"type": "ob-col-checks", "index": "start"})["value"] == ["NULL_SPIKE", "DATE_VALIDITY"]

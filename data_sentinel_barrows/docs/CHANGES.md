@@ -102,6 +102,16 @@ Files changed:
                       ("modify by <signed-in user>"); the editor is captured when Onboard is clicked
                       because the background save has no request headers. registered_by keeps the creator.
 
+  FIX - edits crashed and duplicated the configuration (onboarding.py): the step that switches off
+                      the previous configuration bound a pandas Timestamp as a SQL parameter, which the
+                      connector rejects ("Could not infer parameter type"). The save crashed AFTER inserting
+                      the new rows, so the old rows stayed active (duplicates doubled with every edit, the
+                      same check appeared 4x in step 2) and the baseline run and job updates never happened.
+                      Now the previous rows are deactivated by id (everything active except the rows just
+                      inserted), which also cleans leftovers of earlier failed saves; a failure there is
+                      reported in the save window instead of crashing it. Loading an edit shows each check
+                      once with the newest settings; a check is never rendered or inserted twice.
+
 No table/DDL changes (uses existing custom_parameters column; per-value baseline rows).
 
 Open items:

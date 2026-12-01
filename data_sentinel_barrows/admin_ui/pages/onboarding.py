@@ -1082,6 +1082,7 @@ def _step2_col_row_base(cname: str, dtype: str, existing: dict,
         )
         if _is_check_enabled_for_selection(c)
     ]
+    checks    = list(dict.fromkeys(checks))          # never show the same check twice
     extra     = id_extra or {}
 
     def _id(kind):
@@ -2807,6 +2808,13 @@ def _render_baseline_modal_status(status: dict) -> html.Div:
     result_state = st.get("baseline_result_state", "")
     err = st.get("baseline_error", "")
 
+    if st.get("save_error"):
+        return html.Div([
+            dbc.Alert("Registry save failed.", color="danger", className="mb-2"),
+            dbc.Alert(["The save stopped with an error. Nothing further was run (no baseline, no jobs). ",
+                       html.Code(st["save_error"])], color="warning", className="mb-2"),
+        ])
+
     rows = [
         dbc.Alert("Registry saved ✓" if registry_ok else "Registry save failed.", color="success" if registry_ok else "danger", className="mb-2")
     ]
@@ -2904,6 +2912,24 @@ def _trigger_agent1_baseline_job(table_meta: dict, baseline: dict, job_id=None) 
         "message": "Baseline recompute job queued.",
     }
 
+_UUID_RE = _re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+
+def _deactivate_previous_sql(table_name: str, id_column: str, keep_ids) -> str:
+    """UPDATE that switches off every active row of a table except the ones just inserted."""
+    ids = [str(i) for i in (keep_ids or [])]
+    bad = [i for i in ids if not _UUID_RE.match(i)]
+    if bad:
+        raise ValueError(f"unexpected row id(s): {bad[:3]}")
+    keep = f"\n          AND {id_column} NOT IN ({', '.join(repr(i) for i in ids)})" if ids else ""
+    return (
+        f"UPDATE {PREFIX}{table_name}\n"
+        f"        SET is_active = false\n"
+        f"        WHERE fully_qualified_name = :fqn\n"
+        f"          AND is_active = true{keep}"
+    )
+
+
 def _change_reason(editor: str) -> str:
     """Stored in the registry on an edit: who changed the table (the row keeps its creator)."""
     editor = _re.sub(r"[^A-Za-z0-9@._\- ]", "", str(editor or "")).strip()[:120]
@@ -2950,9 +2976,6 @@ def _run_onboarding(
     new_counts = dict(old_counts)
     insert_failed_tables = []
 
-    # Batch timestamp is captured once before any insert in this run.
-    ts_df = execute_query("SELECT current_timestamp() AS ts", conn=conn)
-    batch_ts = ts_df.iloc[0]["ts"]
 
     existing_df = execute_query(
         f"""
@@ -3154,7 +3177,7 @@ def _run_onboarding(
     for cname, cfg in col_config.items():
         if not cfg.get("enabled", True):
             continue
-        for check_type in cfg.get("checks", []):
+        for check_type in dict.fromkeys(cfg.get("checks", [])):
             val_rows.append(f"""(
                 :column_validation_id_{i}, :fully_qualified_name, :column_name_{i},
                 :validation_name_{i}, true, :warning_threshold_{i},
@@ -3279,26 +3302,35 @@ def _run_onboarding(
                           + ", ".join(insert_failed_tables),
             })
         else:
-            for table_name in [
-                "uc1_column_registry_b",
-                "uc1_column_validation_registry_b",
-                "uc1_table_validation_registry_b",
-            ]:
-                execute_write(
-                    f"""
-                    UPDATE {PREFIX}{table_name}
-                    SET is_active = false
-                    WHERE fully_qualified_name = :fqn
-                      AND is_active = true
-                      AND created_timestamp < :batch_ts
-                    """,
-                    {"fqn": fqn, "batch_ts": batch_ts},
-                    conn=conn,
-                )
+            # Everything active that is NOT one of the rows just inserted is the previous setup (or
+            # leftovers of an earlier failed save). Selecting by id avoids timestamp bind parameters:
+            # the SQL connector cannot bind a pandas Timestamp, which used to crash this step after the
+            # inserts and left the old rows active (duplicates, no baseline run, no job update).
+            new_ids = {
+                "uc1_column_registry_b": ("column_id", [
+                    v for k, v in col_params.items() if k.startswith("column_id_")]),
+                "uc1_column_validation_registry_b": ("column_validation_id", [
+                    v for k, v in val_params.items() if k.startswith("column_validation_id_")]),
+                "uc1_table_validation_registry_b": ("table_validation_id", [
+                    v for k, v in tval_params.items() if k.startswith("table_validation_id_")]),
+            }
+            deactivation_error = None
+            try:
+                for table_name, (id_column, keep_ids) in new_ids.items():
+                    execute_write(
+                        _deactivate_previous_sql(table_name, id_column, keep_ids),
+                        {"fqn": fqn},
+                        conn=conn,
+                    )
+            except Exception as e:
+                logger.error(f"deactivating the previous configuration failed for {fqn}: {e}")
+                deactivation_error = str(e)[:200]
 
             new_counts = _active_config_counts(conn, fqn)
-            verification_errors = _verify_active_config_uniqueness(
-                conn, fqn, col_config or {}, table_checks or {}
+            verification_errors = (
+                [f"could not deactivate the previous configuration: {deactivation_error}"]
+                if deactivation_error else
+                _verify_active_config_uniqueness(conn, fqn, col_config or {}, table_checks or {})
             )
             if verification_errors:
                 all_ok = False
@@ -3495,10 +3527,16 @@ def run_onboarding(
     fqn   = table_meta.get("fqn", "")
 
     # Run onboarding registry/config writes
-    results = _run_onboarding(
-        table_meta, col_config, table_checks, baseline,
-        editor=str(status.get("editor") or ""),
-    )
+    try:
+        results = _run_onboarding(
+            table_meta, col_config, table_checks, baseline,
+            editor=str(status.get("editor") or ""),
+        )
+    except Exception as e:
+        logger.exception(f"saving {fqn} failed")
+        failed = {"pending": False, "fqn": fqn, "submission_id": submission_id, "registry_ok": False,
+                  "save_error": str(e)[:300], "can_retry": False, "baseline_run_active": False}
+        return _render_baseline_modal_status(failed), failed, True, False
 
     ok = bool(results.get("all_ok", False))
     out_status = {
@@ -4420,10 +4458,10 @@ def next_step2(
             allowed = set(get_available_checks_for_dtype(
                 dtype, cname, new_col[cname].get("profile")
             ))
-            new_col[cname]["checks"] = [
+            new_col[cname]["checks"] = list(dict.fromkeys(
                 c for c in selected
                 if c in allowed and _is_check_enabled_for_selection(c)
-            ]
+            ))
             new_col[cname]["warn_threshold"] = wa[i] if i < len(wa) else 5
             new_col[cname]["crit_threshold"] = cr[i] if i < len(cr) else 10
 
@@ -4847,13 +4885,16 @@ def _load_modify_state(fqn: str, table_meta: dict = None):
         SELECT column_name, expected_data_type, is_nullable, is_active
         FROM {PREFIX}uc1_column_registry_b
         WHERE fully_qualified_name = :fqn
+        ORDER BY created_timestamp DESC
         """,
         {"fqn": fqn},
     )
+    seen_columns = set()
     for _, row in df_cols.iterrows():
         cname = str(row.get("column_name") or "").strip()
-        if not cname:
+        if not cname or cname in seen_columns:      # newest row of a column wins
             continue
+        seen_columns.add(cname)
         dtype = str(row.get("expected_data_type") or "STRING")
         cfg = col_config.get(cname, {
             "dtype": dtype,
@@ -4880,6 +4921,7 @@ def _load_modify_state(fqn: str, table_meta: dict = None):
             custom_parameters
         FROM {PREFIX}uc1_column_validation_registry_b
         WHERE fully_qualified_name = :fqn
+        ORDER BY created_timestamp DESC
         """,
         {"fqn": fqn},
     )
@@ -4895,7 +4937,9 @@ def _load_modify_state(fqn: str, table_meta: dict = None):
             continue
         if not _is_check_enabled_for_selection(check):
             continue
-        rules_by_col.setdefault(cname, []).append(check)
+        if check in rules_by_col.setdefault(cname, []):
+            continue                                 # the same check saved twice: show it once
+        rules_by_col[cname].append(check)
         _p = params_from_json(row.get("custom_parameters"))
         if _p and check in CHECKS_WITH_PARAMS:
             params_by_col.setdefault(cname, {})[check] = _p
@@ -4929,9 +4973,11 @@ def _load_modify_state(fqn: str, table_meta: dict = None):
         SELECT validation_name, warning_threshold, critical_threshold, is_active
         FROM {PREFIX}uc1_table_validation_registry_b
         WHERE fully_qualified_name = :fqn
+        ORDER BY created_timestamp DESC
         """,
         {"fqn": fqn},
     )
+    seen_table_checks = set()
     for _, row in df_tbl_rules.iterrows():
         chk_id = str(row.get("validation_name") or "").strip()
         # Rows saved under the pipeline's canonical names map back to the UI ids.
@@ -4939,6 +4985,9 @@ def _load_modify_state(fqn: str, table_meta: dict = None):
                   "DUPLICATE_INGESTION": "DUPLICATE_CHECK"}.get(chk_id, chk_id)
         if chk_id not in table_checks or not _is_check_enabled_for_selection(chk_id):
             continue
+        if chk_id in seen_table_checks:              # newest row of a check wins
+            continue
+        seen_table_checks.add(chk_id)
         table_checks[chk_id] = {
             "enabled": bool(row.get("is_active", True)),
             "warn": row.get("warning_threshold"),
