@@ -1780,7 +1780,8 @@ def build_step4(prefill: dict = None) -> html.Div:
                     [html.Strong("The baseline will be recomputed. "),
                      "Any change to a table can affect its active baseline, so saving runs the baseline job "
                      "with the window above: the default (last 30 complete days) or the custom dates you chose. "
-                     "A new baseline version is created; the previous one stays in the history."],
+                     "The new baseline becomes the active one right away and is used by validation; the "
+                     "previous baseline becomes inactive and stays in the history."],
                     color="info", className="mb-2",
                  ) if is_modify_flow else html.Div()),
                 dbc.Checklist(
@@ -2826,6 +2827,10 @@ def _render_baseline_modal_status(status: dict) -> html.Div:
         rows.append(dbc.Alert(st["baseline_note"], color="secondary", className="mb-2"))
 
     if run_id:
+        rows.append(html.Small(
+            "When this run finishes, the new baseline becomes the active one used by validation; "
+            "the previous baseline becomes inactive (kept in the history).",
+            className="text-muted d-block mb-2"))
         status_text = f"Baseline job run {run_id}"
         if life_cycle:
             status_text += f" · {life_cycle}"

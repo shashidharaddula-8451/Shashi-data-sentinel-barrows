@@ -5,8 +5,8 @@ from dash import dcc, html, Input, Output, State, callback
 import dash_bootstrap_components as dbc
 import dash_ag_grid as dag
 import logging
-from datetime import date, datetime, timedelta
-from config.settings import DATABRICKS_HOST, TABLE_REGISTRY
+from datetime import date, datetime
+from config.settings import DATABRICKS_HOST
 from db.connection import execute_query
 from db.queries import (
     get_all_registered_tables,
@@ -65,9 +65,10 @@ layout = dbc.Container([
         dbc.CardHeader(html.H5("Baseline Versions", className="mb-0")),
         dbc.CardBody([
             html.Small(
-                "Every baseline run is kept as a version. Active is the version the validation "
-                "agent uses for the current business date (latest version effective on or before "
-                "it, whose window ended before it). Click a version to see its metrics.",
+                "Every baseline that is computed is kept as a version, whether it was started manually, "
+                "with custom dates or by the 1st/15th schedule. Only the NEWEST one is Active and used by "
+                "validation: when a new baseline is computed it becomes active immediately and the previous "
+                "one becomes Inactive. Click a version to see the values it holds.",
                 className="text-muted d-block mb-2",
             ),
             html.Div(id="baseline-versions-container"),
@@ -138,43 +139,41 @@ def _num(value):
 
 
 def _version_sort_key(version: dict):
-    return (_as_date(version.get("effective_date")) or date.min, str(version.get("computed_timestamp") or ""))
+    """Newest first = most recently computed (ties: later effective date)."""
+    return (str(version.get("computed_timestamp") or ""), _as_date(version.get("effective_date")) or date.min)
 
 
-def derive_version_states(versions: list, business_date: date) -> list:
+def derive_version_states(versions: list) -> list:
     """
-    Newest first, each with state / state_note / in_use_from / in_use_until.
-    Mirrors the validation agent's resolve_baseline_version: the ACTIVE version is the latest
-    one that is effective on or before the business date, whose window ended before it, and
-    that has usable (VALID / INSUFFICIENT_DATA) metrics.
+    ONE baseline is active per table: the newest version that finished computing and has usable
+    (VALID / INSUFFICIENT_DATA) metrics. Computing a new baseline makes it active immediately and every
+    older version inactive. The run mode (manual / custom / scheduled), the window dates and the
+    business date play no part. Mirrors resolve_baseline_version in 02_validation_agent.
+
+    Returns the versions newest first with: state (Active | Inactive), state_note,
+    active_from / active_until (computed time of this version / of the one that replaced it).
     """
     ordered = sorted((dict(v) for v in versions), key=_version_sort_key, reverse=True)
 
     def usable(v):
         return int(v.get("valid_rows") or 0) + int(v.get("insufficient_rows") or 0) > 0
 
-    def eligible(v):
-        eff, end = _as_date(v.get("effective_date")), _as_date(v.get("window_end"))
-        return bool(usable(v) and eff and eff <= business_date and (end is None or end < business_date))
-
-    active_id = next((v["baseline_version_id"] for v in ordered if eligible(v)), None)
-    for i, v in enumerate(ordered):
-        eff, end = _as_date(v.get("effective_date")), _as_date(v.get("window_end"))
-        v["in_use_from"], v["in_use_until"] = "—", "—"
+    usable_newest_first = [v for v in ordered if usable(v)]
+    active_id = usable_newest_first[0]["baseline_version_id"] if usable_newest_first else None
+    for v in ordered:
+        v["active_from"] = str(v.get("computed_timestamp") or "")[:19].replace("T", " ") or "—"
+        v["active_until"] = "—"
         if v["baseline_version_id"] == active_id:
-            v["state"], v["state_note"] = "Active", "in use by validation"
-            v["in_use_from"], v["in_use_until"] = str(eff), "now"
-        elif eff and eff > business_date:
-            v["state"], v["state_note"] = "Scheduled", f"takes effect {eff}"
+            v["state"], v["state_note"], v["active_until"] = "Active", "used by validation", "now"
         elif not usable(v):
-            v["state"], v["state_note"] = "Not usable", "no usable metrics"
-        elif end is not None and end >= business_date:
-            v["state"], v["state_note"] = "Not usable", "window ends on or after the business date"
+            v["state"], v["state_note"], v["active_from"] = "Inactive", "never active: no usable metrics", "—"
         else:
-            newer = [n for n in ordered[:i] if eligible(n)]
-            replaced_by = _as_date(newer[-1].get("effective_date")) if newer else None
-            v["state"], v["state_note"] = "Superseded", "replaced by a newer version"
-            v["in_use_from"], v["in_use_until"] = str(eff), str(replaced_by or "—")
+            replaced_by = next(n for n in reversed(usable_newest_first)            # the next newer usable one
+                               if _version_sort_key(n) > _version_sort_key(v))
+            v["state"] = "Inactive"
+            v["state_note"] = f"replaced by {str(replaced_by['baseline_version_id'])[:8]}"
+            v["active_until"] = str(replaced_by.get("computed_timestamp") or "")[:19].replace("T", " ") or "—"
+            v["replaced_by"] = str(replaced_by["baseline_version_id"])
     return ordered
 
 
@@ -222,22 +221,6 @@ def _run_link(run_id) -> str:
     return f"[{run_id}]({host}/jobs/runs/{run_id})"
 
 
-def _validation_lag_days(fqn: str) -> int:
-    try:
-        df = execute_query(
-            f"""
-            SELECT validation_lag_days FROM {TABLE_REGISTRY}
-            WHERE fully_qualified_name = :fqn AND is_active = true
-            ORDER BY registered_timestamp DESC LIMIT 1
-            """,
-            {"fqn": fqn},
-        )
-        value = df.iloc[0]["validation_lag_days"] if not df.empty else None
-        return max(1, int(value)) if value is not None and value == value else 1
-    except Exception:
-        return 1
-
-
 def _version_grid_rows(states: list) -> list:
     rows = []
     for v in states:
@@ -247,17 +230,16 @@ def _version_grid_rows(states: list) -> list:
             "state_note"   : v["state_note"],
             "version"      : str(v["baseline_version_id"])[:8],
             "version_id"   : str(v["baseline_version_id"]),
-            "effective"    : str(_as_date(v.get("effective_date")) or "—"),
             "window_start" : str(_as_date(v.get("window_start")) or "—"),
             "window_end"   : str(_as_date(v.get("window_end")) or "—"),
             "window_days"  : str(v.get("window_days") if v.get("window_days") is not None else "—"),
             "run_mode"     : str(v.get("run_mode") or "—"),
-            "computed"     : str(v.get("computed_timestamp") or "—")[:19],
+            "active_from"  : v["active_from"],
+            "active_until" : v["active_until"],
             "checks"       : int(v.get("checks") or 0),
             "metric_rows"  : total,
             "data_quality" : (f"{insufficient} of {total} metrics need more data"
                               if insufficient else "all metrics sufficient"),
-            "in_use"       : (f"{v['in_use_from']} → {v['in_use_until']}" if v["in_use_from"] != "—" else "—"),
             "job_run"      : _run_link(v.get("job_run_id")),
         })
     return rows
@@ -282,9 +264,7 @@ def load_versions(n_clicks, fqn):
                 "Run the baseline computation job to generate one."
             ), None
 
-        lag = _validation_lag_days(fqn)
-        business_date = date.today() - timedelta(days=lag)
-        states = derive_version_states(df.to_dict("records"), business_date)
+        states = derive_version_states(df.to_dict("records"))
         rows = _version_grid_rows(states)
         active = next((r for r in rows if r["state"] == "Active"), None)
 
@@ -293,24 +273,21 @@ def load_versions(n_clicks, fqn):
                 grid_id="baseline-versions-grid",
                 row_data=rows,
                 col_defs=[
-                    {"field": "state",        "headerName": "State", "minWidth": 120, "tooltipField": "state_note",
+                    {"field": "state",        "headerName": "State", "minWidth": 110, "tooltipField": "state_note",
                      "cellStyle": {"function": """
                          function(params) {
                              var v = params.value || '';
-                             if (v === 'Active')     return {color: '#00c851', fontWeight: '700'};
-                             if (v === 'Scheduled')  return {color: '#4a9edd', fontWeight: '600'};
-                             if (v === 'Not usable') return {color: '#ffa500', fontWeight: '600'};
+                             if (v === 'Active') return {color: '#00c851', fontWeight: '700'};
                              return {color: '#9a9a9a'};
                          }
                      """}},
                     {"field": "version",      "headerName": "Version",      "width": 110, "tooltipField": "version_id"},
-                    {"field": "effective",    "headerName": "Effective",    "width": 120},
                     {"field": "window_start", "headerName": "Window Start", "width": 125},
                     {"field": "window_end",   "headerName": "Window End",   "width": 125},
                     {"field": "window_days",  "headerName": "Days",         "width": 80},
                     {"field": "run_mode",     "headerName": "Run Mode",     "width": 115},
-                    {"field": "in_use",       "headerName": "In Use (from → until)", "minWidth": 200},
-                    {"field": "computed",     "headerName": "Computed At",  "minWidth": 170},
+                    {"field": "active_from",  "headerName": "Active From",  "minWidth": 170},
+                    {"field": "active_until", "headerName": "Active Until", "minWidth": 170},
                     {"field": "checks",       "headerName": "Checks",       "width": 90},
                     {"field": "metric_rows",  "headerName": "Metrics",      "width": 95},
                     {"field": "data_quality", "headerName": "Data Quality", "minWidth": 230},
@@ -320,12 +297,16 @@ def load_versions(n_clicks, fqn):
                 selection="single",
             )
         )
-        note = html.Small(
-            f"Active as of business date {business_date} (today minus the table's validation lag of {lag} day(s)). "
-            + (f"Active version: {active['version']}." if active else "No version is usable yet: validation would report NO_BASELINE."),
-            className="text-muted d-block mt-2",
-        )
-        store = {"fqn": fqn, "business_date": str(business_date),
+        inactive = len([r for r in rows if r["state"] == "Inactive"])
+        note = html.Div([
+            html.Div([html.Strong("Validation uses: "),
+                      (f"version {active['version']} ({active['run_mode']}, window {active['window_start']} to "
+                       f"{active['window_end']}, computed {active['active_from']})" if active else
+                       "no version yet, so validation would report NO_BASELINE")]),
+            html.Div(f"{inactive} older version(s) are inactive: kept for history, not used by validation.",
+                     className="text-muted", style={"fontSize": "12px"}) if inactive else html.Div(),
+        ], className="mt-2")
+        store = {"fqn": fqn,
                  "active_version_id": active["version_id"] if active else None,
                  "ordered_version_ids": [r["version_id"] for r in rows],
                  "states": {r["version_id"]: r["state"] for r in rows},

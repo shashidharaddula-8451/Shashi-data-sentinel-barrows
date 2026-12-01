@@ -179,96 +179,51 @@ def _select_dates(mode: str, single_date, start_date, end_date):
     return out
 
 
-def _baseline_preview_for_dates(fqn: str, selected_dates: list[date]) -> tuple[list[dict], list[str]]:
-    if not fqn or not selected_dates:
-        return [], []
-
-    max_date = max(selected_dates)
+def _active_baseline(fqn: str):
+    """The one baseline validation uses: the newest completed version (None if there is none)."""
     df = execute_query(
         f"""
-        SELECT
-            baseline_version_id,
-            window_start,
-            window_end,
-            baseline_status,
-            effective_date,
-            computed_timestamp
+        SELECT baseline_version_id, window_start, window_end, baseline_status, run_mode, computed_timestamp
         FROM {BASELINE_METRICS}
         WHERE fully_qualified_name = :fqn
           AND baseline_version_id IS NOT NULL
           AND baseline_status IN ('VALID', 'INSUFFICIENT_DATA')
-          AND effective_date <= :max_date
-          AND window_end < :max_date
+        ORDER BY computed_timestamp DESC, effective_date DESC
+        LIMIT 1
         """,
-        {"fqn": fqn, "max_date": max_date.isoformat()},
+        {"fqn": fqn},
     )
+    return None if df.empty else df.iloc[0]
 
-    if not df.empty:
-        for col in ["window_start", "window_end", "effective_date", "computed_timestamp"]:
-            if col in df.columns:
-                df[col] = pd.to_datetime(df[col], errors="coerce")
 
-    preview = []
-    missing = []
+def _baseline_preview_for_dates(fqn: str, selected_dates: list[date]) -> tuple[list[dict], list[str]]:
+    """Every selected date is validated against the same active baseline."""
+    if not fqn or not selected_dates:
+        return [], []
+    chosen = _active_baseline(fqn)
+    preview, missing = [], []
     for d in sorted(selected_dates):
-        chosen = None
-        if not df.empty:
-            cand = df[
-                (df["effective_date"].dt.date <= d)
-                & (df["window_end"].dt.date < d)
-            ]
-            if not cand.empty:
-                cand = cand.sort_values(["effective_date", "computed_timestamp"], ascending=[False, False])
-                chosen = cand.iloc[0]
-
         if chosen is None:
-            preview.append({
-                "date": d.isoformat(),
-                "baseline": "",
-                "window": "",
-                "status": "MISSING",
-            })
+            preview.append({"date": d.isoformat(), "baseline": "", "window": "", "status": "MISSING"})
             missing.append(d.isoformat())
-        else:
-            bid = str(chosen.get("baseline_version_id") or "")
-            ws = chosen.get("window_start")
-            we = chosen.get("window_end")
-            ws_s = ws.date().isoformat() if pd.notna(ws) else ""
-            we_s = we.date().isoformat() if pd.notna(we) else ""
-            preview.append({
-                "date": d.isoformat(),
-                "baseline": bid[:8],
-                "window": f"{ws_s} -> {we_s}",
-                "status": str(chosen.get("baseline_status") or ""),
-            })
-
+            continue
+        ws, we = pd.to_datetime(chosen.get("window_start"), errors="coerce"), pd.to_datetime(chosen.get("window_end"), errors="coerce")
+        preview.append({
+            "date": d.isoformat(),
+            "baseline": str(chosen.get("baseline_version_id") or "")[:8],
+            "window": f"{ws.date().isoformat() if pd.notna(ws) else ''} -> {we.date().isoformat() if pd.notna(we) else ''}",
+            "status": str(chosen.get("baseline_status") or ""),
+        })
     return preview, missing
 
 
 def _baseline_eligibility(fqn: str) -> tuple[date | None, str]:
+    """Any date can be validated once the table has an active baseline; there is no earliest date."""
     if not fqn:
         return None, "Select a table first."
-
-    df = execute_query(
-        f"""
-        SELECT MIN(window_end) AS min_window_end
-        FROM {BASELINE_METRICS}
-        WHERE fully_qualified_name = :fqn
-          AND baseline_version_id IS NOT NULL
-          AND baseline_status IN ('VALID', 'INSUFFICIENT_DATA')
-        """,
-        {"fqn": fqn},
-    )
-
-    if df.empty or df.iloc[0]["min_window_end"] is None:
-        return None, "No baseline window is available for this table yet."
-
-    min_end = pd.to_datetime(df.iloc[0]["min_window_end"], errors="coerce")
-    if pd.isna(min_end):
-        return None, "Baseline exists but has an invalid window_end value."
-
-    earliest = (min_end.date() + timedelta(days=1))
-    return earliest, ""
+    if _active_baseline(fqn) is None:
+        return None, "No baseline is available for this table yet."
+    return None, ""
 
 
 layout = dbc.Container([
@@ -616,14 +571,14 @@ def update_run_selector_and_preview(fqn, mode, single_date, start_date, end_date
         matched = [r for r in preview_rows if r.get("status") and r.get("status") != "MISSING"]
         compare_text = (
             f"Baseline coverage: {len(matched)}/{len(preview_rows)} selected dates matched; "
-            f"compare window rule = baseline.window_end < business_date"
+            f"every date is compared with the active (newest) baseline"
         )
         preview_table = dbc.Alert(compare_text, color="info", className="py-2 mb-0")
 
     missing_msg = html.Div()
     status_lines = []
     status_lines.append(html.Div(f"Latest complete date: {max_day.isoformat()}"))
-    status_lines.append(html.Div(f"Earliest validatable date from baseline: {(earliest_day.isoformat() if earliest_day else 'N/A')}"))
+    status_lines.append(html.Div("Baseline used: the active (newest) baseline of this table."))
     if missing_dates:
         status_lines.append(html.Div("Missing baseline for: " + ", ".join(missing_dates)))
     if disabled_reasons:

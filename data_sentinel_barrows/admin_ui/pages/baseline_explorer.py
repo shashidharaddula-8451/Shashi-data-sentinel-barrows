@@ -286,7 +286,13 @@ def load_baselines_for_table(fqn: str, agent: str) -> list:
                     baseline_status
                 FROM {A1_BASELINES}
                 WHERE fully_qualified_name = :fqn
-                                    AND baseline_version_id IS NOT NULL
+                  AND baseline_version_id = (
+                        SELECT b.baseline_version_id FROM {A1_BASELINES} b
+                        WHERE b.fully_qualified_name = :fqn
+                          AND b.baseline_version_id IS NOT NULL
+                          AND b.baseline_status IN ('VALID', 'INSUFFICIENT_DATA')
+                        ORDER BY b.computed_timestamp DESC, b.effective_date DESC
+                        LIMIT 1)
                 ORDER BY check_type, column_name
             """
         else:

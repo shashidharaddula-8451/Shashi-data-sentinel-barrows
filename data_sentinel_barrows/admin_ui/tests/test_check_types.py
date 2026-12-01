@@ -489,9 +489,12 @@ def test_history_edit_action(monkeypatch):
 def baselines_page(monkeypatch):
     monkeypatch.setitem(sys.modules, "dash_ag_grid", types.ModuleType("dash_ag_grid"))
     try:
-        return importlib.import_module("pages.baselines")
+        page = importlib.import_module("pages.baselines")
     except ImportError as exc:
         pytest.skip(f"baselines page not importable here: {exc}")
+    # the grid is only rendered in these tests, so a stand-in that keeps its properties is enough
+    monkeypatch.setattr(page.dag, "AgGrid", lambda **kw: {"args": (), "kwargs": kw}, raising=False)
+    return page
 
 
 def _version(vid, eff, end, valid=10, insufficient=0, other=0, computed=None):
@@ -500,49 +503,6 @@ def _version(vid, eff, end, valid=10, insufficient=0, other=0, computed=None):
             "computed_timestamp": computed or f"{eff} 02:00:00", "job_run_id": 1,
             "valid_rows": valid, "insufficient_rows": insufficient, "other_rows": other,
             "metric_rows": valid + insufficient + other, "checks": 5}
-
-
-def _states(page, versions, business_date):
-    from datetime import date as _d
-    out = page.derive_version_states(versions, _d.fromisoformat(business_date))
-    return {v["baseline_version_id"]: v for v in out}
-
-
-def test_latest_usable_version_is_active_and_the_older_one_is_superseded(baselines_page):
-    v1 = _version("v1", "2026-11-02", "2026-11-01")
-    v2 = _version("v2", "2026-11-17", "2026-11-16")
-    s = _states(baselines_page, [v1, v2], "2026-11-30")
-    assert s["v2"]["state"] == "Active" and s["v2"]["in_use_until"] == "now"
-    assert s["v1"]["state"] == "Superseded"
-    assert (s["v1"]["in_use_from"], s["v1"]["in_use_until"]) == ("2026-11-02", "2026-11-17")
-
-
-def test_future_version_is_scheduled_and_the_old_one_stays_active(baselines_page):
-    s = _states(baselines_page, [_version("v1", "2026-11-02", "2026-11-01"),
-                                 _version("v2", "2026-11-17", "2026-11-16")], "2026-11-10")
-    assert s["v1"]["state"] == "Active" and s["v2"]["state"] == "Scheduled"
-
-
-def test_version_is_not_usable_when_window_not_finished_or_no_usable_metrics(baselines_page):
-    s = _states(baselines_page, [_version("old", "2026-11-02", "2026-11-01"),
-                                 _version("open", "2026-11-17", "2026-11-30"),            # window ends on the business date
-                                 _version("empty", "2026-11-20", "2026-11-19", valid=0, insufficient=0, other=4)],
-                "2026-11-30")
-    assert s["open"]["state"] == "Not usable" and s["empty"]["state"] == "Not usable"
-    assert s["old"]["state"] == "Active"                       # falls back, exactly like validation does
-
-
-def test_no_usable_version_means_nothing_is_active(baselines_page):
-    s = _states(baselines_page, [_version("only", "2026-12-05", "2026-12-04")], "2026-11-30")
-    assert s["only"]["state"] == "Scheduled"
-    assert not [v for v in s.values() if v["state"] == "Active"]
-
-
-def test_insufficient_only_version_still_counts_as_usable(baselines_page):
-    s = _states(baselines_page, [_version("thin", "2026-11-02", "2026-11-01", valid=0, insufficient=7)], "2026-11-30")
-    assert s["thin"]["state"] == "Active"                      # validation accepts INSUFFICIENT_DATA baselines
-    rows = baselines_page._version_grid_rows(list(s.values()))
-    assert rows[0]["data_quality"] == "7 of 7 metrics need more data"
 
 
 def _metric(col, check, metric, mean):
@@ -783,6 +743,9 @@ class _Frame:
     def iterrows(self):
         return iter(enumerate(self.rows))
 
+    def to_dict(self, orient="records"):
+        return [dict(r) for r in self.rows]
+
 
 SAVE_TABLE_META = {"catalog": "c", "schema": "s", "table_name": "t", "fqn": "c.s.t", "ingestion_type": "FILE",
                    "layer": "BRONZE", "ingestion_frequency": "DAILY", "date_column": "date"}
@@ -950,3 +913,77 @@ def test_step2_never_renders_the_same_check_chip_twice():
     row = onboarding._step2_col_row_base(
         "start", "STRING", {"enabled": True, "checks": ["NULL_SPIKE", "DATE_VALIDITY", "NULL_SPIKE", "DATE_VALIDITY"]})
     assert _find(row, {"type": "ob-col-checks", "index": "start"})["value"] == ["NULL_SPIKE", "DATE_VALIDITY"]
+
+
+# ── Baseline versions: ONE active (the newest completed one), the rest inactive ──
+
+def _states(page, versions):
+    return {v["baseline_version_id"]: v for v in page.derive_version_states(versions)}
+
+
+def test_a_new_baseline_becomes_active_at_once_and_the_old_one_becomes_inactive(baselines_page):
+    # the example: a baseline for Oct 1 -> Nov 1 exists, then Oct 15 -> Nov 14 is computed
+    old = dict(_version("oldbasel", "2026-11-02", "2026-11-01", computed="2026-11-02 02:00:00"),
+               window_start="2026-10-01")
+    new = dict(_version("newbasel", "2026-11-15", "2026-11-14", computed="2026-11-15 02:00:00"),
+               window_start="2026-10-15")
+    s = _states(baselines_page, [old, new])
+    assert s["newbasel"]["state"] == "Active" and s["oldbasel"]["state"] == "Inactive"
+    assert s["oldbasel"]["state_note"] == "replaced by newbasel"
+    assert (s["oldbasel"]["active_from"], s["oldbasel"]["active_until"]) == ("2026-11-02 02:00:00", "2026-11-15 02:00:00")
+    assert (s["newbasel"]["active_from"], s["newbasel"]["active_until"]) == ("2026-11-15 02:00:00", "now")
+    rows = {r["version_id"]: r for r in baselines_page._version_grid_rows(list(s.values()))}
+    assert (rows["oldbasel"]["window_start"], rows["oldbasel"]["window_end"]) == ("2026-10-01", "2026-11-01")
+    assert (rows["newbasel"]["window_start"], rows["newbasel"]["window_end"]) == ("2026-10-15", "2026-11-14")
+    assert rows["oldbasel"]["state"] == "Inactive" and rows["newbasel"]["window_days"] == "32"
+
+
+def test_activation_does_not_wait_for_the_window_or_depend_on_the_run_mode(baselines_page):
+    manual = dict(_version("manual01", "2026-11-02", "2026-11-01", computed="2026-11-02 02:00:00"), run_mode="CUSTOM")
+    sched = dict(_version("sched001", "2026-12-01", "2099-01-01", computed="2026-12-01 02:00:00"), run_mode="SCHEDULED")
+    s = _states(baselines_page, [manual, sched])
+    assert s["sched001"]["state"] == "Active"                       # window end in the future does not matter
+    later_manual = dict(_version("manual02", "2026-11-05", "2026-11-04", computed="2026-12-03 09:00:00"), run_mode="INITIAL")
+    s = _states(baselines_page, [manual, sched, later_manual])
+    assert s["manual02"]["state"] == "Active"                       # newest wins, whatever started it
+    assert {v["state"] for k, v in s.items() if k != "manual02"} == {"Inactive"}
+
+
+def test_exactly_one_version_is_active_whatever_the_order_of_the_input(baselines_page):
+    import itertools
+    versions = [_version(f"v{i}", f"2026-11-0{i}", f"2026-10-0{i}", computed=f"2026-11-0{i} 02:00:00") for i in range(1, 5)]
+    for perm in itertools.permutations(versions):
+        states = _states(baselines_page, list(perm))
+        assert [k for k, v in states.items() if v["state"] == "Active"] == ["v4"]
+
+
+def test_a_newer_version_without_usable_metrics_never_replaces_the_active_one(baselines_page):
+    good = _version("good0001", "2026-11-02", "2026-11-01", computed="2026-11-02 02:00:00")
+    broken = _version("broken01", "2026-11-20", "2026-11-19", valid=0, insufficient=0, other=5,
+                      computed="2026-11-20 02:00:00")
+    s = _states(baselines_page, [good, broken])
+    assert s["good0001"]["state"] == "Active"
+    assert s["broken01"]["state"] == "Inactive" and s["broken01"]["state_note"].startswith("never active")
+    assert not [k for k, v in _states(baselines_page, [broken]).items() if v["state"] == "Active"]
+
+
+def test_a_version_with_only_thin_data_is_still_a_usable_active_baseline(baselines_page):
+    s = _states(baselines_page, [_version("thin0001", "2026-11-02", "2026-11-01", valid=0, insufficient=7)])
+    assert s["thin0001"]["state"] == "Active"
+    assert baselines_page._version_grid_rows(list(s.values()))[0]["data_quality"] == "7 of 7 metrics need more data"
+
+
+def test_the_page_names_the_active_version_and_counts_the_inactive_ones(baselines_page, monkeypatch):
+    rows = [dict(_version("newbasel0", "2026-11-15", "2026-11-14", computed="2026-11-15 02:00:00"),
+                 run_mode="SCHEDULED", window_start="2026-10-15"),
+            dict(_version("oldbasel0", "2026-11-02", "2026-11-01", computed="2026-11-02 02:00:00"),
+                 run_mode="CUSTOM", window_start="2026-10-01")]
+    monkeypatch.setattr(baselines_page, "execute_query", lambda *a, **k: _Frame(rows))
+    alert, container, store = baselines_page.load_versions(1, "c.s.t")
+    text = _all_text(container)
+    assert "Validation uses: " in text and "version newbasel" in text and "window 2026-10-15 to 2026-11-14" in text
+    assert "1 older version(s) are inactive" in text
+    for retired_word in ("Pending", "Superseded", "business date"):
+        assert retired_word not in text
+    assert store["states"] == {"newbasel0": "Active", "oldbasel0": "Inactive"}
+    assert store["active_version_id"] == "newbasel0"

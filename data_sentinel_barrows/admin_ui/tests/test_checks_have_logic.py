@@ -82,3 +82,12 @@ def test_baseline_job_fails_when_no_baseline_was_produced():
     # a green job with 0 records would leave validation on a stale baseline unnoticed
     assert "Baseline computation incomplete" in BASELINE
     assert "tables_failed > 0" in BASELINE and "records_written == 0" in BASELINE
+
+
+def test_validation_uses_the_newest_completed_baseline_only():
+    start = VALIDATION.index("def resolve_baseline_version")
+    body = VALIDATION[start:VALIDATION.index("def load_baseline", start)]
+    # the old rule made a new baseline wait for its window / effective date; the new one does not
+    assert 'F.col("window_end") <' not in body and 'F.col("effective_date") <=' not in body
+    assert 'orderBy(F.col("computed_timestamp").desc()' in body
+    assert "VALID" in body and "INSUFFICIENT_DATA" in body             # only usable baselines count

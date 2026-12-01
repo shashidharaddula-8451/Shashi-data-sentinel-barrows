@@ -50,7 +50,7 @@ def get_all_registered_tables():
                                 FROM {BASELINE_METRICS} b
                                 WHERE b.fully_qualified_name = {TABLE_REGISTRY}.fully_qualified_name
                                     AND b.baseline_version_id IS NOT NULL
-                                ORDER BY b.effective_date DESC, b.computed_timestamp DESC
+                                ORDER BY b.computed_timestamp DESC, b.effective_date DESC
                                 LIMIT 1
                         ) AS latest_baseline_version_id,
                         (
@@ -58,7 +58,7 @@ def get_all_registered_tables():
                                 FROM {BASELINE_METRICS} b
                                 WHERE b.fully_qualified_name = {TABLE_REGISTRY}.fully_qualified_name
                                     AND b.baseline_version_id IS NOT NULL
-                                ORDER BY b.effective_date DESC, b.computed_timestamp DESC
+                                ORDER BY b.computed_timestamp DESC, b.effective_date DESC
                                 LIMIT 1
                         ) AS latest_window_start,
                         (
@@ -66,7 +66,7 @@ def get_all_registered_tables():
                                 FROM {BASELINE_METRICS} b
                                 WHERE b.fully_qualified_name = {TABLE_REGISTRY}.fully_qualified_name
                                     AND b.baseline_version_id IS NOT NULL
-                                ORDER BY b.effective_date DESC, b.computed_timestamp DESC
+                                ORDER BY b.computed_timestamp DESC, b.effective_date DESC
                                 LIMIT 1
                         ) AS latest_window_end
         FROM {TABLE_REGISTRY}
@@ -400,7 +400,7 @@ def get_baseline_versions_for_table(fully_qualified_name: str):
         WHERE fully_qualified_name = :fully_qualified_name
           AND baseline_version_id IS NOT NULL
         GROUP BY baseline_version_id
-        ORDER BY effective_date DESC, computed_timestamp DESC
+        ORDER BY computed_timestamp DESC, effective_date DESC
     """
     return query, {"fully_qualified_name": fully_qualified_name}
 
