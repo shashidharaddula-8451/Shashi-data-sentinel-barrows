@@ -3930,10 +3930,8 @@ def show_date_justification(selected, analysis):
     lines = [html.Div(verdict["detail"], style={"fontSize": "13px"})]
     if verdict["range"]:
         lines.append(html.Div(verdict["range"], style=_ALERT_SUBTEXT))
-    if current_only:
-        lines.append(html.Div("Counted on current versions only (__END_AT IS NULL).", style=_ALERT_SUBTEXT))
-    if selected == rec and source == "rule":
-        lines.append(html.Div(f"Suggested by team rule: {reason}", style=_ALERT_SUBTEXT))
+    if selected == rec and reason:
+        lines.append(html.Div(reason, style=_ALERT_SUBTEXT))
     elif rec and selected != rec:
         lines.append(html.Div(f"Suggested instead: {rec}.", style=_ALERT_SUBTEXT))
     if verdict["warnings"]:

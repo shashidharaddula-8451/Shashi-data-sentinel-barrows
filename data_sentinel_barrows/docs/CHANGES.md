@@ -124,6 +124,21 @@ Files changed:
                       and a note shows the next scheduled 1st/15th run. Validation Results page: every date uses the active
                       baseline (no earliest-date restriction). Baseline Explorer: shows the active version only.
                       "Pending"/"Superseded" and the effective-date rule are removed.
+  DATE COLUMN (date_column_rules.py, onboarding.py): bronze_barrows_measurement now suggests
+                      __START_AT (arrival time) instead of `date`: measurement rows keep arriving days or
+                      weeks after their `date` (median 3 days, up to 92), while __START_AT is never more than
+                      1 day late in measurement, campaign and placement. The green justification box under the
+                      Date Column now shows only what the user needs: rows, days, rows per day, date range and
+                      a plain reason why the column works (no "team rule" or __END_AT wording). Tables already
+                      registered keep `date` until edited and their baseline recomputed.
+  VOLUME BASELINE PER DAY TYPE (01_baseline_computation, 02_validation_agent): besides the all-days
+                      daily_row_count baseline, 01 stores daily_row_count_weekday (Mon-Fri) and
+                      daily_row_count_weekend (Sat-Sun); a group needs 8 days (MIN_GROUP_SAMPLE_COUNT) because a
+                      30-day window holds only 8-9 weekend days. 02 compares a day with its own group when that
+                      group has enough days, otherwise with the all-days baseline, and records baseline_used /
+                      day_type in the check detail. The all-days baseline is looked up by metric name so the
+                      group rows are never picked instead. Volume only; column checks unchanged. __START_AT is
+                      documented as UTC (checked against 18 daily loads: newest value 18-58 min before commit).
 
 No table/DDL changes (uses existing custom_parameters column; per-value baseline rows).
 

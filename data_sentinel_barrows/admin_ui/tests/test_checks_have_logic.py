@@ -91,3 +91,67 @@ def test_validation_uses_the_newest_completed_baseline_only():
     assert 'F.col("window_end") <' not in body and 'F.col("effective_date") <=' not in body
     assert 'orderBy(F.col("computed_timestamp").desc()' in body
     assert "VALID" in body and "INSUFFICIENT_DATA" in body             # only usable baselines count
+
+
+# ── Volume baseline per day type (weekday / weekend) ──────────────────────
+
+def _volume_check(count):
+    """check_volume_anomaly lifted out of the notebook and run against a fake table."""
+    import datetime as dt
+    start = VALIDATION.index("def _tbl_thresholds")
+    end = VALIDATION.index("def load_schema_snapshot")
+
+    class _Df:
+        columns = ["__START_AT"]
+
+        def filter(self, *_):
+            return self
+        def count(self):
+            return count
+
+    class _F:
+        @staticmethod
+        def lit(v):
+            return v
+
+    ns = {"datetime": dt.datetime, "date": dt.date, "F": _F, "load_scoped_table": lambda *a: _Df(),
+          "biz_date_expr": lambda c: 0, "parse_custom_parameters": lambda v: {},
+          "build_result": lambda **kw: kw, "STATUS_INFO": "INFO", "STATUS_PASS": "PASS",
+          "STATUS_WARNING": "WARNING", "STATUS_CRITICAL": "CRITICAL", "STATUS_ERROR": "ERROR"}
+    exec(VALIDATION[start:end], ns)
+    return ns["check_volume_anomaly"]
+
+
+def _base(mean, enough=True):
+    return {"mean_value": mean, "stddev_value": 1.0, "min_value": 1.0, "max_value": 9.0,
+            "is_sufficient_data": enough}
+
+
+def test_a_weekend_day_is_compared_with_the_weekend_baseline():
+    import datetime as dt
+    check = _volume_check(2900)
+    sunday, tuesday = dt.date(2026, 11, 29), dt.date(2026, 12, 1)
+    groups = {"WEEKDAY": _base(4000.0), "WEEKEND": _base(3000.0)}
+    r = check("t", sunday, "__START_AT", {}, _base(3600.0), "run", groups)
+    assert r["check_detail"]["baseline_used"] == "WEEKEND" and r["check_status"] == "PASS"
+    r = _volume_check(2900)("t", tuesday, "__START_AT", {}, _base(3600.0), "run", groups)
+    assert r["check_detail"]["baseline_used"] == "WEEKDAY" and r["check_status"] == "WARNING"   # -27.5% vs 4000
+
+
+def test_a_group_without_enough_days_falls_back_to_the_all_days_baseline():
+    import datetime as dt
+    check = _volume_check(3500)
+    groups = {"WEEKEND": _base(3000.0, enough=False)}
+    r = check("t", dt.date(2026, 11, 29), "__START_AT", {}, _base(3600.0), "run", groups)
+    assert r["check_detail"]["baseline_used"] == "ALL_DAYS" and r["baseline_value"] == 3600.0
+    r = check("t", dt.date(2026, 11, 29), "__START_AT", {}, _base(3600.0), "run")    # no groups at all
+    assert r["check_detail"]["baseline_used"] == "ALL_DAYS"
+
+
+def test_baseline_notebook_stores_weekday_and_weekend_volume_with_fewer_required_days():
+    assert "MIN_GROUP_SAMPLE_COUNT = 8" in BASELINE
+    assert 'metric_name = "daily_row_count_" + day_type.lower()' in BASELINE
+    assert "min_samples = MIN_GROUP_SAMPLE_COUNT" in BASELINE
+    assert 'F.dayofweek("biz_day").isin(1, 7)' in BASELINE                  # Sunday = 1, Saturday = 7
+    # the all-days baseline is looked up by name so the group rows can never be picked instead
+    assert 'load_baseline(fqn, "VOLUME_ANOMALY", "__table__", "daily_row_count")' in VALIDATION

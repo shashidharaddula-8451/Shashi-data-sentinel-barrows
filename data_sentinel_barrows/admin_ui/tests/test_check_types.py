@@ -537,11 +537,12 @@ def test_text_inside_the_green_date_box_is_readable(monkeypatch):
              "first_day": "2026-06-28", "last_day": "2026-11-30"}
     monkeypatch.setattr(onboarding, "_date_column_stats", lambda *a, **k: stats)
     analysis = {"fqn": "c.s.t", "recommended_column": "__START_AT", "recommended_source": "rule",
-                "explanation": "Team rule: campaign and placement tables are versioned.",
+                "explanation": "Each row is stamped with the time it arrived.",
                 "candidates": [{"name": "__START_AT", "dtype": "string", "why": ""}], "is_scd2": True}
     alert = onboarding.show_date_justification("__START_AT", analysis)
     text = _all_text(alert)
-    assert "134 different days" in text and "Suggested by team rule" in text and "Dates run from" in text
+    assert "134 different days" in text and "stamped with the time it arrived" in text and "Dates run from" in text
+    assert "team rule" not in text.lower() and "__END_AT" not in text
     # grey (muted) text on the green alert was unreadable: no inner line may use the muted colour
     assert not [st for st in _styles(alert) if st.get("color") == onboarding.TEXT_MUTED]
 

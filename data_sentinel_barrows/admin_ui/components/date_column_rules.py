@@ -21,26 +21,30 @@
 import re
 
 # (rule name, regex on the TABLE NAME, date column, reason shown to the user)
-# Source: Vasu - "_start_at for campaign and placement, date for measurement".
+# The reason is what the user reads under the column, so it says why the column works.
+# Measurement rows keep arriving days or weeks after their 'date' (median 3 days, up to
+# 92), while __START_AT (arrival time) is never more than 1 day late in any of the three
+# bronze tables, so a day is complete once its load has landed.
 DATE_COLUMN_RULES = [
     (
         "barrows-bronze-campaign-placement",
         r"^bronze_barrows_(campaign|placement)$",
         "__START_AT",
-        "Team rule: campaign and placement tables are versioned (SCD2); "
-        "__START_AT is when each version landed.",
+        "Each row is stamped with the time it arrived, and it has never arrived more than a day "
+        "late, so each day's data is complete after the next morning's load.",
     ),
     (
         "barrows-bronze-measurement",
         r"^bronze_barrows_measurement$",
-        "date",
-        "Team rule: measurement tables are partitioned by their business 'date' column.",
+        "__START_AT",
+        "Rows are added days or weeks after their 'date', so 'date' would never be complete. "
+        "The arrival time is, so every day can be checked once its load has landed.",
     ),
     (
         "barrows-silver-gold-measurement",
         r"^(silver|gold)_barrows_measurement$",
         "measurement_date",
-        "Business date of each measurement row (silver/gold measurement tables).",
+        "The business date of each measurement row.",
     ),
 ]
 
@@ -133,8 +137,7 @@ def suggest_date_column(table_name: str, columns: list) -> dict:
         recommended = likely[0]["name"]
         source = "heuristic"
         explanation = (
-            f"Best date-like column by type and name ({_why(likely[0]['name'], likely[0]['dtype'])}). "
-            "No team rule exists for this table."
+            f"Best date column found in this table ({_why(likely[0]['name'], likely[0]['dtype'])})."
         )
 
     candidates = [

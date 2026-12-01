@@ -34,14 +34,15 @@ GOLD_PLACEMENT = [
 ]
 
 
-def test_bronze_measurement_uses_date_by_team_rule():
+def test_bronze_measurement_uses_arrival_time_because_date_keeps_filling_in():
     a = suggest_date_column("bronze_barrows_measurement", BRONZE_MEASUREMENT)
-    assert a["recommended_column"] == "date"
+    assert a["recommended_column"] == "__START_AT"
     assert a["recommended_source"] == "rule"
-    assert a["is_scd2"] is True and a["use_current_versions_only"] is True
+    assert a["is_scd2"] is True and a["use_current_versions_only"] is False
+    assert "team rule" not in a["explanation"].lower()          # the reason is shown to users as is
 
 
-def test_bronze_campaign_and_placement_use_start_at_by_team_rule():
+def test_bronze_campaign_and_placement_use_start_at():
     for table in ("bronze_barrows_campaign", "bronze_barrows_placement"):
         a = suggest_date_column(table, BRONZE_CAMPAIGN)
         assert a["recommended_column"] == "__START_AT", table
@@ -59,7 +60,7 @@ def test_silver_measurement_rule_and_heuristic_fallback():
 
 def test_rule_is_skipped_when_its_column_is_missing():
     cols = [{"name": "id", "dtype": "string"}, {"name": "updated_at", "dtype": "timestamp"}]
-    a = suggest_date_column("bronze_barrows_measurement", cols)         # no 'date' column
+    a = suggest_date_column("bronze_barrows_measurement", cols)         # no '__START_AT' column
     assert a["recommended_source"] == "heuristic" and a["recommended_column"] == "updated_at"
 
 
