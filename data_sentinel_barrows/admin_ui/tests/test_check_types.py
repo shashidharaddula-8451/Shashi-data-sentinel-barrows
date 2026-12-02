@@ -263,6 +263,9 @@ def test_the_validation_pipeline_is_validation_then_ai_summary_then_alerts_every
     assert keys == ["validation", "cond_ai_summary", "ai_summary", "alerts"]
     deps = {t["task_key"]: [d["task_key"] for d in t.get("depends_on", [])] for t in body["tasks"]}
     assert deps["ai_summary"] == ["cond_ai_summary"] and deps["alerts"] == ["ai_summary"]
+    cond = next(x for x in body["tasks"] if x["task_key"] == "cond_ai_summary")
+    assert "timeout_seconds" not in cond                  # Databricks: "If/else condition task cannot be timed out"
+    assert all("timeout_seconds" in x for x in body["tasks"] if "notebook_task" in x)
     defaults = {p["name"]: p["default"] for p in body["parameters"]}
     assert defaults["business_date"] == "" and defaults["table_filter"] == ""             # all active tables
     assert defaults["triggered_by"] == "SCHEDULED"      # the Validate button passes triggered_by=UI:<email>

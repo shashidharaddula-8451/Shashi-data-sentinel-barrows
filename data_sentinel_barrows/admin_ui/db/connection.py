@@ -237,8 +237,8 @@ def job_body(kind: str, notify_email: str = "") -> dict:
                 "run_validation": "{{job.parameters.run_validation}}",
                 "triggered_by": "{{job.parameters.triggered_by}}", **common,
                 "job_run_id": "{{job.run_id}}"}, max_retries=1, **on_failure),
+            # an if/else condition task cannot have a timeout (the Jobs API rejects the job)
             {"task_key": "cond_ai_summary", "depends_on": [{"task_key": "validation"}], "run_if": "ALL_DONE",
-             "timeout_seconds": 3600,
              "condition_task": {"left": "{{tasks.validation.values.validation_run_ids}}",
                                 "op": "EQUAL_TO", "right": "[]"}},
             task("ai_summary", "03_ai_summarization", {
