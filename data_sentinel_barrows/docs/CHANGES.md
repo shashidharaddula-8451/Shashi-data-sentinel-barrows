@@ -157,6 +157,16 @@ Files changed:
                       completed run (anything but WAITING_FOR_DATA / NO_BASELINE) are skipped, so the job may
                       safely run twice a day; a business_date given by hand always runs. DS_AGENT1_VALIDATION_JOB_ID
                       is no longer used by the app.
+  SHARED JOBS ARE FOUND OR CREATED BY NAME (onboarding.py, app.yaml): the app no longer needs job ids from
+                      app resources (they pointed at deleted jobs: "Job ... does not exist"). _ensure_shared_job
+                      uses the id from DS_AGENT1_BASELINE_JOB_ID only while that job still exists, otherwise finds
+                      the job by name, otherwise creates it (after checking the notebooks exist under
+                      DS_AGENT1_NOTEBOOK_ROOT) and reports that in the save modal. "DataSentinel Agent1 -
+                      Baseline Computation": notebook 01, 1st/15th 02:00 UTC, 30 days ending yesterday.
+                      "DataSentinel Agent1 - Validation, AI Summary and Alerts": 02 -> 03 -> 04, daily 06:30 UTC.
+                      Both: all active tables (blank table_filter), failure email to the editor. An existing job
+                      is never changed, so the platform team keeps the schedule. app.yaml drops the two
+                      valueFrom job entries and adds DS_AGENT1_NOTEBOOK_ROOT.
 
 No table/DDL changes (uses existing custom_parameters column; per-value baseline rows).
 

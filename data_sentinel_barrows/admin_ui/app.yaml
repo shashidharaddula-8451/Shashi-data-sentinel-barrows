@@ -23,12 +23,10 @@ env:
   - name: "TARGET_SCHEMA"
     value: "s819534"
 
-  # Lakeflow job resource key that resolves to the Agent1 job_id.
-  # Configure this resource with CAN_MANAGE_RUN permission in app resources.
-  - name: "DS_AGENT1_BASELINE_JOB_ID"
-    valueFrom: "agent1-baseline-job"
-  - name: "DS_AGENT1_VALIDATION_JOB_ID"
-    valueFrom: "agent1-validation-job"
+  # The two shared Agent 1 jobs (baseline; validation -> AI summary -> alerts) are found by name and
+  # created by the app when missing, so no job id is configured here. The jobs run these notebooks.
+  - name: "DS_AGENT1_NOTEBOOK_ROOT"
+    value: "/Workspace/Users/s819534@8451.com/Shashi-data-sentinel-barrows-dev/data_sentinel_barrows"
 
   - name: "DS_DATE_SUGGESTION_ENDPOINT"
     value: "databricks-gpt-oss-20b"

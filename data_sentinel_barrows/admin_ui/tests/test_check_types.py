@@ -148,20 +148,53 @@ class _NS:
 
 
 class _FakeJobsApi:
-    """Just enough of w.jobs to prove the shared baseline job is started for one table."""
+    """Just enough of the Databricks client: jobs.get / list / run_now, workspace.get_status, jobs/create."""
     def __init__(self):
-        self.runs = []
+        self.runs, self.created, self.jobs, self.missing_notebooks = [], [], {}, set()
+        self.next_id = 5000
+        self.jobs_api = self
+        self.workspace = _NS(get_status=self._get_status)
+        self.api_client = _NS(do=self._do)
+
+    @property
+    def jobs(self_):          # w.jobs is the fake itself
+        return self_
+
+    @jobs.setter
+    def jobs(self_, value):
+        self_._jobs = value
+
+    def get(self, job_id):
+        if int(job_id) not in self._jobs:
+            raise RuntimeError(f"Job {job_id} does not exist.")
+        return _NS(job_id=int(job_id))
+
+    def list(self, name=None):
+        return [_NS(job_id=i, settings=_NS(name=b["name"])) for i, b in self._jobs.items() if b["name"] == name]
 
     def run_now(self, job_id, job_parameters):
         self.runs.append((job_id, job_parameters))
         return _NS(run_id=777)
 
+    def _get_status(self, path):
+        if path in self.missing_notebooks:
+            raise RuntimeError("RESOURCE_DOES_NOT_EXIST")
+        return _NS(path=path)
+
+    def _do(self, method, url, body=None):
+        assert (method, url) == ("POST", "/api/2.1/jobs/create")
+        self.next_id += 1
+        self._jobs[self.next_id] = body
+        self.created.append(body)
+        return {"job_id": self.next_id}
+
 
 @pytest.fixture
 def fake_jobs(monkeypatch):
     api = _FakeJobsApi()
-    monkeypatch.setattr(onboarding, "_workspace_client_pat", lambda: _NS(jobs=api))
-    monkeypatch.setattr(onboarding, "DS_AGENT1_BASELINE_JOB_ID", "110")
+    monkeypatch.setattr(onboarding, "_workspace_client_pat", lambda: api)
+    monkeypatch.setattr(onboarding, "DS_AGENT1_BASELINE_JOB_ID", "")
+    monkeypatch.delenv("DS_AGENT1_VALIDATION_JOB_ID", raising=False)
     monkeypatch.setattr(onboarding, "DATABRICKS_HOST", "adb.example.net")
     return api
 
@@ -180,25 +213,64 @@ def test_wizard_has_five_steps_and_no_schedule_step():
 def test_per_table_job_and_schedule_code_is_gone():
     for name in ("_upsert_table_job", "_table_job_names", "_find_table_job", "_table_job_settings",
                  "_job_summary", "_job_review_line", "_build_quartz_cron", "_build_baseline_cron",
-                 "next_step5", "update_schedule_controls", "DS_AGENT1_VALIDATION_JOB_ID"):
+                 "next_step5", "update_schedule_controls"):
         assert not hasattr(onboarding, name), name
 
 
-def test_baseline_is_started_on_the_shared_job_for_this_table_only(fake_jobs):
+def test_a_missing_baseline_job_is_created_and_started_for_this_table_only(fake_jobs):
     baseline = {"baseline_mode": onboarding.BASELINE_MODE_CUSTOM,
                 "window_start": "2026-10-15", "window_end": "2026-11-14"}
-    r = onboarding._trigger_agent1_baseline_job(dict(TABLE), baseline)
-    assert r["ok"] and fake_jobs.runs[-1][0] == 110
+    r = onboarding._trigger_agent1_baseline_job(dict(TABLE), baseline, "me@x.com")
+    assert r["ok"] and len(fake_jobs.created) == 1
+    assert "did not exist, so it was created" in r["job_created_note"]
+    job_id = fake_jobs.runs[-1][0]
     params = fake_jobs.runs[-1][1]
     assert params["table_filter"] == "c.s.t" and params["run_mode"] == "CUSTOM"
     assert (params["baseline_start"], params["baseline_end"]) == ("2026-10-15", "2026-11-14")
-    assert r["run_url"] == "https://adb.example.net/jobs/110/runs/777"
+    assert r["run_url"] == f"https://adb.example.net/jobs/{job_id}/runs/777"
+    body = fake_jobs.created[0]
+    assert body["name"] == onboarding.SHARED_JOB_NAMES["baseline"]
+    assert body["schedule"]["quartz_cron_expression"] == "0 0 2 1,15 * ?" and body["schedule"]["timezone_id"] == "UTC"
+    assert [t["task_key"] for t in body["tasks"]] == ["baseline"]
+    assert body["tasks"][0]["notebook_task"]["notebook_path"].endswith("/agent1/pipeline/01_baseline_computation")
+    assert {p["name"]: p["default"] for p in body["parameters"]}["table_filter"] == ""      # blank = every active table
+    assert body["email_notifications"]["on_failure"] == ["me@x.com"]
 
 
-def test_baseline_run_needs_the_shared_job_to_be_configured(monkeypatch):
-    monkeypatch.setattr(onboarding, "DS_AGENT1_BASELINE_JOB_ID", "")
+def test_an_existing_job_is_reused_and_never_changed(fake_jobs):
+    first = onboarding._ensure_shared_job("baseline")
+    again = onboarding._ensure_shared_job("baseline")
+    assert first["created"] and again["ok"] and not again["created"] and again["job_id"] == first["job_id"]
+    assert len(fake_jobs.created) == 1
+
+
+def test_a_stale_job_id_from_the_app_resource_is_ignored(fake_jobs, monkeypatch):
+    monkeypatch.setattr(onboarding, "DS_AGENT1_BASELINE_JOB_ID", "186390768559684")      # deleted job
+    r = onboarding._ensure_shared_job("baseline")
+    assert r["ok"] and r["created"] and r["job_id"] != 186390768559684
+    monkeypatch.setattr(onboarding, "DS_AGENT1_BASELINE_JOB_ID", str(r["job_id"]))        # valid id is honoured
+    assert onboarding._ensure_shared_job("baseline") == dict(r, created=False, message="")
+
+
+def test_the_validation_pipeline_is_validation_then_ai_summary_then_alerts_every_day(fake_jobs):
+    r = onboarding._ensure_shared_job("validation")
+    body = fake_jobs.created[-1]
+    assert r["created"] and body["name"] == onboarding.SHARED_JOB_NAMES["validation"]
+    assert body["schedule"]["quartz_cron_expression"] == "0 30 6 * * ?"
+    keys = [t["task_key"] for t in body["tasks"]]
+    assert keys == ["validation", "cond_ai_summary", "ai_summary", "alerts"]
+    deps = {t["task_key"]: [d["task_key"] for d in t.get("depends_on", [])] for t in body["tasks"]}
+    assert deps["ai_summary"] == ["cond_ai_summary"] and deps["alerts"] == ["ai_summary"]
+    defaults = {p["name"]: p["default"] for p in body["parameters"]}
+    assert defaults["business_date"] == "" and defaults["table_filter"] == ""             # all active tables
+    assert "email_notifications" not in body                                              # no editor given
+
+
+def test_creation_is_refused_with_a_clear_message_when_the_notebooks_are_missing(fake_jobs):
+    fake_jobs.missing_notebooks = {f"{onboarding.AGENT1_NOTEBOOK_ROOT}/agent1/pipeline/01_baseline_computation"}
     r = onboarding._trigger_agent1_baseline_job(dict(TABLE), {})
-    assert not r["ok"] and "DS_AGENT1_BASELINE_JOB_ID" in r["message"]
+    assert not r["ok"] and "01_baseline_computation" in r["message"] and "DS_AGENT1_NOTEBOOK_ROOT" in r["message"]
+    assert fake_jobs.created == [] and fake_jobs.runs == []
 
 
 # ── Edit mode: open a registered table from Onboarding History ────────────
@@ -469,12 +541,14 @@ def save_flow(monkeypatch):
     calls = []
     monkeypatch.setattr(onboarding, "_run_onboarding", lambda *a, **k: {"all_ok": True})
 
-    def trigger(table_meta, baseline):
+    def trigger(table_meta, baseline, notify_email=""):
         calls.append(("run_baseline", baseline.get("window_start"), baseline.get("window_end"),
                       baseline.get("baseline_mode")))
         return {"ok": True, "run_id": 9, "run_url": "u", "job_parameters": {}}
 
     monkeypatch.setattr(onboarding, "_trigger_agent1_baseline_job", trigger)
+    monkeypatch.setattr(onboarding, "_ensure_shared_job", lambda kind, email="": {
+        "ok": True, "created": False, "job_id": 1, "message": ""})
     monkeypatch.setattr(onboarding, "_persist_last_baseline_run_id", lambda *a, **k: None)
     return calls
 

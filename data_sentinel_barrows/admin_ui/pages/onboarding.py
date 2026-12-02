@@ -2370,11 +2370,134 @@ def _workspace_client_pat() -> WorkspaceClient:
     )
 
 
-# ── Jobs ──────────────────────────────────────────────────────────────────
-# Schedules are owned by the platform team, not by the wizard: ONE shared validation job runs
-# daily for every active table, and ONE shared baseline job refreshes every active table on the
-# 1st and 15th. Onboarding or editing a table only registers it and starts the shared baseline job
-# once for that table (table_filter), so its first baseline is available straight away.
+# ── Shared jobs ───────────────────────────────────────────────────────────
+# Schedules are owned by the platform team, not by the wizard. Two shared jobs serve every table:
+#   baseline    : refreshes the baseline of every active table on the 1st and 15th (30 days ending yesterday)
+#   validation  : validation -> AI summary -> Teams alerts, daily, for every active table
+# The app never stores a job id: it finds each job by name (or by the id in the app resource, when that
+# job still exists) and CREATES it when it is missing. An existing job is never changed, so the platform
+# team keeps control of its schedule. Saving a table starts the baseline job once for that table.
+
+AGENT1_NOTEBOOK_ROOT = os.environ.get(
+    "DS_AGENT1_NOTEBOOK_ROOT",
+    "/Workspace/Users/s819534@8451.com/Shashi-data-sentinel-barrows-dev/data_sentinel_barrows",
+).rstrip("/")
+SHARED_JOB_NAMES = {
+    "baseline"  : "DataSentinel Agent1 - Baseline Computation",
+    "validation": "DataSentinel Agent1 - Validation, AI Summary and Alerts",
+}
+SHARED_JOB_CRONS = {"baseline": "0 0 2 1,15 * ?", "validation": "0 30 6 * * ?"}
+SHARED_JOB_SCHEDULE_TEXT = {
+    "baseline"  : "the 1st and 15th of every month at 02:00 UTC",
+    "validation": "every day at 06:30 UTC",
+}
+_SHARED_JOB_ENV = {"baseline": "DS_AGENT1_BASELINE_JOB_ID", "validation": "DS_AGENT1_VALIDATION_JOB_ID"}
+
+
+def _shared_job_body(kind: str, notify_email: str = "") -> dict:
+    """Jobs API create body for a shared job (same tasks and parameters as agent1/infrastructure)."""
+    pipe = f"{AGENT1_NOTEBOOK_ROOT}/agent1/pipeline"
+    catalog = os.environ.get("TARGET_CATALOG", "learning_dev")
+    schema = os.environ.get("TARGET_SCHEMA", "s819534")
+    common = {"catalog": "{{job.parameters.catalog}}", "schema": "{{job.parameters.schema}}"}
+    notify = [notify_email] if "@" in (notify_email or "") else []
+    on_failure = {"email_notifications": {"on_failure": notify}} if notify else {}
+
+    def task(key, notebook, params, depends=None, **extra):
+        body = {"task_key": key, "timeout_seconds": 3600,
+                "notebook_task": {"notebook_path": f"{pipe}/{notebook}", "source": "WORKSPACE",
+                                  "base_parameters": params}}
+        if depends:
+            body["depends_on"] = depends
+        body.update(extra)
+        return body
+
+    if kind == "baseline":
+        params = [("run_mode", "SCHEDULED"), ("table_filter", ""), ("as_of_date", ""), ("baseline_start", ""),
+                  ("baseline_end", ""), ("window_days", "30"), ("window_policy", "MONTH"),
+                  ("refresh_days", "1,15"), ("catalog", catalog), ("schema", schema)]
+        tasks = [task("baseline", "01_baseline_computation", {
+            "run_mode": "{{job.parameters.run_mode}}", "table_filter": "{{job.parameters.table_filter}}",
+            "baseline_start": "{{job.parameters.baseline_start}}", "baseline_end": "{{job.parameters.baseline_end}}",
+            "window_days": "{{job.parameters.window_days}}", "window_policy": "{{job.parameters.window_policy}}",
+            "refresh_days": "{{job.parameters.refresh_days}}", "as_of_date": "{{job.parameters.as_of_date}}",
+            **common, "job_run_id": "{{job.run_id}}"}, max_retries=1, **on_failure)]
+    else:
+        params = [("business_date", ""), ("table_filter", ""), ("baseline_version_id", ""),
+                  ("run_validation", "true"), ("catalog", catalog), ("schema", schema)]
+        tasks = [
+            task("validation", "02_validation_agent", {
+                "business_date": "{{job.parameters.business_date}}", "table_filter": "{{job.parameters.table_filter}}",
+                "baseline_version_id": "{{job.parameters.baseline_version_id}}",
+                "run_validation": "{{job.parameters.run_validation}}", **common,
+                "job_run_id": "{{job.run_id}}"}, max_retries=1, **on_failure),
+            {"task_key": "cond_ai_summary", "depends_on": [{"task_key": "validation"}], "run_if": "ALL_DONE",
+             "timeout_seconds": 3600,
+             "condition_task": {"left": "{{tasks.validation.values.validation_run_ids}}",
+                                "op": "EQUAL_TO", "right": "[]"}},
+            task("ai_summary", "03_ai_summarization", {
+                **common, "validation_run_ids": "{{tasks.validation.values.validation_run_ids}}"},
+                depends=[{"task_key": "cond_ai_summary", "outcome": "false"}]),
+            task("alerts", "04_teams_alert_dispatcher", dict(common), depends=[{"task_key": "ai_summary"}]),
+        ]
+    body = {
+        "name": SHARED_JOB_NAMES[kind],
+        "schedule": {"quartz_cron_expression": SHARED_JOB_CRONS[kind], "timezone_id": "UTC",
+                     "pause_status": "UNPAUSED"},
+        "max_concurrent_runs": 1,
+        "queue": {"enabled": True},
+        "parameters": [{"name": n, "default": d} for n, d in params],
+        "tasks": tasks,
+    }
+    if notify:
+        body["email_notifications"] = {"on_failure": notify, "no_alert_for_skipped_runs": True}
+    return body
+
+
+def _ensure_shared_job(kind: str, notify_email: str = "") -> dict:
+    """
+    Id of the shared job of `kind`, created when it does not exist.
+    Returns {ok, job_id, created, name, message}. Never raises, never edits an existing job.
+    """
+    name = SHARED_JOB_NAMES[kind]
+    out = {"ok": False, "kind": kind, "name": name, "created": False, "job_id": None, "message": ""}
+    try:
+        w = _workspace_client_pat()
+        configured = (DS_AGENT1_BASELINE_JOB_ID if kind == "baseline"
+                      else os.environ.get(_SHARED_JOB_ENV[kind], "")).strip()
+        if configured.isdigit():
+            try:
+                w.jobs.get(int(configured))
+                out.update(ok=True, job_id=int(configured))
+                return out
+            except Exception:
+                pass                                   # stale id (job deleted): look it up by name instead
+        for job in w.jobs.list(name=name):
+            if (getattr(getattr(job, "settings", None), "name", None) or "") == name:
+                out.update(ok=True, job_id=int(job.job_id))
+                return out
+        body = _shared_job_body(kind, notify_email)
+        missing = []
+        for t in body["tasks"]:
+            path = (t.get("notebook_task") or {}).get("notebook_path")
+            if path:
+                try:
+                    w.workspace.get_status(path)
+                except Exception:
+                    missing.append(path)
+        if missing:
+            out["message"] = ("The shared job does not exist and cannot be created: notebook(s) not found: "
+                              + ", ".join(missing) + ". Set DS_AGENT1_NOTEBOOK_ROOT to the folder that holds them.")
+            return out
+        created = w.api_client.do("POST", "/api/2.1/jobs/create", body=body)
+        out.update(ok=True, created=True, job_id=int(created["job_id"]),
+                   message=f"The shared {kind} job did not exist, so it was created: {name} "
+                           f"({SHARED_JOB_SCHEDULE_TEXT[kind]}).")
+    except Exception as e:
+        logger.error(f"shared {kind} job could not be resolved: {e}")
+        out["message"] = f"The shared {kind} job could not be found or created: {str(e)[:250]}"
+    return out
+
 
 def _workspace_url(path: str) -> str:
     host = (DATABRICKS_HOST or "").strip().rstrip("/")
@@ -2428,6 +2551,10 @@ def _render_baseline_modal_status(status: dict) -> html.Div:
                               color="secondary", className="mb-2"))
     if st.get("baseline_note"):
         rows.append(dbc.Alert(st["baseline_note"], color="secondary", className="mb-2"))
+    if st.get("shared_jobs_note"):
+        rows.append(dbc.Alert(st["shared_jobs_note"], color="info", className="mb-2"))
+    if st.get("shared_jobs_warning"):
+        rows.append(dbc.Alert(st["shared_jobs_warning"], color="warning", className="mb-2"))
 
     if run_id:
         rows.append(html.Small(
@@ -2461,14 +2588,12 @@ def _render_baseline_modal_status(status: dict) -> html.Div:
     return html.Div(rows)
 
 
-def _trigger_agent1_baseline_job(table_meta: dict, baseline: dict) -> dict:
-    """Start the shared baseline job once for this table (table_filter)."""
-    target_job = DS_AGENT1_BASELINE_JOB_ID
-    if not target_job:
-        return {
-            "ok": False,
-            "message": "DS_AGENT1_BASELINE_JOB_ID is not configured.",
-        }
+def _trigger_agent1_baseline_job(table_meta: dict, baseline: dict, notify_email: str = "") -> dict:
+    """Start the shared baseline job once for this table (table_filter); the job is created when missing."""
+    shared = _ensure_shared_job("baseline", notify_email)
+    if not shared["ok"]:
+        return {"ok": False, "message": shared["message"]}
+    target_job = shared["job_id"]
 
     fqn = (
         f"{table_meta.get('catalog')}."
@@ -2512,6 +2637,8 @@ def _trigger_agent1_baseline_job(table_meta: dict, baseline: dict) -> dict:
         "run_id": run_id,
         "run_url": run_url,
         "job_parameters": params,
+        "job_id": target_job,
+        "job_created_note": shared["message"] if shared["created"] else "",
         "message": "Baseline recompute job queued.",
     }
 
@@ -3159,7 +3286,9 @@ def run_onboarding(
 
     if should_queue_baseline:
         try:
-            job_result = _trigger_agent1_baseline_job(table_meta, baseline)
+            job_result = _trigger_agent1_baseline_job(table_meta, baseline, str(status.get("editor") or ""))
+            if job_result.get("job_created_note"):
+                out_status["shared_jobs_note"] = job_result["job_created_note"]
             if job_result.get("ok"):
                 _persist_last_baseline_run_id(fqn, str(job_result.get("run_id")))
                 out_status.update({
@@ -3180,6 +3309,13 @@ def run_onboarding(
             })
     elif ok:
         out_status["baseline_note"] = "Baseline recompute was not requested."
+    if ok:                                        # the daily validation pipeline must exist too
+        val_job = _ensure_shared_job("validation", str(status.get("editor") or ""))
+        if val_job["created"]:
+            out_status["shared_jobs_note"] = " ".join(
+                x for x in (out_status.get("shared_jobs_note"), val_job["message"]) if x)
+        elif not val_job["ok"]:
+            out_status["shared_jobs_warning"] = val_job["message"]
     modal_body = _render_baseline_modal_status(out_status)
     return modal_body, out_status, (not out_status.get("baseline_run_active", False)), False
 
@@ -3267,11 +3403,12 @@ def retry_baseline_only(n_clicks, status):
         st["can_retry"] = True
         return _render_baseline_modal_status(st), st, True
 
-    target_job = DS_AGENT1_BASELINE_JOB_ID
-    if not target_job:
-        st["baseline_error"] = "DS_AGENT1_BASELINE_JOB_ID is not configured."
+    shared = _ensure_shared_job("baseline")
+    if not shared["ok"]:
+        st["baseline_error"] = shared["message"]
         st["can_retry"] = True
         return _render_baseline_modal_status(st), st, True
+    target_job = shared["job_id"]
 
     try:
         w = _workspace_client_pat()
