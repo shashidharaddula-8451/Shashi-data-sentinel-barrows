@@ -157,7 +157,8 @@ Files changed:
                       completed run (anything but WAITING_FOR_DATA / NO_BASELINE) are skipped, so the job may
                       safely run twice a day; a business_date given by hand always runs. DS_AGENT1_VALIDATION_JOB_ID
                       is no longer used by the app.
-  SHARED JOBS ARE FOUND OR CREATED BY NAME (onboarding.py, app.yaml): the app no longer needs job ids from
+  SHARED JOBS ARE FOUND OR CREATED BY NAME (db/connection.py, onboarding.py,
+                      validations_results.py, idle_watchdog.py, app.yaml): the app no longer needs job ids from
                       app resources (they pointed at deleted jobs: "Job ... does not exist"). _ensure_shared_job
                       uses the id from DS_AGENT1_BASELINE_JOB_ID only while that job still exists, otherwise finds
                       the job by name, otherwise creates it (after checking the notebooks exist under
@@ -167,6 +168,11 @@ Files changed:
                       Both: all active tables (blank table_filter), failure email to the editor. An existing job
                       is never changed, so the platform team keeps the schedule. app.yaml drops the two
                       valueFrom job entries and adds DS_AGENT1_NOTEBOOK_ROOT.
+                      The logic lives in db/connection.py (no new file) because three places need it: the wizard, the Validation
+                      Results "Validate" button (it failed with "DS_AGENT1_VALIDATION_JOB_ID is not configured"
+                      once the setting was removed; it now finds or creates the job and passes triggered_by=UI:<email>)
+                      and the idle watchdog (it looks the jobs up by name, never creates them). The validation job
+                      has a triggered_by parameter (default SCHEDULED) so manual runs are recorded as UI runs.
 
 No table/DDL changes (uses existing custom_parameters column; per-value baseline rows).
 

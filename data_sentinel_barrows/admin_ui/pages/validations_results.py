@@ -18,7 +18,7 @@ from config.settings import (
     TARGET_CATALOG,
     TARGET_SCHEMA,
 )
-from db.connection import execute_query
+from db.connection import execute_query, cached_job_id, ensure_job
 from db.queries import (
     get_validation_run_summary,
     get_validation_results_for_run,
@@ -46,7 +46,6 @@ dash.register_page(
     name="Validation Results",
 )
 
-DS_AGENT1_VALIDATION_JOB_ID = os.environ.get("DS_AGENT1_VALIDATION_JOB_ID", "").strip()
 TABLE_REGISTRY = f"{TARGET_CATALOG}.{TARGET_SCHEMA}.uc1_table_registry_b"
 BASELINE_METRICS = f"{TARGET_CATALOG}.{TARGET_SCHEMA}.uc1_baseline_metrics_b"
 
@@ -108,13 +107,14 @@ def _status_display(status: str) -> str:
     return s
 
 
-def _run_link(run_id) -> str:
+def _run_link(run_id, job_id=None) -> str:
     if not run_id or pd.isna(run_id):
         return ""
     host = _host_base()
-    if not host or not DS_AGENT1_VALIDATION_JOB_ID:
+    job_id = job_id or cached_job_id("validation")
+    if not host or not job_id:
         return ""
-    return f"{host}/jobs/{DS_AGENT1_VALIDATION_JOB_ID}/runs/{run_id}"
+    return f"{host}/jobs/{job_id}/runs/{run_id}"
 
 
 def _latest_task_status(fqn: str, biz_date: str) -> dict:
@@ -621,18 +621,6 @@ def submit_validation_runs(n_clicks, fqn, selected_dates, submitted_store):
     existing_runs = list(store.get("runs", []))
     if not fqn or not selected_dates:
         return store
-    if not DS_AGENT1_VALIDATION_JOB_ID:
-        store["runs"] = [{
-            "date": "",
-            "status": "FAILED",
-            "terminal": True,
-            "run_id": None,
-            "run_url": "",
-            "message": "DS_AGENT1_VALIDATION_JOB_ID is not configured.",
-        }]
-        store["polling_active"] = False
-        return store
-
     try:
         email = flask_request.headers.get("X-Forwarded-Email")
     except Exception:
@@ -640,6 +628,19 @@ def submit_validation_runs(n_clicks, fqn, selected_dates, submitted_store):
     triggered_by = f"UI:{email}" if email else "UI:unknown"
 
     client = _workspace_client_pat()
+    shared = ensure_job("validation", email or "", w=client)      # created when it does not exist yet
+    if not shared["ok"]:
+        store["runs"] = [{
+            "date": "",
+            "status": "FAILED",
+            "terminal": True,
+            "run_id": None,
+            "run_url": "",
+            "message": shared["message"],
+        }]
+        store["polling_active"] = False
+        return store
+    validation_job_id = shared["job_id"]
     active_keys = {
         (str(r.get("fqn") or ""), str(r.get("date") or ""))
         for r in existing_runs
@@ -665,7 +666,7 @@ def submit_validation_runs(n_clicks, fqn, selected_dates, submitted_store):
             continue
         try:
             run_now = client.jobs.run_now(
-                job_id=int(DS_AGENT1_VALIDATION_JOB_ID),
+                job_id=int(validation_job_id),
                 job_parameters={
                     "business_date": d,
                     "table_filter": fqn,
@@ -681,7 +682,7 @@ def submit_validation_runs(n_clicks, fqn, selected_dates, submitted_store):
                 "status": "SUBMITTED",
                 "terminal": False,
                 "run_id": int(run_id),
-                "run_url": _run_link(run_id),
+                "run_url": _run_link(run_id, validation_job_id),
                 "validation_status": "RUNNING",
                 "ai_summary_status": "PENDING",
                 "alert_status": "PENDING",

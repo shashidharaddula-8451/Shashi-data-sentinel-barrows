@@ -193,8 +193,10 @@ class _FakeJobsApi:
 def fake_jobs(monkeypatch):
     api = _FakeJobsApi()
     monkeypatch.setattr(onboarding, "_workspace_client_pat", lambda: api)
-    monkeypatch.setattr(onboarding, "DS_AGENT1_BASELINE_JOB_ID", "")
+    monkeypatch.delenv("DS_AGENT1_BASELINE_JOB_ID", raising=False)
     monkeypatch.delenv("DS_AGENT1_VALIDATION_JOB_ID", raising=False)
+    from db import connection as agent1_jobs
+    agent1_jobs._cache.clear()
     monkeypatch.setattr(onboarding, "DATABRICKS_HOST", "adb.example.net")
     return api
 
@@ -245,10 +247,10 @@ def test_an_existing_job_is_reused_and_never_changed(fake_jobs):
 
 
 def test_a_stale_job_id_from_the_app_resource_is_ignored(fake_jobs, monkeypatch):
-    monkeypatch.setattr(onboarding, "DS_AGENT1_BASELINE_JOB_ID", "186390768559684")      # deleted job
+    monkeypatch.setenv("DS_AGENT1_BASELINE_JOB_ID", "186390768559684")      # deleted job
     r = onboarding._ensure_shared_job("baseline")
     assert r["ok"] and r["created"] and r["job_id"] != 186390768559684
-    monkeypatch.setattr(onboarding, "DS_AGENT1_BASELINE_JOB_ID", str(r["job_id"]))        # valid id is honoured
+    monkeypatch.setenv("DS_AGENT1_BASELINE_JOB_ID", str(r["job_id"]))        # valid id is honoured
     assert onboarding._ensure_shared_job("baseline") == dict(r, created=False, message="")
 
 
@@ -263,6 +265,7 @@ def test_the_validation_pipeline_is_validation_then_ai_summary_then_alerts_every
     assert deps["ai_summary"] == ["cond_ai_summary"] and deps["alerts"] == ["ai_summary"]
     defaults = {p["name"]: p["default"] for p in body["parameters"]}
     assert defaults["business_date"] == "" and defaults["table_filter"] == ""             # all active tables
+    assert defaults["triggered_by"] == "SCHEDULED"      # the Validate button passes triggered_by=UI:<email>
     assert "email_notifications" not in body                                              # no editor given
 
 
@@ -885,3 +888,43 @@ def test_next_scheduled_refresh_follows_the_1st_15th_schedule(baselines_page):
     assert f(date(2026, 12, 1)) == date(2026, 12, 15)
     assert f(date(2026, 12, 15)) == date(2027, 1, 1)
     assert f(date(2026, 12, 20)) == date(2027, 1, 1)
+
+
+# ── Validation Results page: the Validate button uses the shared job found or created by name ──
+
+@pytest.fixture
+def validations_page(monkeypatch):
+    monkeypatch.setitem(sys.modules, "dash_ag_grid", types.ModuleType("dash_ag_grid"))
+    flask_stub = types.ModuleType("flask")                     # only the request headers are read
+    flask_stub.request = types.SimpleNamespace(headers={"X-Forwarded-Email": "me@x.com"})
+    monkeypatch.setitem(sys.modules, "flask", flask_stub)
+    grid_stub = types.ModuleType("dash_ag_grid")
+    grid_stub.AgGrid = lambda **kw: {"args": (), "kwargs": kw}
+    monkeypatch.setitem(sys.modules, "dash_ag_grid", grid_stub)
+    try:
+        page = importlib.import_module("pages.validations_results")
+    except ImportError as exc:
+        pytest.skip(f"validation results page not importable here: {exc}")
+    monkeypatch.setattr(page.pd, "isna", lambda value: value is None, raising=False)    # the sandbox has no pandas
+    return page
+
+
+def test_validate_button_starts_the_shared_validation_job_without_any_configured_id(validations_page, fake_jobs):
+    validations_page._workspace_client_pat = lambda: fake_jobs
+    out = validations_page.submit_validation_runs(1, "c.s.t", ["2026-11-30"], None)
+    run = out["runs"][-1]
+    assert run["status"] == "SUBMITTED", run.get("message")      # no "DS_AGENT1_VALIDATION_JOB_ID is not configured"
+    job_id, params = fake_jobs.runs[-1]
+    assert fake_jobs.created[-1]["name"] == onboarding.SHARED_JOB_NAMES["validation"]
+    assert params["business_date"] == "2026-11-30" and params["table_filter"] == "c.s.t"
+    assert params["triggered_by"].startswith("UI:")
+    again = validations_page.submit_validation_runs(1, "c.s.t", ["2026-11-29"], None)
+    assert len(fake_jobs.created) == 1 and again["runs"][-1]["status"] == "SUBMITTED"      # job is reused
+
+
+def test_validate_button_reports_why_the_job_cannot_be_created(validations_page, fake_jobs):
+    validations_page._workspace_client_pat = lambda: fake_jobs
+    fake_jobs.missing_notebooks = {f"{onboarding.AGENT1_NOTEBOOK_ROOT}/agent1/pipeline/02_validation_agent"}
+    out = validations_page.submit_validation_runs(1, "c.s.t", ["2026-11-30"], None)
+    assert out["runs"][-1]["status"] == "FAILED" and "02_validation_agent" in out["runs"][-1]["message"]
+    assert fake_jobs.runs == []

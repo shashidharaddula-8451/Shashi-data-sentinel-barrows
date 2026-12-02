@@ -11,6 +11,7 @@ from databricks.sdk import WorkspaceClient
 from flask import request
 
 from config.settings import DATABRICKS_HOST, DATABRICKS_TOKEN
+from db.connection import cached_job_id
 
 logger = logging.getLogger(__name__)
 
@@ -107,10 +108,7 @@ def register_activity_hook(server) -> None:
 
 
 def has_active_agent1_runs() -> bool:
-    job_ids = [
-        os.environ.get("DS_AGENT1_BASELINE_JOB_ID", "").strip(),
-        os.environ.get("DS_AGENT1_VALIDATION_JOB_ID", "").strip(),
-    ]
+    job_ids = [cached_job_id("baseline"), cached_job_id("validation")]
     job_ids = [j for j in job_ids if j]
     if not job_ids:
         return False
