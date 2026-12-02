@@ -139,6 +139,24 @@ Files changed:
                       day_type in the check detail. The all-days baseline is looked up by metric name so the
                       group rows are never picked instead. Volume only; column checks unchanged. __START_AT is
                       documented as UTC (checked against 18 daily loads: newest value 18-58 min before commit).
+  SCHEDULES ARE PLATFORM-OWNED (onboarding.py, 02_validation_agent): per Vasu, users no longer set any
+                      schedule. The wizard has 5 steps (the Schedule step is gone; Baseline Options leads to
+                      Review & Confirm, which states that the shared validation job runs daily and the shared
+                      baseline job on the 1st/15th for every active table). Saving a table registers it and
+                      starts the SHARED baseline job once for that table (table_filter), with its run link;
+                      no per-table baseline or validation jobs are created, updated or paused any more (code,
+                      save-modal lines and tests removed). Existing per-table jobs must be deleted or left
+                      paused on Databricks by hand, otherwise they duplicate the shared job.
+                      The shared validation job (blank business_date and table_filter) validates all active
+                      tables in a loop. For each table 02 now plans its days: catch-up of every day since the
+                      last validated day up to today - validation_lag_days (oldest first, at most 7; a table
+                      with no history validates only the latest day); a "day has landed" check (a data commit
+                      after D+1 05:00 UTC, from DESCRIBE HISTORY, maintenance operations ignored) - otherwise the
+                      day is written as WAITING_FOR_DATA and retried, and after 1 day of grace it is validated
+                      anyway so missing data fails a check instead of being skipped; days that already have a
+                      completed run (anything but WAITING_FOR_DATA / NO_BASELINE) are skipped, so the job may
+                      safely run twice a day; a business_date given by hand always runs. DS_AGENT1_VALIDATION_JOB_ID
+                      is no longer used by the app.
 
 No table/DDL changes (uses existing custom_parameters column; per-value baseline rows).
 

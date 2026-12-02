@@ -127,8 +127,7 @@ STEPS = [
     {"num": 2, "label": "Column Config"},
     {"num": 3, "label": "Table Checks"},
     {"num": 4, "label": "Baseline Options"},
-    {"num": 5, "label": "Schedule"},
-    {"num": 6, "label": "Review & Confirm"},
+    {"num": 5, "label": "Review & Confirm"},
 ]
 
 # Types that are considered complex / JSON / nested
@@ -258,7 +257,6 @@ MIN_BASELINE_DAYS_RECOMMENDED = 15
 MAX_BASELINE_DAYS_ALLOWED = 90
 
 DS_AGENT1_BASELINE_JOB_ID = os.environ.get("DS_AGENT1_BASELINE_JOB_ID", "").strip()
-DS_AGENT1_VALIDATION_JOB_ID = os.environ.get("DS_AGENT1_VALIDATION_JOB_ID", "").strip()
 JOB_POLL_INTERVAL_SECONDS = 10
 JOB_POLL_TIMEOUT_SECONDS = 300
 
@@ -591,7 +589,7 @@ def _nav_buttons(step: int, show_back: bool = True) -> dbc.Row:
         },
     ) if show_back else html.Div()
 
-    next_label = {4: "Schedule →", 5: "Review →"}.get(step, "Next →")
+    next_label = {4: "Review →"}.get(step, "Next →")
 
     return dbc.Row([
         dbc.Col([
@@ -687,8 +685,6 @@ def layout(modify=None, **_query):
                        style={"display": "none"}),
             dbc.Button(id="ob-next-4",        n_clicks=0,
                        style={"display": "none"}),
-            dbc.Button(id="ob-next-5",        n_clicks=0,
-                       style={"display": "none"}),
             dbc.Button(id="ob-back-2",        n_clicks=0,
                        style={"display": "none"}),
             dbc.Button(id="ob-back-3",        n_clicks=0,
@@ -696,8 +692,6 @@ def layout(modify=None, **_query):
             dbc.Button(id="ob-back-4",        n_clicks=0,
                        style={"display": "none"}),
             dbc.Button(id="ob-back-5",        n_clicks=0,
-                       style={"display": "none"}),
-            dbc.Button(id="ob-back-6",        n_clicks=0,
                        style={"display": "none"}),
             dbc.Button(id="ob-back-existing", n_clicks=0,
                        style={"display": "none"}),
@@ -1805,151 +1799,9 @@ def build_step4(prefill: dict = None) -> html.Div:
     ])
 
 
-# ── Step 5 — Job schedules (baseline + validation) ─────────────────────────
+# ── Step 5 — Review & Confirm ──────────────────────────────────────────────
 
-def build_step5(table_meta: dict, prefill: dict = None) -> html.Div:
-    short_bl, _ = _table_job_names(table_meta, "baseline")
-    short_val, _ = _table_job_names(table_meta, "validation")
-    p = prefill or {}
-    sched = p.get("validation_schedule")
-    bl_sched = p.get("baseline_schedule")
-    notes = []
-
-    if sched is None or bl_sched is None:
-        sched = dict(sched or DEFAULT_SCHEDULE)
-        bl_sched = dict(bl_sched or DEFAULT_BASELINE_SCHEDULE, timezone=sched.get("timezone", "UTC"),
-                        paused=sched.get("paused", False))
-        try:                         # modify flow: start from the jobs' real schedules
-            w = _workspace_client_pat()
-            old_val, _ = _find_table_job(w, table_meta, "validation")
-            old_bl, _ = _find_table_job(w, table_meta, "baseline")
-            if old_val is not None and p.get("validation_schedule") is None:
-                cur = getattr(old_val.settings, "schedule", None)
-                if cur is not None:
-                    sched.update(
-                        frequency="CUSTOM", custom_cron=cur.quartz_cron_expression or "",
-                        timezone=cur.timezone_id or "UTC",
-                        paused=str(getattr(cur.pause_status, "value", cur.pause_status)) == "PAUSED")
-                notes.append(f"Validation job exists (id {old_val.job_id}): saving updates it.")
-            if old_bl is not None and p.get("baseline_schedule") is None:
-                cur = getattr(old_bl.settings, "schedule", None)
-                parts = (getattr(cur, "quartz_cron_expression", "") or "").split()
-                if len(parts) >= 3 and parts[1].isdigit() and parts[2].isdigit():
-                    bl_sched.update(hour=int(parts[2]), minute=int(parts[1]))
-                notes.append(f"Baseline job exists (id {old_bl.job_id}): saving updates it.")
-        except Exception as e:
-            logger.warning(f"Could not look up the existing jobs: {e}")
-
-    freq = sched.get("frequency", "DAILY")
-    enabled = bool(sched.get("enabled", True))
-    bl_enabled = bool(bl_sched.get("enabled", True))
-    tz = sched.get("timezone", "UTC")
-    input_style = {
-        "backgroundColor": "#2C2E33", "color": TEXT_PRIMARY,
-        "border": f"1px solid {BORDER_COLOR}",
-    }
-
-    def hhmm(id_hour, id_minute, hour, minute):
-        return html.Div([
-            dbc.Input(id=id_hour, type="number", min=0, max=23, step=1,
-                      value=hour, style={**input_style, "width": "90px"}),
-            html.Span(":", style={"color": TEXT_PRIMARY, "margin": "0 6px"}),
-            dbc.Input(id=id_minute, type="number", min=0, max=59, step=1,
-                      value=minute, style={**input_style, "width": "90px"}),
-        ], style={"display": "flex", "alignItems": "center"})
-
-    return html.Div([
-        html.Div([
-            html.H4("Step 5 — Job Schedules",
-                    style={"color": TEXT_HEADING, "fontWeight": "700", "marginBottom": "4px"}),
-            html.P("Every table gets two jobs named after it, so any run or failure can be traced "
-                   "to the table. Changing a schedule later updates the same job, never a new one.",
-                   style=MUTED_STYLE),
-        ], style={"marginBottom": "24px"}),
-
-        html.Div([html.Small(n, style=MUTED_STYLE) for n in notes], className="mb-2")
-        if notes else html.Div(),
-
-        # shared settings
-        html.Div([
-            dbc.Row([
-                dbc.Col([html.Label("Timezone (both jobs)", style=LABEL_STYLE),
-                         dcc.Dropdown(id="ob-sch-tz",
-                                      options=[{"label": z, "value": z} for z in dict.fromkeys(
-                                          SCHEDULE_TIMEZONES + [tz])],
-                                      value=tz, clearable=False, className="ob-dropdown")], md=4),
-                dbc.Col([html.Label("State", style=LABEL_STYLE),
-                         dbc.Switch(id="ob-sch-paused", value=bool(sched.get("paused", False)),
-                                    label="Create / keep both schedules paused",
-                                    style={"color": TEXT_PRIMARY})], md=8),
-            ]),
-        ], style=CARD_STYLE),
-
-        # baseline job
-        html.Div([
-            html.H6(f"Baseline job: {short_bl}",
-                    style={"color": TEXT_HEADING, "fontWeight": "700", "marginBottom": "4px"}),
-            html.Small("Recomputes this table's baseline on the 1st and 15th of every month.",
-                       style=MUTED_STYLE),
-            html.Div(dbc.Switch(id="ob-sch-bl-enabled", value=bl_enabled,
-                                label="Schedule the baseline refresh",
-                                style={"color": TEXT_PRIMARY, "fontWeight": "600"}), className="mt-2 mb-2"),
-            html.Div([
-                html.Label("Time (hour : minute)", style=LABEL_STYLE),
-                hhmm("ob-sch-bl-hour", "ob-sch-bl-minute", bl_sched.get("hour", 2), bl_sched.get("minute", 0)),
-                html.Div(id="ob-sch-bl-preview", className="mt-3"),
-            ], id="ob-sch-bl-fields", style={"display": "block" if bl_enabled else "none"}),
-        ], style=CARD_STYLE),
-
-        # validation job
-        html.Div([
-            html.H6(f"Validation job: {short_val}",
-                    style={"color": TEXT_HEADING, "fontWeight": "700", "marginBottom": "4px"}),
-            html.Small("Runs the validation checks, then the AI summary and the Teams alert.",
-                       style=MUTED_STYLE),
-            html.Div(dbc.Switch(id="ob-sch-enabled", value=enabled,
-                                label="Schedule validation for this table",
-                                style={"color": TEXT_PRIMARY, "fontWeight": "600"}), className="mt-2 mb-2"),
-            html.Div([
-                dbc.Row([
-                    dbc.Col([html.Label("Frequency", style=LABEL_STYLE),
-                             dcc.Dropdown(id="ob-sch-freq", options=SCHEDULE_FREQUENCIES, value=freq,
-                                          clearable=False, className="ob-dropdown")], md=4),
-                    dbc.Col(html.Div([
-                        html.Label("Time (hour : minute)", style=LABEL_STYLE),
-                        hhmm("ob-sch-hour", "ob-sch-minute", sched.get("hour", 15), sched.get("minute", 0)),
-                    ], id="ob-sch-time-wrap",
-                       style={"display": "block" if freq in ("DAILY", "WEEKLY") else "none"}), md=4),
-                    dbc.Col(html.Div([
-                        html.Label("Day of week", style=LABEL_STYLE),
-                        dcc.Dropdown(id="ob-sch-weekday",
-                                     options=[{"label": d, "value": d} for d in SCHEDULE_WEEKDAYS],
-                                     value=sched.get("weekday", "MON"), clearable=False,
-                                     className="ob-dropdown"),
-                    ], id="ob-sch-weekday-wrap",
-                       style={"display": "block" if freq == "WEEKLY" else "none"}), md=4),
-                ], className="mb-3"),
-                dbc.Row([
-                    dbc.Col(html.Div([
-                        html.Label("Cron expression (Quartz, 6-7 fields)", style=LABEL_STYLE),
-                        dbc.Input(id="ob-sch-cron", type="text", value=sched.get("custom_cron", ""),
-                                  placeholder="e.g. 0 30 14 * * ?", style=input_style),
-                    ], id="ob-sch-cron-wrap",
-                       style={"display": "block" if freq == "CUSTOM" else "none"}), md=12),
-                ], className="mb-3"),
-                html.Div(id="ob-sch-preview"),
-            ], id="ob-sch-fields", style={"display": "block" if enabled else "none"}),
-        ], style=CARD_STYLE),
-
-        html.Small("Turning a schedule off creates no job. If that job already exists it is paused, "
-                   "not deleted.", style=MUTED_STYLE),
-
-        _nav_buttons(step=5, show_back=True),
-    ])
-
-# ── Step 6 — Review & Confirm ──────────────────────────────────────────────
-
-def build_step6(
+def build_step5(
     table_meta  : dict,
     col_config  : dict,
     table_checks: dict,
@@ -2251,8 +2103,8 @@ def build_step6(
             srow("First validation date", f"{first_validation_dt} (checks {bl_end})"),
             srow("Total Checks", f"{total_checks}"),
             srow("Recompute",    _recompute_summary(baseline, recompute)),
-            srow("Baseline job", _job_review_line(table_meta, baseline, "baseline")),
-            srow("Validation job", _job_review_line(table_meta, baseline, "validation")),
+            srow("Schedule", "Managed by the platform team: the shared validation job runs daily and "
+                             "the shared baseline job on the 1st and 15th, for every active table"),
             dbc.Alert(
                 f"⚠️ Only {days} days selected. "
                 f"Minimum {MIN_BASELINE_DAYS_RECOMMENDED} days recommended.",
@@ -2264,7 +2116,7 @@ def build_step6(
             dbc.Col([
                 dbc.Button(
                     "← Back",
-                    id      = "ob-back-6-visible",
+                    id      = "ob-back-5-visible",
                     color   = "light",
                     outline = True,
                     style   = {
@@ -2518,243 +2370,17 @@ def _workspace_client_pat() -> WorkspaceClient:
     )
 
 
-# ── Per-table jobs (schedule step): schedule helpers ───────────────────────
-
-SCHEDULE_FREQUENCIES = [
-    {"label": "Hourly",              "value": "HOURLY"},
-    {"label": "Daily",               "value": "DAILY"},
-    {"label": "Weekly",              "value": "WEEKLY"},
-    {"label": "Custom cron (Quartz)", "value": "CUSTOM"},
-]
-SCHEDULE_WEEKDAYS = ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"]
-SCHEDULE_TIMEZONES = [
-    "UTC", "America/New_York", "America/Chicago", "America/Los_Angeles",
-    "Europe/London", "Europe/Paris", "Asia/Kolkata", "Asia/Singapore", "Australia/Sydney",
-]
-DEFAULT_SCHEDULE = {
-    "enabled": True, "frequency": "DAILY", "hour": 15, "minute": 0,
-    "weekday": "MON", "custom_cron": "", "timezone": "UTC", "paused": False,
-}
-_CRON_FIELD_RE = _re.compile(r"^[0-9A-Za-z,\-\*/\?#]+$")
-
-
-def _clamp_int(value, low: int, high: int, default: int) -> int:
-    try:
-        return min(high, max(low, int(value)))
-    except (TypeError, ValueError):
-        return default
-
-
-def _build_quartz_cron(freq: str, hour=15, minute=0, weekday="MON", custom: str = "") -> str:
-    minute = _clamp_int(minute, 0, 59, 0)
-    hour = _clamp_int(hour, 0, 23, 15)
-    weekday = weekday if weekday in SCHEDULE_WEEKDAYS else "MON"
-    if freq == "HOURLY":
-        return f"0 {minute} * * * ?"
-    if freq == "WEEKLY":
-        return f"0 {minute} {hour} ? * {weekday}"
-    if freq == "CUSTOM":
-        return (custom or "").strip()
-    return f"0 {minute} {hour} * * ?"          # DAILY
-
-
-def _validate_quartz_cron(expr: str):
-    """Return an error message, or None. Databricks still has the final say on create."""
-    parts = (expr or "").split()
-    if len(parts) not in (6, 7):
-        return "A Quartz cron has 6 or 7 fields, e.g. 0 0 15 * * ?"
-    if not all(_CRON_FIELD_RE.match(x) for x in parts):
-        return "The cron contains characters that are not allowed."
-    if (parts[3] == "?") == (parts[5] == "?"):
-        return "Exactly one of day-of-month and day-of-week must be '?'."
-    return None
-
-
-def _describe_schedule(freq: str, hour=15, minute=0, weekday="MON", tz="UTC") -> str:
-    hour = _clamp_int(hour, 0, 23, 15)
-    minute = _clamp_int(minute, 0, 59, 0)
-    at = f"{hour:02d}:{minute:02d} {tz}"
-    if freq == "HOURLY":
-        return f"Every hour at minute {minute:02d} ({tz})"
-    if freq == "WEEKLY":
-        return f"Every {weekday} at {at}"
-    if freq == "CUSTOM":
-        return f"Custom schedule ({tz})"
-    return f"Every day at {at}"
-
+# ── Jobs ──────────────────────────────────────────────────────────────────
+# Schedules are owned by the platform team, not by the wizard: ONE shared validation job runs
+# daily for every active table, and ONE shared baseline job refreshes every active table on the
+# 1st and 15th. Onboarding or editing a table only registers it and starts the shared baseline job
+# once for that table (table_filter), so its first baseline is available straight away.
 
 def _workspace_url(path: str) -> str:
     host = (DATABRICKS_HOST or "").strip().rstrip("/")
     if host and not host.startswith("http"):
         host = "https://" + host
     return f"{host}{path}"
-
-
-# Two jobs per table, both named after the table:
-#   "<table> - baseline"    refreshes the baseline on the 1st and 15th of every month
-#   "<table> - validation"  validation -> AI summary -> Teams alert (own schedule)
-# Each is found again by name (and its `table` tag), so re-onboarding updates the same
-# job. If another catalog/schema already owns the short name, the full name
-# "<catalog.schema.table> - <kind>" is used instead.
-
-JOB_KINDS = ("baseline", "validation")
-BASELINE_REFRESH_DAYS = "1,15"
-DEFAULT_BASELINE_SCHEDULE = {"enabled": True, "hour": 2, "minute": 0}
-
-
-def _job_template_id(kind: str) -> str:
-    return DS_AGENT1_BASELINE_JOB_ID if kind == "baseline" else DS_AGENT1_VALIDATION_JOB_ID
-
-
-def _table_fqn(table_meta: dict) -> str:
-    return table_meta.get("fqn") or (
-        f"{table_meta.get('catalog')}.{table_meta.get('schema')}.{table_meta.get('table_name')}")
-
-
-def _table_job_names(table_meta: dict, kind: str):
-    """(short, long) job names for this table and kind."""
-    short = f"{table_meta.get('table_name') or _table_fqn(table_meta).split('.')[-1]} - {kind}"
-    return short[:100], f"{_table_fqn(table_meta)} - {kind}"[:100]
-
-
-def _build_baseline_cron(hour=2, minute=0) -> str:
-    return f"0 {_clamp_int(minute, 0, 59, 0)} {_clamp_int(hour, 0, 23, 2)} {BASELINE_REFRESH_DAYS} * ?"
-
-
-def _describe_baseline_schedule(hour=2, minute=0, tz="UTC") -> str:
-    return (f"1st and 15th of every month at "
-            f"{_clamp_int(hour, 0, 23, 2):02d}:{_clamp_int(minute, 0, 59, 0):02d} {tz}")
-
-
-def _find_table_job(w, table_meta: dict, kind: str):
-    """(existing job or None, name to use). A job only counts when its `table` tag matches."""
-    fqn = _table_fqn(table_meta)
-    short, long_name = _table_job_names(table_meta, kind)
-    short_taken = False
-    for name in (short, long_name):
-        for job in w.jobs.list(name=name):
-            settings = getattr(job, "settings", None)
-            if (getattr(settings, "name", None) or "") != name:
-                continue
-            if (getattr(settings, "tags", None) or {}).get("table") == fqn:
-                return job, name
-            if name == short:
-                short_taken = True
-    return None, (long_name if short_taken else short)
-
-
-def _table_job_settings(w, table_meta: dict, schedule: dict, name: str, kind: str) -> dict:
-    """Settings cloned from the shared Agent 1 job of this kind, pinned to this table."""
-    from databricks.sdk.service import jobs as J
-    fqn = _table_fqn(table_meta)
-    tmpl = w.jobs.get(job_id=int(_job_template_id(kind))).settings
-
-    params = []
-    for prm in (tmpl.parameters or []):
-        default = prm.default
-        if prm.name == "table_filter":
-            default = fqn
-        elif prm.name == "triggered_by":
-            default = "SCHEDULED"
-        elif prm.name == "run_mode" and kind == "baseline":
-            default = "SCHEDULED"
-        params.append(J.JobParameterDefinition(name=prm.name, default=default))
-
-    owner = str(table_meta.get("owner_email") or "").strip()
-    tags = dict(tmpl.tags or {})
-    tags.update({"table": fqn, "kind": kind, "managed_by": "datasentinel_onboarding"})
-    safe_owner = _re.sub(r"[^A-Za-z0-9@._\- ]", "", owner)[:200]
-    if safe_owner:
-        tags["owner"] = safe_owner
-
-    kwargs = dict(
-        name=name,
-        tasks=tmpl.tasks,
-        parameters=params,
-        tags=tags,
-        queue=J.QueueSettings(enabled=True),
-        max_concurrent_runs=1,
-        schedule=J.CronSchedule(
-            quartz_cron_expression=schedule["cron"],
-            timezone_id=schedule.get("timezone") or "UTC",
-            pause_status=J.PauseStatus.PAUSED if schedule.get("paused") else J.PauseStatus.UNPAUSED,
-        ),
-    )
-    if "@" in owner:
-        kwargs["email_notifications"] = J.JobEmailNotifications(on_failure=[owner])
-    for optional in ("environments", "job_clusters", "timeout_seconds", "health"):
-        value = getattr(tmpl, optional, None)
-        if value:
-            kwargs[optional] = value
-    return kwargs
-
-
-def _upsert_table_job(table_meta: dict, kind: str, schedule: dict) -> dict:
-    """
-    Create this table's job of `kind` ("baseline" | "validation"), or update the existing
-    one in place. schedule["enabled"] False: nothing is created; an existing job is only
-    paused. Returns {ok, kind, action, name, job_id, job_url, cron, timezone, paused, message}.
-    """
-    short, _ = _table_job_names(table_meta, kind)
-    out = {"ok": False, "kind": kind, "name": short, "action": "", "message": ""}
-    try:
-        template_id = _job_template_id(kind)
-        if not template_id:
-            env = "DS_AGENT1_BASELINE_JOB_ID" if kind == "baseline" else "DS_AGENT1_VALIDATION_JOB_ID"
-            out["message"] = f"{env} (the template {kind} job) is not configured."
-            return out
-        from databricks.sdk.service import jobs as J
-        w = _workspace_client_pat()
-        existing, name = _find_table_job(w, table_meta, kind)
-        out["name"] = name
-
-        if not schedule.get("enabled"):
-            if existing is None:
-                out.update(ok=True, action="skipped", message="No schedule requested, so no job was created.")
-                return out
-            current = getattr(existing.settings, "schedule", None)
-            out.update(job_id=existing.job_id, job_url=_workspace_url(f"/jobs/{existing.job_id}"))
-            if current is None or current.pause_status == J.PauseStatus.PAUSED:
-                out.update(ok=True, action="unchanged", message="Existing job was already not running on a schedule.")
-                return out
-            w.jobs.update(job_id=existing.job_id, new_settings=J.JobSettings(schedule=J.CronSchedule(
-                quartz_cron_expression=current.quartz_cron_expression,
-                timezone_id=current.timezone_id,
-                pause_status=J.PauseStatus.PAUSED)))
-            out.update(ok=True, action="paused", paused=True, message="Existing job was paused.")
-            return out
-
-        kwargs = _table_job_settings(w, table_meta, schedule, name, kind)
-        if existing is not None:
-            w.jobs.reset(job_id=existing.job_id, new_settings=J.JobSettings(**kwargs))
-            job_id, action = existing.job_id, "updated"
-        else:
-            job_id, action = w.jobs.create(**kwargs).job_id, "created"
-        out.update(ok=True, action=action, job_id=job_id, job_url=_workspace_url(f"/jobs/{job_id}"),
-                   cron=schedule["cron"], timezone=schedule.get("timezone") or "UTC",
-                   paused=bool(schedule.get("paused")))
-        return out
-    except Exception as e:
-        logger.error(f"{kind} job upsert failed for {_table_fqn(table_meta)}: {e}")
-        out["message"] = str(e)[:300]
-        return out
-
-
-def _job_summary(table_meta: dict, baseline: dict, kind: str) -> str:
-    """One line for the Review step."""
-    key = "baseline_schedule" if kind == "baseline" else "validation_schedule"
-    sched = (baseline or {}).get(key)
-    name = _table_job_names(table_meta or {}, kind)[0] if (table_meta or {}).get("table_name") else f"{kind} job"
-    if not sched or not sched.get("enabled"):
-        return "Not scheduled (no job created; an existing job would be paused)"
-    state = "paused" if sched.get("paused") else "active"
-    tz = sched.get("timezone", "UTC")
-    if kind == "baseline":
-        desc = _describe_baseline_schedule(sched.get("hour"), sched.get("minute"), tz)
-    else:
-        desc = _describe_schedule(
-            sched.get("frequency"), sched.get("hour"), sched.get("minute"), sched.get("weekday"), tz)
-    return f"{name} · {desc} · {state}"
 
 
 def _persist_last_baseline_run_id(fqn: str, run_id: str, conn=None):
@@ -2776,29 +2402,6 @@ def _first_error_line(text: str) -> str:
     return txt.splitlines()[0][:300]
 
 
-def _job_alert(job: dict, title: str):
-    if job.get("ok"):
-        what = {"created": "created", "updated": "updated", "paused": "paused",
-                "unchanged": "left as is", "skipped": "not created"}.get(job.get("action"), "done")
-        bits = [html.Div(f"{title} {what}", style={"fontWeight": "700"}),
-                html.Div(job.get("name", ""), style={"fontSize": "12px"})]
-        if job.get("cron"):
-            state = "paused" if job.get("paused") else "active"
-            bits.append(html.Div(f"{job['cron']} ({job.get('timezone', 'UTC')}) · {state}",
-                                 style={"fontSize": "12px"}))
-        if job.get("message"):
-            bits.append(html.Div(job["message"], style={"fontSize": "12px"}))
-        if job.get("job_url"):
-            bits.append(html.A("Open job", href=job["job_url"], target="_blank"))
-        return dbc.Alert(bits, color="success", className="mb-2")
-    return dbc.Alert(
-        [html.Div(f"{title} could not be created or updated", style={"fontWeight": "700"}),
-         html.Div(job.get("message", ""), style={"fontSize": "12px"}),
-         html.Div("The table is registered. Use Modify and save again to retry the schedule.",
-                  style={"fontSize": "12px"})],
-        color="warning", className="mb-2")
-
-
 def _render_baseline_modal_status(status: dict) -> html.Div:
     st = status or {}
     fqn = st.get("fqn", "")
@@ -2812,7 +2415,7 @@ def _render_baseline_modal_status(status: dict) -> html.Div:
     if st.get("save_error"):
         return html.Div([
             dbc.Alert("Registry save failed.", color="danger", className="mb-2"),
-            dbc.Alert(["The save stopped with an error. Nothing further was run (no baseline, no jobs). ",
+            dbc.Alert(["The save stopped with an error. Nothing further was run (no baseline). ",
                        html.Code(st["save_error"])], color="warning", className="mb-2"),
         ])
 
@@ -2845,11 +2448,6 @@ def _render_baseline_modal_status(status: dict) -> html.Div:
     if err:
         rows.append(dbc.Alert(f"Baseline error: {err}", color="danger", className="mb-2"))
 
-    for key, title in (("baseline_job", "Baseline job"), ("validation_job", "Validation job")):
-        job = st.get(key)
-        if job:
-            rows.append(_job_alert(job, title))
-
     rows.append(
         dbc.Button(
             "Retry baseline",
@@ -2863,9 +2461,9 @@ def _render_baseline_modal_status(status: dict) -> html.Div:
     return html.Div(rows)
 
 
-def _trigger_agent1_baseline_job(table_meta: dict, baseline: dict, job_id=None) -> dict:
-    """Run the baseline now. `job_id` is the table's own baseline job; falls back to the shared one."""
-    target_job = job_id or DS_AGENT1_BASELINE_JOB_ID
+def _trigger_agent1_baseline_job(table_meta: dict, baseline: dict) -> dict:
+    """Start the shared baseline job once for this table (table_filter)."""
+    target_job = DS_AGENT1_BASELINE_JOB_ID
     if not target_job:
         return {
             "ok": False,
@@ -3484,9 +3082,7 @@ def open_exec_modal(n_clicks, table_meta):
                 "Registering columns",
                 "Configuring column validation rules",
                 "Configuring table-level checks",
-                "Creating or updating the baseline job (1st and 15th)",
-                "Recomputing the baseline",
-                "Creating or updating the validation job",
+                "Starting the baseline computation",
             ]
         ], style={"border"      : f"1px solid {BORDER_COLOR}",
                   "borderRadius": "8px",
@@ -3553,19 +3149,6 @@ def run_onboarding(
         "baseline_run_active": False,
     }
 
-    bl_job_id = None
-    bl_schedule = (baseline or {}).get("baseline_schedule")
-    if ok and bl_schedule is not None:
-        bl_info = _upsert_table_job(table_meta, "baseline", bl_schedule)
-        out_status["baseline_job"] = bl_info
-        if bl_info.get("ok") and bl_info.get("job_id"):
-            bl_job_id = int(bl_info["job_id"])
-            out_status["baseline_job_id"] = bl_job_id
-    elif ok:
-        out_status["baseline_job"] = {
-            "ok": True, "kind": "baseline", "action": "unchanged",
-            "name": _table_job_names(table_meta, "baseline")[0],
-            "message": "The schedule was not changed in this edit."}
     if ok:
         out_status["is_edit"] = bool((baseline or {}).get("is_modify_flow", False))
 
@@ -3576,7 +3159,7 @@ def run_onboarding(
 
     if should_queue_baseline:
         try:
-            job_result = _trigger_agent1_baseline_job(table_meta, baseline, job_id=bl_job_id)
+            job_result = _trigger_agent1_baseline_job(table_meta, baseline)
             if job_result.get("ok"):
                 _persist_last_baseline_run_id(fqn, str(job_result.get("run_id")))
                 out_status.update({
@@ -3597,14 +3180,6 @@ def run_onboarding(
             })
     elif ok:
         out_status["baseline_note"] = "Baseline recompute was not requested."
-    schedule = (baseline or {}).get("validation_schedule")
-    if ok and schedule is not None:
-        out_status["validation_job"] = _upsert_table_job(table_meta, "validation", schedule)
-    elif ok:
-        out_status["validation_job"] = {
-            "ok": True, "kind": "validation", "action": "unchanged",
-            "name": _table_job_names(table_meta, "validation")[0],
-            "message": "The schedule was not changed in this edit."}
     modal_body = _render_baseline_modal_status(out_status)
     return modal_body, out_status, (not out_status.get("baseline_run_active", False)), False
 
@@ -3692,7 +3267,7 @@ def retry_baseline_only(n_clicks, status):
         st["can_retry"] = True
         return _render_baseline_modal_status(st), st, True
 
-    target_job = st.get("baseline_job_id") or DS_AGENT1_BASELINE_JOB_ID
+    target_job = DS_AGENT1_BASELINE_JOB_ID
     if not target_job:
         st["baseline_error"] = "DS_AGENT1_BASELINE_JOB_ID is not configured."
         st["can_retry"] = True
@@ -4101,22 +3676,6 @@ def sync_back4(n):
     prevent_initial_call=True,
 )
 def sync_back5(n):
-    return n or 0
-
-@callback(
-    Output("ob-next-5", "n_clicks"),
-    Input("ob-next-5-visible", "n_clicks"),
-    prevent_initial_call=True,
-)
-def sync_next5(n):
-    return n or 0
-
-@callback(
-    Output("ob-back-6", "n_clicks"),
-    Input("ob-back-6-visible", "n_clicks"),
-    prevent_initial_call=True,
-)
-def sync_back6(n):
     return n or 0
 
 @callback(
@@ -4702,102 +4261,10 @@ def next_step4(n_clicks, mode, bl_lag_days, val_lag_days, bl_start, bl_end, bl_o
         "recompute"        : recompute,
         "recompute_checked": ["recompute"] if recompute else [],
         "is_modify_flow"   : is_modify,
-        "validation_schedule": prior.get("validation_schedule"),
-        "baseline_schedule": prior.get("baseline_schedule"),
     }
     return 5, new_bl, html.Div()
 
 
-
-
-# ── Job schedules step: live previews and field visibility ───────────────
-
-@callback(
-    Output("ob-sch-preview",      "children"),
-    Output("ob-sch-time-wrap",    "style"),
-    Output("ob-sch-weekday-wrap", "style"),
-    Output("ob-sch-cron-wrap",    "style"),
-    Output("ob-sch-fields",       "style"),
-    Output("ob-sch-bl-preview",   "children"),
-    Output("ob-sch-bl-fields",    "style"),
-    Input("ob-sch-enabled",    "value"),
-    Input("ob-sch-freq",       "value"),
-    Input("ob-sch-hour",       "value"),
-    Input("ob-sch-minute",     "value"),
-    Input("ob-sch-weekday",    "value"),
-    Input("ob-sch-cron",       "value"),
-    Input("ob-sch-tz",         "value"),
-    Input("ob-sch-bl-enabled", "value"),
-    Input("ob-sch-bl-hour",    "value"),
-    Input("ob-sch-bl-minute",  "value"),
-)
-def update_schedule_controls(enabled, freq, hour, minute, weekday, cron_text, tz,
-                             bl_enabled, bl_hour, bl_minute):
-    show = lambda cond: {"display": "block" if cond else "none"}
-    tz = tz or "UTC"
-    cron = _build_quartz_cron(freq, hour, minute, weekday, cron_text)
-    err = _validate_quartz_cron(cron)
-    if err:
-        preview = dbc.Alert(err, color="warning", className="mb-0")
-    else:
-        preview = dbc.Alert(
-            [html.Strong(_describe_schedule(freq, hour, minute, weekday, tz)),
-             html.Div(f"Cron: {cron}", style={"fontSize": "12px"})],
-            color="info", className="mb-0")
-    bl_preview = dbc.Alert(
-        [html.Strong(_describe_baseline_schedule(bl_hour, bl_minute, tz)),
-         html.Div(f"Cron: {_build_baseline_cron(bl_hour, bl_minute)}", style={"fontSize": "12px"})],
-        color="info", className="mb-0")
-    return (preview, show(freq in ("DAILY", "WEEKLY")), show(freq == "WEEKLY"),
-            show(freq == "CUSTOM"), show(bool(enabled)), bl_preview, show(bool(bl_enabled)))
-
-
-# ── Next 5 → 6 ────────────────────────────────────────────────────────────
-
-@callback(
-    Output("ob-step",     "data",     allow_duplicate=True),
-    Output("ob-baseline", "data",     allow_duplicate=True),
-    Output("ob-alert",    "children", allow_duplicate=True),
-    Input("ob-next-5",    "n_clicks"),
-    State("ob-sch-enabled",    "value"),
-    State("ob-sch-freq",       "value"),
-    State("ob-sch-hour",       "value"),
-    State("ob-sch-minute",     "value"),
-    State("ob-sch-weekday",    "value"),
-    State("ob-sch-cron",       "value"),
-    State("ob-sch-tz",         "value"),
-    State("ob-sch-paused",     "value"),
-    State("ob-sch-bl-enabled", "value"),
-    State("ob-sch-bl-hour",    "value"),
-    State("ob-sch-bl-minute",  "value"),
-    State("ob-baseline",       "data"),
-    prevent_initial_call=True,
-)
-def next_step5(n_clicks, enabled, freq, hour, minute, weekday, cron_text, tz, paused,
-               bl_enabled, bl_hour, bl_minute, baseline):
-    if not n_clicks:
-        raise dash.exceptions.PreventUpdate
-    freq = freq or "DAILY"
-    cron = _build_quartz_cron(freq, hour, minute, weekday, cron_text)
-    if enabled:
-        err = _validate_quartz_cron(cron)
-        if err:
-            return dash.no_update, dash.no_update, error_alert(f"Fix the validation schedule: {err}")
-    new_bl = dict(baseline or {})
-    new_bl["validation_schedule"] = {
-        "enabled": bool(enabled), "frequency": freq,
-        "hour": _clamp_int(hour, 0, 23, 15), "minute": _clamp_int(minute, 0, 59, 0),
-        "weekday": weekday if weekday in SCHEDULE_WEEKDAYS else "MON",
-        "custom_cron": (cron_text or "").strip(), "timezone": tz or "UTC",
-        "cron": cron, "paused": bool(paused),
-    }
-    new_bl["baseline_schedule"] = {
-        "enabled": bool(bl_enabled),
-        "hour": _clamp_int(bl_hour, 0, 23, 2), "minute": _clamp_int(bl_minute, 0, 59, 0),
-        "timezone": tz or "UTC", "paused": bool(paused),
-        "cron": _build_baseline_cron(bl_hour, bl_minute),
-    }
-    return 6, new_bl, html.Div()
 
 
 # ── Back buttons ───────────────────────────────────────────────────────────
@@ -4809,18 +4276,16 @@ def next_step5(n_clicks, enabled, freq, hour, minute, weekday, cron_text, tz, pa
     Input("ob-back-3",        "n_clicks"),
     Input("ob-back-4",        "n_clicks"),
     Input("ob-back-5",        "n_clicks"),
-    Input("ob-back-6",        "n_clicks"),
     Input("ob-back-existing", "n_clicks"),
     prevent_initial_call=True,
 )
-def handle_back(b2, b3, b4, b5, b6, b_ex):
+def handle_back(b2, b3, b4, b5, b_ex):
     triggered = ctx.triggered_id
     mapping   = {
         "ob-back-2"       : 1,
         "ob-back-3"       : 2,
         "ob-back-4"       : 3,
         "ob-back-5"       : 4,
-        "ob-back-6"       : 5,
         "ob-back-existing": 1,
     }
     step = mapping.get(str(triggered), 1)
@@ -4845,20 +4310,6 @@ def _fmt_threshold(value, chk_id: str) -> str:
     if unit == "days":
         return f"{number:g} {'day' if number == 1 else 'days'}"
     return f"{number:g}{unit}"
-
-
-def _job_review_line(table_meta: dict, baseline: dict, kind: str) -> str:
-    """Review-step text for a job, saying whether saving creates it or updates the existing one."""
-    line = _job_summary(table_meta, baseline, kind)
-    sched = (baseline or {}).get("baseline_schedule" if kind == "baseline" else "validation_schedule")
-    if not sched or not sched.get("enabled"):
-        return line
-    try:
-        existing, _ = _find_table_job(_workspace_client_pat(), table_meta, kind)
-    except Exception:
-        return line
-    return line + (f" — will update the existing job (id {existing.job_id})" if existing is not None
-                   else " — will create a new job")
 
 
 def _load_modify_state(fqn: str, table_meta: dict = None):
@@ -5123,7 +4574,7 @@ def render_step(
 ):
     display_step = (
         1 if step in (1, "existing") else
-        6 if step == "executing" else
+        5 if step == "executing" else
         int(step) if isinstance(step, int) else 1
     )
     progress = build_progress_bar(display_step)
@@ -5154,10 +4605,7 @@ def render_step(
         return build_step4(baseline), progress
 
     if step == 5:
-        return build_step5(table_meta or {}, baseline or {}), progress
-
-    if step == 6:
-        return build_step6(
+        return build_step5(
             table_meta   or {},
             col_config   or {},
             table_checks or {},

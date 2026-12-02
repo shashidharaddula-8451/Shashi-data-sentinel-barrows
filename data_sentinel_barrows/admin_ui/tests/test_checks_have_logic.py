@@ -155,3 +155,83 @@ def test_baseline_notebook_stores_weekday_and_weekend_volume_with_fewer_required
     assert 'F.dayofweek("biz_day").isin(1, 7)' in BASELINE                  # Sunday = 1, Saturday = 7
     # the all-days baseline is looked up by name so the group rows can never be picked instead
     assert 'load_baseline(fqn, "VOLUME_ANOMALY", "__table__", "daily_row_count")' in VALIDATION
+
+
+# ── Daily run: catch-up, landed check, skip days already validated ────────
+
+def _planner(done, last_commit, manual=None):
+    """plan_table_days lifted out of the notebook, with the table reads faked."""
+    import datetime as dt
+    start = VALIDATION.index("from datetime import time as _time")
+    end = VALIDATION.index("work_items = []")
+    ns = {"date": dt.date, "datetime": dt.datetime, "timedelta": dt.timedelta, "F": None, "spark": None,
+          "BUSINESS_DATE_INPUT": manual}
+    exec(VALIDATION[start:end], ns)
+    ns["completed_days"] = lambda fqn: set(done)
+    ns["last_data_commit_utc"] = lambda fqn: last_commit
+    return ns["plan_table_days"]
+
+
+def _d(day):
+    import datetime as dt
+    return dt.date.fromisoformat(day)
+
+
+def _at(stamp):
+    import datetime as dt
+    return dt.datetime.fromisoformat(stamp)
+
+
+def _days(plan):
+    return [(str(day), mode) for day, mode, _ in plan]
+
+
+def test_a_normal_day_validates_yesterday_once_its_load_has_landed():
+    plan = _planner({_d("2026-11-30")}, _at("2026-12-02 05:20"))("t", _d("2026-12-01"))
+    assert _days(plan) == [("2026-12-01", "VALIDATE")]
+
+
+def test_missed_days_are_caught_up_oldest_first():
+    plan = _planner({_d("2026-11-27")}, _at("2026-12-02 05:20"))("t", _d("2026-12-01"))
+    assert _days(plan) == [("2026-11-28", "VALIDATE"), ("2026-11-29", "VALIDATE"),
+                           ("2026-11-30", "VALIDATE"), ("2026-12-01", "VALIDATE")]
+
+
+def test_a_day_whose_load_has_not_landed_waits_and_blocks_later_days():
+    # the last commit was yesterday's 05:20 load, so day 1 Dec (complete only after 2 Dec 05:00) is not ready
+    plan = _planner({_d("2026-11-29")}, _at("2026-12-01 05:20"))("t", _d("2026-12-01"))
+    assert _days(plan) == [("2026-11-30", "VALIDATE"), ("2026-12-01", "WAITING")]
+
+
+def test_a_day_that_stays_late_is_validated_after_the_grace_day():
+    # loads stopped after 30 Nov 05:20: 30 Nov cannot be complete, but it is now a day overdue
+    plan = _planner({_d("2026-11-29")}, _at("2026-11-30 05:20"))("t", _d("2026-12-01"))
+    assert _days(plan) == [("2026-11-30", "VALIDATE"), ("2026-12-01", "WAITING")]
+    assert "late" in plan[0][2]
+
+
+def test_days_already_validated_are_skipped_so_the_job_can_run_twice_a_day():
+    assert _planner({_d("2026-12-01")}, _at("2026-12-02 05:20"))("t", _d("2026-12-01")) == []
+
+
+def test_a_new_table_validates_only_the_latest_day_and_catch_up_is_capped():
+    plan = _planner(set(), _at("2026-12-02 05:20"))("t", _d("2026-12-01"))
+    assert _days(plan) == [("2026-12-01", "VALIDATE")]
+    old = _planner({_d("2026-10-01")}, _at("2026-12-02 05:20"))("t", _d("2026-12-01"))
+    assert len(old) == 7 and str(old[0][0]) == "2026-11-25" and str(old[-1][0]) == "2026-12-01"
+
+
+def test_without_table_history_the_landed_check_does_not_block():
+    plan = _planner({_d("2026-11-30")}, None)("t", _d("2026-12-01"))
+    assert _days(plan) == [("2026-12-01", "VALIDATE")]
+
+
+def test_a_business_date_given_by_hand_always_runs():
+    plan = _planner({_d("2026-11-15")}, _at("2026-12-02 05:20"), manual=_d("2026-11-15"))("t", _d("2026-12-01"))
+    assert _days(plan) == [("2026-11-15", "VALIDATE")]
+
+
+def test_waiting_days_are_recorded_and_the_loop_runs_over_the_planned_days():
+    assert '"overall_status"              : "WAITING_FOR_DATA"' in VALIDATION
+    assert "for table_row, PLANNED_DAY, PLAN_MODE, PLAN_NOTE in work_items:" in VALIDATION
+    assert 'isin("WAITING_FOR_DATA", "NO_BASELINE")' in VALIDATION        # these two days are retried

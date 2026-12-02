@@ -140,41 +140,7 @@ def test_step1_defaults():
     assert onboarding.DEFAULT_ONBOARD_FREQUENCY == "DAILY"
 
 
-# ── Job schedules step: cron helpers and the two per-table jobs ──────────
-
-def test_quartz_cron_builder_and_validator():
-    b = onboarding._build_quartz_cron
-    assert b("DAILY", 15, 0) == "0 0 15 * * ?"
-    assert b("HOURLY", minute=30) == "0 30 * * * ?"
-    assert b("WEEKLY", 9, 5, "FRI") == "0 5 9 ? * FRI"
-    assert b("CUSTOM", custom="  0 30 14 * * ?  ") == "0 30 14 * * ?"
-    assert b("DAILY", 99, -4) == "0 0 23 * * ?"            # clamped, never invalid
-    v = onboarding._validate_quartz_cron
-    for ok in ("0 0 15 * * ?", "0 30 * * * ?", "0 5 9 ? * FRI", "0 0 12 1 * ? 2030", "0 0 2 1,15 * ?"):
-        assert v(ok) is None, ok
-    for bad in ("", "0 0 15 * *", "0 0 15 * * *", "0 0 15 ? * ?", "0 0 15 * * ?; DROP"):
-        assert v(bad), bad
-
-
-def test_baseline_runs_on_the_1st_and_15th():
-    assert onboarding._build_baseline_cron(2, 0) == "0 0 2 1,15 * ?"
-    assert onboarding._build_baseline_cron(99, -5) == "0 0 23 1,15 * ?"
-    assert onboarding._validate_quartz_cron(onboarding._build_baseline_cron(6, 30)) is None
-    assert onboarding._describe_baseline_schedule(2, 0, "UTC") == "1st and 15th of every month at 02:00 UTC"
-
-
-def test_schedule_description_and_job_names_follow_the_table_name():
-    assert onboarding._describe_schedule("DAILY", 15, 0, "MON", "UTC") == "Every day at 15:00 UTC"
-    assert onboarding._describe_schedule("WEEKLY", 9, 5, "FRI", "Asia/Kolkata") == "Every FRI at 09:05 Asia/Kolkata"
-    assert onboarding._describe_schedule("HOURLY", 0, 7, "MON", "UTC").startswith("Every hour at minute 07")
-    meta = {"catalog": "comms_media_prd", "schema": "exposure_data_asset",
-            "table_name": "bronze_barrows_campaign"}
-    assert onboarding._table_job_names(meta, "baseline") == (
-        "bronze_barrows_campaign - baseline",
-        "comms_media_prd.exposure_data_asset.bronze_barrows_campaign - baseline")
-    assert onboarding._table_job_names(meta, "validation")[0] == "bronze_barrows_campaign - validation"
-    assert len(onboarding._table_job_names(dict(meta, table_name="x" * 300), "baseline")[0]) == 100
-
+# ── Schedules belong to the platform: no schedule step, no per-table jobs ─
 
 class _NS:
     def __init__(self, **kw):
@@ -182,29 +148,9 @@ class _NS:
 
 
 class _FakeJobsApi:
-    """Just enough of w.jobs to prove create / update-in-place / pause / run_now."""
-    def __init__(self, templates):
-        self.templates, self.jobs, self.next_id = templates, {}, 1000
-        self.fail_create, self.runs = False, []
-
-    def get(self, job_id):
-        return _NS(settings=self.templates[int(job_id)])
-
-    def list(self, name=None):
-        return [_NS(job_id=i, settings=s) for i, s in self.jobs.items() if s.name == name]
-
-    def create(self, **kw):
-        if self.fail_create:
-            raise RuntimeError("PERMISSION_DENIED: cannot create jobs")
-        self.next_id += 1
-        self.jobs[self.next_id] = _NS(**kw)
-        return _NS(job_id=self.next_id)
-
-    def reset(self, job_id, new_settings):
-        self.jobs[job_id] = new_settings
-
-    def update(self, job_id, new_settings):
-        self.jobs[job_id].schedule = new_settings.schedule
+    """Just enough of w.jobs to prove the shared baseline job is started for one table."""
+    def __init__(self):
+        self.runs = []
 
     def run_now(self, job_id, job_parameters):
         self.runs.append((job_id, job_parameters))
@@ -213,137 +159,46 @@ class _FakeJobsApi:
 
 @pytest.fixture
 def fake_jobs(monkeypatch):
-    jobs_mod = types.ModuleType("databricks.sdk.service.jobs")
-    for cls in ("CronSchedule", "JobParameterDefinition", "QueueSettings",
-                "JobEmailNotifications", "JobSettings"):
-        setattr(jobs_mod, cls, type(cls, (_NS,), {}))
-    jobs_mod.PauseStatus = types.SimpleNamespace(PAUSED="PAUSED", UNPAUSED="UNPAUSED")
-    service_mod = types.ModuleType("databricks.sdk.service")
-    service_mod.jobs = jobs_mod
-    for name, mod in (("databricks.sdk", types.ModuleType("databricks.sdk")),
-                      ("databricks.sdk.service", service_mod),
-                      ("databricks.sdk.service.jobs", jobs_mod)):
-        monkeypatch.setitem(sys.modules, name, mod)
-
-    def template(name, tasks, params):
-        return _NS(name=name, tasks=tasks, tags={"agent": "agent_1"},
-                   parameters=[_NS(name=n, default=d) for n, d in params],
-                   environments=None, job_clusters=None, timeout_seconds=None, health=None)
-
-    api = _FakeJobsApi({
-        110: template("agent_1_baseline", ["baseline"],
-                      [("catalog", "learning_dev"), ("run_mode", "INITIAL"), ("table_filter", ""),
-                       ("refresh_days", "1,15")]),
-        111: template("agent_1_validation", ["validation", "ai_summary(run_job)"],
-                      [("catalog", "learning_dev"), ("table_filter", ""), ("triggered_by", "X")]),
-    })
+    api = _FakeJobsApi()
     monkeypatch.setattr(onboarding, "_workspace_client_pat", lambda: _NS(jobs=api))
     monkeypatch.setattr(onboarding, "DS_AGENT1_BASELINE_JOB_ID", "110")
-    monkeypatch.setattr(onboarding, "DS_AGENT1_VALIDATION_JOB_ID", "111")
     monkeypatch.setattr(onboarding, "DATABRICKS_HOST", "adb.example.net")
     return api
 
 
 TABLE = {"catalog": "c", "schema": "s", "table_name": "t", "fqn": "c.s.t", "owner_email": "me@x.com"}
-VAL_SCHED = {"enabled": True, "cron": "0 0 15 * * ?", "timezone": "UTC", "paused": False}
-BL_SCHED = {"enabled": True, "cron": "0 0 2 1,15 * ?", "timezone": "UTC", "paused": False}
 
 
-def _job_named(api, name):
-    return next(s for s in api.jobs.values() if s.name == name)
+def test_wizard_has_five_steps_and_no_schedule_step():
+    labels = [st["label"] for st in onboarding.STEPS]
+    assert labels == ["Table Details", "Column Config", "Table Checks", "Baseline Options", "Review & Confirm"]
+    assert [st["num"] for st in onboarding.STEPS] == [1, 2, 3, 4, 5]
+    assert onboarding._nav_buttons(4)       # step 4 leads straight to the review
+    assert "Schedule" not in _all_text(onboarding._nav_buttons(4))
 
 
-def test_each_table_gets_a_baseline_and_a_validation_job_named_after_it(fake_jobs):
-    bl = onboarding._upsert_table_job(TABLE, "baseline", BL_SCHED)
-    val = onboarding._upsert_table_job(TABLE, "validation", VAL_SCHED)
-    assert (bl["action"], bl["name"]) == ("created", "t - baseline")
-    assert (val["action"], val["name"]) == ("created", "t - validation")
-    assert bl["job_url"].startswith("https://adb.example.net/jobs/")
-    assert len(fake_jobs.jobs) == 2
-
-    b = _job_named(fake_jobs, "t - baseline")
-    assert b.tasks == ["baseline"] and b.schedule.quartz_cron_expression == "0 0 2 1,15 * ?"
-    assert {p.name: p.default for p in b.parameters} == {
-        "catalog": "learning_dev", "run_mode": "SCHEDULED", "table_filter": "c.s.t", "refresh_days": "1,15"}
-    assert b.tags["table"] == "c.s.t" and b.tags["kind"] == "baseline" and b.tags["agent"] == "agent_1"
-
-    v = _job_named(fake_jobs, "t - validation")
-    assert v.tasks == ["validation", "ai_summary(run_job)"]        # same pipeline as the shared job
-    assert {p.name: p.default for p in v.parameters} == {
-        "catalog": "learning_dev", "table_filter": "c.s.t", "triggered_by": "SCHEDULED"}
-    assert v.tags["kind"] == "validation" and v.tags["owner"] == "me@x.com"
-    assert v.email_notifications.on_failure == ["me@x.com"] and v.max_concurrent_runs == 1
-    assert v.schedule.pause_status == "UNPAUSED"
+def test_per_table_job_and_schedule_code_is_gone():
+    for name in ("_upsert_table_job", "_table_job_names", "_find_table_job", "_table_job_settings",
+                 "_job_summary", "_job_review_line", "_build_quartz_cron", "_build_baseline_cron",
+                 "next_step5", "update_schedule_controls", "DS_AGENT1_VALIDATION_JOB_ID"):
+        assert not hasattr(onboarding, name), name
 
 
-def test_modify_updates_the_same_jobs_instead_of_creating_more(fake_jobs):
-    first = {k: onboarding._upsert_table_job(TABLE, k, s)
-             for k, s in (("baseline", BL_SCHED), ("validation", VAL_SCHED))}
-    again = onboarding._upsert_table_job(
-        TABLE, "validation", dict(VAL_SCHED, cron="0 30 6 * * ?", timezone="Asia/Kolkata", paused=True))
-    assert again["action"] == "updated" and again["job_id"] == first["validation"]["job_id"]
-    assert onboarding._upsert_table_job(TABLE, "baseline", BL_SCHED)["job_id"] == first["baseline"]["job_id"]
-    assert len(fake_jobs.jobs) == 2
-    sch = _job_named(fake_jobs, "t - validation").schedule
-    assert (sch.quartz_cron_expression, sch.timezone_id, sch.pause_status) == (
-        "0 30 6 * * ?", "Asia/Kolkata", "PAUSED")
-
-
-def test_same_table_name_in_another_schema_gets_its_own_longer_name(fake_jobs):
-    onboarding._upsert_table_job(TABLE, "baseline", BL_SCHED)
-    other = dict(TABLE, catalog="c2", fqn="c2.s.t")
-    r = onboarding._upsert_table_job(other, "baseline", BL_SCHED)
-    assert r["action"] == "created" and r["name"] == "c2.s.t - baseline"
-    assert len(fake_jobs.jobs) == 2
-    # re-running either table finds ITS job and never touches the other one
-    assert onboarding._upsert_table_job(other, "baseline", BL_SCHED)["name"] == "c2.s.t - baseline"
-    assert onboarding._upsert_table_job(TABLE, "baseline", BL_SCHED)["name"] == "t - baseline"
-    assert len(fake_jobs.jobs) == 2
-
-
-def test_scheduling_off_never_creates_and_only_pauses(fake_jobs):
-    off = dict(VAL_SCHED, enabled=False)
-    assert onboarding._upsert_table_job(TABLE, "validation", off)["action"] == "skipped"
-    assert fake_jobs.jobs == {}
-    created = onboarding._upsert_table_job(TABLE, "validation", VAL_SCHED)
-    assert onboarding._upsert_table_job(TABLE, "validation", off)["action"] == "paused"
-    sch = fake_jobs.jobs[created["job_id"]].schedule
-    assert sch.pause_status == "PAUSED" and sch.quartz_cron_expression == "0 0 15 * * ?"
-    assert onboarding._upsert_table_job(TABLE, "validation", off)["action"] == "unchanged"
-    assert len(fake_jobs.jobs) == 1
-
-
-def test_job_problems_are_reported_not_raised(fake_jobs, monkeypatch):
-    fake_jobs.fail_create = True
-    r = onboarding._upsert_table_job(TABLE, "baseline", BL_SCHED)
-    assert not r["ok"] and "PERMISSION_DENIED" in r["message"]
-    monkeypatch.setattr(onboarding, "DS_AGENT1_BASELINE_JOB_ID", "")
-    r = onboarding._upsert_table_job(TABLE, "baseline", BL_SCHED)
-    assert not r["ok"] and "DS_AGENT1_BASELINE_JOB_ID" in r["message"]
-
-
-def test_initial_baseline_runs_on_the_tables_own_job(fake_jobs):
-    meta = dict(TABLE)
+def test_baseline_is_started_on_the_shared_job_for_this_table_only(fake_jobs):
     baseline = {"baseline_mode": onboarding.BASELINE_MODE_CUSTOM,
                 "window_start": "2026-10-15", "window_end": "2026-11-14"}
-    own = onboarding._trigger_agent1_baseline_job(meta, baseline, job_id=1005)
-    assert own["ok"] and fake_jobs.runs[-1][0] == 1005
-    assert fake_jobs.runs[-1][1]["table_filter"] == "c.s.t" and fake_jobs.runs[-1][1]["run_mode"] == "CUSTOM"
-    assert own["run_url"] == "https://adb.example.net/jobs/1005/runs/777"
-    shared = onboarding._trigger_agent1_baseline_job(meta, baseline)          # no own job -> shared one
-    assert shared["ok"] and fake_jobs.runs[-1][0] == 110
+    r = onboarding._trigger_agent1_baseline_job(dict(TABLE), baseline)
+    assert r["ok"] and fake_jobs.runs[-1][0] == 110
+    params = fake_jobs.runs[-1][1]
+    assert params["table_filter"] == "c.s.t" and params["run_mode"] == "CUSTOM"
+    assert (params["baseline_start"], params["baseline_end"]) == ("2026-10-15", "2026-11-14")
+    assert r["run_url"] == "https://adb.example.net/jobs/110/runs/777"
 
 
-def test_review_summary_names_both_jobs():
-    meta = {"table_name": "t", "fqn": "c.s.t"}
-    bl = onboarding._job_summary(meta, {"baseline_schedule": {
-        "enabled": True, "hour": 2, "minute": 0, "timezone": "UTC", "paused": False}}, "baseline")
-    assert bl == "t - baseline · 1st and 15th of every month at 02:00 UTC · active"
-    val = onboarding._job_summary(meta, {"validation_schedule": {
-        "enabled": True, "frequency": "DAILY", "hour": 15, "minute": 0, "timezone": "UTC", "paused": True}},
-        "validation")
-    assert val == "t - validation · Every day at 15:00 UTC · paused"
-    assert onboarding._job_summary(meta, {}, "baseline").startswith("Not scheduled")
+def test_baseline_run_needs_the_shared_job_to_be_configured(monkeypatch):
+    monkeypatch.setattr(onboarding, "DS_AGENT1_BASELINE_JOB_ID", "")
+    r = onboarding._trigger_agent1_baseline_job(dict(TABLE), {})
+    assert not r["ok"] and "DS_AGENT1_BASELINE_JOB_ID" in r["message"]
 
 
 # ── Edit mode: open a registered table from Onboarding History ────────────
@@ -601,15 +456,11 @@ def test_review_texts_for_recompute_and_thresholds():
     assert onboarding._fmt_threshold(None, "VOLUME_ANOMALY") == "—"
 
 
-def test_review_says_whether_a_job_is_created_or_updated(fake_jobs):
-    meta = {"catalog": "c", "schema": "s", "table_name": "t", "fqn": "c.s.t"}
-    baseline = {"validation_schedule": {"enabled": True, "frequency": "DAILY", "hour": 15, "minute": 0,
-                                        "timezone": "UTC", "paused": False, "cron": "0 0 15 * * ?"}}
-    assert onboarding._job_review_line(meta, baseline, "validation").endswith("will create a new job")
-    onboarding._upsert_table_job(dict(meta, owner_email=""), "validation", baseline["validation_schedule"])
-    assert "will update the existing job (id" in onboarding._job_review_line(meta, baseline, "validation")
-    off = {"validation_schedule": {"enabled": False}}
-    assert onboarding._job_review_line(meta, off, "validation").startswith("Not scheduled")
+def test_review_step_states_that_schedules_are_managed_by_the_platform():
+    text = _all_text(onboarding.build_step5(
+        {"catalog": "c", "schema": "s", "table_name": "t"}, {}, {}, {"window_start": "2026-10-15", "window_end": "2026-11-14"}))
+    assert "Managed by the platform team" in text and "shared validation job" in text
+    assert "ob-sch-" not in text and "Validation job" not in text
 
 
 @pytest.fixture
@@ -618,63 +469,57 @@ def save_flow(monkeypatch):
     calls = []
     monkeypatch.setattr(onboarding, "_run_onboarding", lambda *a, **k: {"all_ok": True})
 
-    def upsert(table_meta, kind, schedule):
-        calls.append(("upsert", kind))
-        return {"ok": True, "kind": kind, "action": "updated", "job_id": 500 if kind == "baseline" else 600,
-                "name": f"t - {kind}", "cron": schedule.get("cron"), "timezone": "UTC", "paused": False}
-
-    def trigger(table_meta, baseline, job_id=None):
-        calls.append(("run_baseline", job_id, baseline.get("window_start"), baseline.get("window_end"),
+    def trigger(table_meta, baseline):
+        calls.append(("run_baseline", baseline.get("window_start"), baseline.get("window_end"),
                       baseline.get("baseline_mode")))
         return {"ok": True, "run_id": 9, "run_url": "u", "job_parameters": {}}
 
-    monkeypatch.setattr(onboarding, "_upsert_table_job", upsert)
     monkeypatch.setattr(onboarding, "_trigger_agent1_baseline_job", trigger)
     monkeypatch.setattr(onboarding, "_persist_last_baseline_run_id", lambda *a, **k: None)
     return calls
 
 
 SAVE_META = {"catalog": "c", "schema": "s", "table_name": "t", "fqn": "c.s.t"}
-SCHEDULES = {"validation_schedule": {"enabled": True, "cron": "0 0 15 * * ?"},
-             "baseline_schedule": {"enabled": True, "cron": "0 0 2 1,15 * ?"}}
 
 
 def _save(baseline, sid):
     return onboarding.run_onboarding({"pending": True, "submission_id": sid}, SAVE_META, {}, {}, baseline)
 
 
-def test_saving_an_edit_updates_the_baseline_job_runs_it_with_the_chosen_window_then_updates_validation(save_flow):
-    baseline = dict(SCHEDULES, is_modify_flow=True, recompute=True, baseline_mode="CUSTOM_DATES",
+def test_saving_an_edit_runs_the_shared_baseline_job_with_the_chosen_window(save_flow):
+    baseline = dict(is_modify_flow=True, recompute=True, baseline_mode="CUSTOM_DATES",
                     window_start="2026-10-16", window_end="2026-11-15")
     _, st, _, _ = _save(baseline, "edit-1")
-    assert save_flow == [("upsert", "baseline"),
-                         ("run_baseline", 500, "2026-10-16", "2026-11-15", "CUSTOM_DATES"),
-                         ("upsert", "validation")]
-    assert st["baseline_job_id"] == 500 and st["baseline_run_id"] == 9 and st["is_edit"] is True
-    assert st["baseline_job"]["action"] == "updated" and st["validation_job"]["action"] == "updated"
+    assert save_flow == [("run_baseline", "2026-10-16", "2026-11-15", "CUSTOM_DATES")]
+    assert st["baseline_run_id"] == 9 and st["is_edit"] is True
+    assert "baseline_job" not in st and "validation_job" not in st      # no per-table jobs any more
     body = _all_text(onboarding._render_baseline_modal_status(st))
     assert "Baseline recomputed because the table was edited." in body
-    assert "Baseline job updated" in body and "Validation job updated" in body
+    assert "Validation job" not in body and "Baseline job updated" not in body
 
 
 def test_saving_an_edit_with_the_default_window_runs_the_baseline_too(save_flow):
-    baseline = dict(SCHEDULES, is_modify_flow=True, recompute=True, baseline_mode="LAST_30_COMPLETE_DAYS",
+    baseline = dict(is_modify_flow=True, recompute=True, baseline_mode="LAST_30_COMPLETE_DAYS",
                     window_start="2026-11-01", window_end="2026-11-30")
     _, st, _, _ = _save(baseline, "edit-2")
-    assert ("run_baseline", 500, "2026-11-01", "2026-11-30", "LAST_30_COMPLETE_DAYS") in save_flow
+    assert ("run_baseline", "2026-11-01", "2026-11-30", "LAST_30_COMPLETE_DAYS") in save_flow
     assert st["baseline_run_id"] == 9
 
 
-def test_saving_without_a_schedule_step_still_recomputes_and_reports_the_jobs_unchanged(save_flow):
-    _, st, _, _ = _save({"is_modify_flow": True, "recompute": True, "window_start": "a", "window_end": "b"}, "edit-3")
-    assert [c[0] for c in save_flow] == ["run_baseline"] and save_flow[0][1] is None    # shared job as fallback
-    assert st["baseline_job"]["action"] == "unchanged" and st["validation_job"]["action"] == "unchanged"
+def test_a_new_table_starts_its_first_baseline_without_asking_for_a_schedule(save_flow):
+    _, st, _, _ = _save({"window_start": "2026-10-15", "window_end": "2026-11-14"}, "new-1")
+    assert [c[0] for c in save_flow] == ["run_baseline"] and st["registry_ok"] is True
 
 
-def test_a_failed_registry_save_touches_no_jobs_and_runs_no_baseline(save_flow, monkeypatch):
+def test_an_edit_without_recompute_starts_nothing(save_flow):
+    _, st, _, _ = _save({"is_modify_flow": True, "recompute": False}, "edit-3")
+    assert save_flow == [] and st["baseline_note"]
+
+
+def test_a_failed_registry_save_runs_no_baseline(save_flow, monkeypatch):
     monkeypatch.setattr(onboarding, "_run_onboarding", lambda *a, **k: {"all_ok": False})
-    _, st, _, _ = _save(dict(SCHEDULES, is_modify_flow=True, recompute=True), "edit-4")
-    assert save_flow == [] and "validation_job" not in st and "baseline_job" not in st
+    _, st, _, _ = _save(dict(is_modify_flow=True, recompute=True), "edit-4")
+    assert save_flow == [] and st["registry_ok"] is False
 
 
 def test_an_edit_records_who_made_it():
@@ -691,7 +536,7 @@ def test_the_editor_is_captured_at_click_time_and_reaches_the_save(monkeypatch, 
     seen = {}
     monkeypatch.setattr(onboarding, "_run_onboarding", lambda *a, **k: seen.update(k) or {"all_ok": True})
     onboarding.run_onboarding(dict(pending, submission_id="editor-1"), SAVE_META, {}, {},
-                              dict(SCHEDULES, is_modify_flow=True, recompute=True))
+                              dict(is_modify_flow=True, recompute=True))
     assert seen["editor"] == "me@x.com"
 
 
@@ -830,7 +675,7 @@ def test_a_crash_in_the_save_is_shown_in_the_window_and_the_button_comes_back(mo
         {"pending": True, "submission_id": "crash-1"}, SAVE_META, {}, {}, {"is_modify_flow": True})
     text = _all_text(body)
     assert "Registry save failed." in text and "could not infer parameter type" in text
-    assert "no baseline, no jobs" in text
+    assert "no baseline" in text
     assert status["registry_ok"] is False and poll_disabled is True and button_disabled is False
 
 
