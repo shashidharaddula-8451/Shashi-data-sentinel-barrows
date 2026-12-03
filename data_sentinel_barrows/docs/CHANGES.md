@@ -173,6 +173,20 @@ Files changed:
                       once the setting was removed; it now finds or creates the job and passes triggered_by=UI:<email>)
                       and the idle watchdog (it looks the jobs up by name, never creates them). The validation job
                       has a triggered_by parameter (default SCHEDULED) so manual runs are recorded as UI runs.
+  END-TO-END REVIEW FIXES (01_baseline_computation, 02_validation_agent): found by recomputing a real
+                      baseline (30 days, 1-30 Oct) and validation run (30 Nov) of bronze_barrows_measurement from
+                      the source table. Volume (all-days, weekday, weekend), cardinality, null rates and the
+                      observed row count matched the stored values exactly. Fixed: (1) NUMERIC_RANGE lower limit
+                      was mean-3sd (reach: -1174), so negative values passed; a column never negative in the
+                      baseline now keeps a lower limit of 0; (2) build_result looked the baseline up with a key
+                      missing the business date, so baseline_age_days was always null and stale baselines were
+                      never flagged; (3) build_result and check_cardinality_drift were each defined twice (the
+                      later copy ran); the shadowed copies are removed and a test keeps every notebook function
+                      defined once; (4) snapshot baselines (schema columns and types, allowed values, value
+                      shapes) were marked INSUFFICIENT_DATA because they have one sample; they are complete with
+                      one; (5) a check with no logic is recorded as an INFO result (NOT_SUPPORTED) instead of a
+                      log line. Open: the alerts task needs read access to secret scope agent1-secrets for the job's
+                      run-as user.
 
 No table/DDL changes (uses existing custom_parameters column; per-value baseline rows).
 

@@ -235,3 +235,68 @@ def test_waiting_days_are_recorded_and_the_loop_runs_over_the_planned_days():
     assert '"overall_status"              : "WAITING_FOR_DATA"' in VALIDATION
     assert "for table_row, PLANNED_DAY, PLAN_MODE, PLAN_NOTE in work_items:" in VALIDATION
     assert 'isin("WAITING_FOR_DATA", "NO_BASELINE")' in VALIDATION        # these two days are retried
+
+
+# ── End-to-end review fixes (found by reconciling a real run with the source table) ──
+
+def test_each_notebook_function_is_defined_once():
+    import re
+    for code, name in ((VALIDATION, "02_validation_agent"), (BASELINE, "01_baseline_computation")):
+        defs = re.findall(r"^def (\w+)\(", code, re.M)
+        dupes = sorted({d for d in defs if defs.count(d) > 1})
+        assert not dupes, f"{name} defines {dupes} twice; the later copy silently replaces the first"
+
+
+def _baseline_record_builder():
+    import datetime as dt
+    import uuid
+    start = BASELINE.index("def build_baseline_record")
+    end = BASELINE.index("def safe_float")
+    ns = {"uuid": uuid, "datetime": dt.datetime, "date": dt.date, "MIN_SAMPLE_COUNT": 15,
+          "BASELINE_VERSION_ID": "v", "BASELINE_DATE": dt.date(2026, 12, 2), "EFFECTIVE_DATE": dt.date(2026, 12, 2),
+          "WINDOW_START_DATE": dt.date(2026, 10, 1), "WINDOW_END_DATE": dt.date(2026, 10, 30),
+          "RUN_MODE": "CUSTOM", "JOB_RUN_ID": "1", "COMPUTED_BY": "t"}
+    exec(BASELINE[start:end], ns)
+    return ns["build_baseline_record"]
+
+
+def test_snapshot_baselines_are_sufficient_with_one_sample_but_daily_statistics_are_not():
+    build = _baseline_record_builder()
+
+    def rec(check, metric, n):
+        return build(fqn="t", column_name="c", check_type=check, metric_name=metric,
+                     stats={"mean_value": 1.0, "sample_count": n}, window_days=30)["baseline_status"]
+    assert rec("SCHEMA_CONFORMANCE", "schema_col:string", 1) == "VALID"
+    assert rec("SCHEMA_CONFORMANCE", "column_count", 1) == "VALID"
+    assert rec("CATEGORICAL_DOMAIN", "allowed_value:x", 1) == "VALID"
+    assert rec("FORMAT_PATTERN", "format_sig:X-X-X", 1) == "VALID"
+    assert rec("NULL_SPIKE", "null_rate", 10) == "INSUFFICIENT_DATA"          # daily statistics still need 15 days
+    assert rec("NULL_SPIKE", "null_rate", 30) == "VALID"
+    group = build(fqn="t", column_name="__table__", check_type="VOLUME_ANOMALY", metric_name="daily_row_count_weekend",
+                  stats={"mean_value": 1.0, "sample_count": 8}, window_days=30, min_samples=8)
+    assert group["baseline_status"] == "VALID"
+
+
+def test_numeric_range_never_allows_negative_values_for_a_column_that_was_never_negative():
+    start = VALIDATION.index("def check_numeric_range")
+    body = VALIDATION[start:VALIDATION.index("def check_categorical_domain", start)]
+    assert "lo = max(lo, 0.0)" in body and "float(bmin) >= 0.0" in body
+    # reach: mean 644, sd 606 -> mean - 3sd = -1174, which used to be the lower limit
+    mean, sd, bmin = 644.3443, 606.3397, 0.0
+    lo = min(bmin, mean - 3 * sd)
+    assert lo < -1000
+    if bmin >= 0.0:
+        lo = max(lo, 0.0)
+    assert lo == 0.0
+
+
+def test_result_rows_record_the_baseline_age_so_stale_baselines_are_detected():
+    start = VALIDATION.index("def build_result")
+    body = VALIDATION[start:VALIDATION.index("def ", start + 10)]
+    # the lookup cache is keyed with the business date: a key without it never matched, so age was always null
+    assert "k[:4] == (fqn, business_date, check_type, col_key)" in body
+
+
+def test_checks_without_logic_become_visible_results_not_a_log_line():
+    assert VALIDATION.count("recorded as NOT_SUPPORTED") == 2
+    assert '"reason": "NOT_SUPPORTED"' in VALIDATION
