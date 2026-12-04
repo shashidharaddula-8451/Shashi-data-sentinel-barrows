@@ -187,6 +187,22 @@ Files changed:
                       one; (5) a check with no logic is recorded as an INFO result (NOT_SUPPORTED) instead of a
                       log line. Open: the alerts task needs read access to secret scope agent1-secrets for the job's
                       run-as user.
+  BASELINE = PREVIOUS CALENDAR MONTH, NOT CHOSEN BY THE USER (01_baseline_computation, onboarding.py,
+                      baseline_window_policy.py, db/connection.py, baselines.py): per Vasu. The baseline is always
+                      the whole previous calendar month of the day a table is onboarded or the job runs
+                      (2 Dec -> 1 Nov to 30 Nov; 3 Mar -> 1 Feb to 28 Feb; leap years 29; 1 Jan -> December).
+                      Wizard step 4 is read only (window, when it is computed, next refresh, first validation
+                      date); the date range choice, custom dates, presets, Advanced lags and the recompute
+                      checkbox are removed, Back and Review stay. Saving always recomputes the baseline; the app
+                      starts the baseline job with run_mode INITIAL and an as-of date, no dates. 01_baseline_
+                      computation drops the baseline_start / baseline_end / window_days / window_policy /
+                      refresh_days parameters; a SCHEDULED run only computes on the 1st (a run on the 15th
+                      exits). The shared baseline job is now monthly on the 1st at 06:00 UTC (after the last day
+                      of the month has landed) with parameters run_mode, table_filter, as_of_date, catalog,
+                      schema. Existing tables keep their stored lag settings. A test keeps the notebook rule and
+                      the app rule identical for every day from 2026 to 2029. An existing baseline job in the
+                      workspace is never edited by the app: change its cron to 0 0 6 1 * ? or delete it so
+                      the app recreates it.
 
 No table/DDL changes (uses existing custom_parameters column; per-value baseline rows).
 

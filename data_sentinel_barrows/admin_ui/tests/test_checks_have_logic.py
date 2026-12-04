@@ -300,3 +300,29 @@ def test_result_rows_record_the_baseline_age_so_stale_baselines_are_detected():
 def test_checks_without_logic_become_visible_results_not_a_log_line():
     assert VALIDATION.count("recorded as NOT_SUPPORTED") == 2
     assert '"reason": "NOT_SUPPORTED"' in VALIDATION
+
+
+# ── Baseline window: the whole previous calendar month, nobody chooses it ──
+
+def test_the_baseline_window_rule_is_identical_in_the_notebook_and_the_app():
+    import datetime as dt
+    from components.baseline_window_policy import previous_month_window as app_rule
+    start = BASELINE.index("def previous_month_window")
+    ns = {"date": dt.date, "timedelta": dt.timedelta}
+    exec(BASELINE[start:BASELINE.index("def _safe_parse_date", start)], ns)
+    notebook_rule = ns["previous_month_window"]
+    day = dt.date(2026, 1, 1)
+    while day <= dt.date(2029, 3, 31):                     # every day over several years, leap year included
+        assert notebook_rule(day) == app_rule(day), day
+        day += dt.timedelta(days=1)
+    assert [str(x) for x in notebook_rule(dt.date(2026, 12, 2))] == ["2026-11-01", "2026-11-30"]
+    assert [str(x) for x in notebook_rule(dt.date(2028, 3, 1))] == ["2028-02-01", "2028-02-29"]
+
+
+def test_the_baseline_notebook_has_no_custom_dates_and_runs_monthly():
+    for name in ("baseline_start", "baseline_end", "window_policy", "window_days", "refresh_days"):
+        assert f'widgets.text("{name}"' not in BASELINE and f'widgets.dropdown("{name}"' not in BASELINE, name
+    for removed in ("BASELINE_START_RAW", "BASELINE_END_RAW", "WINDOW_POLICY", "compute_default_window"):
+        assert removed not in BASELINE, removed
+    assert 'RUN_MODE == "SCHEDULED" and ANCHOR_DATE.day != 1' in BASELINE      # a stray run on the 15th does nothing
+    assert "previous_month_window(ANCHOR_DATE)" in BASELINE

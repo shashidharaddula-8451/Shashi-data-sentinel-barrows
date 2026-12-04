@@ -169,7 +169,7 @@ def execute_many(queries: list) -> bool:
 
 # ── Shared Agent 1 jobs ──────────────────────────────────────────────────
 # Used by the onboarding wizard, the Validation Results page and the idle watchdog:
-#   baseline    refreshes the baseline of every active table on the 1st and 15th
+#   baseline    refreshes the baseline of every active table on the 1st of each month (previous month)
 #   validation  validation -> AI summary -> Teams alerts, daily, for every active table
 # No job id is configured anywhere: a job is found by name (or by the id in DS_AGENT1_*_JOB_ID while
 # that job still exists) and CREATED when it is missing. An existing job is never edited, so the
@@ -183,9 +183,13 @@ JOB_NAMES = {
     "baseline"  : "DataSentinel Agent1 - Baseline Computation",
     "validation": "DataSentinel Agent1 - Validation, AI Summary and Alerts",
 }
-JOB_CRONS = {"baseline": "0 0 2 1,15 * ?", "validation": "0 30 6 * * ?"}
+# The baseline is the whole previous calendar month, so the job runs once a month, on the 1st, after the
+# daily load of the last day has landed (about 05:30 UTC). Running on the 15th would only repeat it.
+# It starts at 06:00, half an hour before the daily validation (06:30), so on the 1st the validation
+# already finds the new baseline.
+JOB_CRONS = {"baseline": "0 0 6 1 * ?", "validation": "0 30 6 * * ?"}
 JOB_SCHEDULE_TEXT = {
-    "baseline"  : "the 1st and 15th of every month at 02:00 UTC",
+    "baseline"  : "the 1st of every month at 06:00 UTC",
     "validation": "every day at 06:30 UTC",
 }
 _ENV = {"baseline": "DS_AGENT1_BASELINE_JOB_ID", "validation": "DS_AGENT1_VALIDATION_JOB_ID"}
@@ -217,14 +221,11 @@ def job_body(kind: str, notify_email: str = "") -> dict:
         return body
 
     if kind == "baseline":
-        params = [("run_mode", "SCHEDULED"), ("table_filter", ""), ("as_of_date", ""), ("baseline_start", ""),
-                  ("baseline_end", ""), ("window_days", "30"), ("window_policy", "MONTH"),
-                  ("refresh_days", "1,15"), ("catalog", catalog), ("schema", schema)]
+        params = [("run_mode", "SCHEDULED"), ("table_filter", ""), ("as_of_date", ""),
+                  ("catalog", catalog), ("schema", schema)]
         tasks = [task("baseline", "01_baseline_computation", {
             "run_mode": "{{job.parameters.run_mode}}", "table_filter": "{{job.parameters.table_filter}}",
-            "baseline_start": "{{job.parameters.baseline_start}}", "baseline_end": "{{job.parameters.baseline_end}}",
-            "window_days": "{{job.parameters.window_days}}", "window_policy": "{{job.parameters.window_policy}}",
-            "refresh_days": "{{job.parameters.refresh_days}}", "as_of_date": "{{job.parameters.as_of_date}}",
+            "as_of_date": "{{job.parameters.as_of_date}}",
             **common, "job_run_id": "{{job.run_id}}"}, max_retries=1, **on_failure)]
     else:
         params = [("business_date", ""), ("table_filter", ""), ("baseline_version_id", ""),

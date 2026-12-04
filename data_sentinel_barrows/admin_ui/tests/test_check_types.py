@@ -1,5 +1,6 @@
 import importlib
 import pathlib
+from datetime import date
 import sys
 import types
 
@@ -220,21 +221,21 @@ def test_per_table_job_and_schedule_code_is_gone():
 
 
 def test_a_missing_baseline_job_is_created_and_started_for_this_table_only(fake_jobs):
-    baseline = {"baseline_mode": onboarding.BASELINE_MODE_CUSTOM,
-                "window_start": "2026-10-15", "window_end": "2026-11-14"}
+    baseline = {"baseline_mode": onboarding.BASELINE_MODE_PREVIOUS_MONTH}
     r = onboarding._trigger_agent1_baseline_job(dict(TABLE), baseline, "me@x.com")
     assert r["ok"] and len(fake_jobs.created) == 1
     assert "did not exist, so it was created" in r["job_created_note"]
     job_id = fake_jobs.runs[-1][0]
     params = fake_jobs.runs[-1][1]
-    assert params["table_filter"] == "c.s.t" and params["run_mode"] == "CUSTOM"
-    assert (params["baseline_start"], params["baseline_end"]) == ("2026-10-15", "2026-11-14")
+    # no dates are sent: the job takes the previous calendar month of the as-of date
+    assert params == {"run_mode": "INITIAL", "table_filter": "c.s.t", "as_of_date": str(date.today())}
     assert r["run_url"] == f"https://adb.example.net/jobs/{job_id}/runs/777"
     body = fake_jobs.created[0]
     assert body["name"] == onboarding.SHARED_JOB_NAMES["baseline"]
-    assert body["schedule"]["quartz_cron_expression"] == "0 0 2 1,15 * ?" and body["schedule"]["timezone_id"] == "UTC"
+    assert body["schedule"]["quartz_cron_expression"] == "0 0 6 1 * ?" and body["schedule"]["timezone_id"] == "UTC"
     assert [t["task_key"] for t in body["tasks"]] == ["baseline"]
     assert body["tasks"][0]["notebook_task"]["notebook_path"].endswith("/agent1/pipeline/01_baseline_computation")
+    assert [p["name"] for p in body["parameters"]] == ["run_mode", "table_filter", "as_of_date", "catalog", "schema"]
     assert {p["name"]: p["default"] for p in body["parameters"]}["table_filter"] == ""      # blank = every active table
     assert body["email_notifications"]["on_failure"] == ["me@x.com"]
 
@@ -494,34 +495,56 @@ def _step3(baseline):
     return out[2]
 
 
-def _step4(prior, mode=None, lag=1, start="2026-10-01", end="2026-11-01", options=()):
-    mode = mode or onboarding.BASELINE_MODE_CUSTOM
-    return onboarding.next_step4(1, mode, lag, 1, start, end, list(options), prior)[1]
+def _step4(prior):
+    return onboarding.next_step4(1, prior)[1]
 
 
 def test_any_edit_recomputes_the_baseline_even_if_only_a_threshold_changed():
     assert _step3(dict(MOD_BASELINE, recompute=False))["recompute"] is True
-    default_window = _step4(dict(MOD_BASELINE, recompute=False), mode=onboarding.BASELINE_MODE_LAST30)
-    custom_window = _step4(dict(MOD_BASELINE, recompute=False), start="2026-10-16", end="2026-11-15")
-    for result in (default_window, custom_window):
-        assert result["recompute"] is True and result["recompute_checked"] == ["recompute"]
-        assert result["is_modify_flow"] is True
-    assert (custom_window["window_start"], custom_window["window_end"]) == ("2026-10-16", "2026-11-15")
-    assert default_window["baseline_mode"] == onboarding.BASELINE_MODE_LAST30
+    result = _step4(dict(MOD_BASELINE, recompute=False))
+    assert result["recompute"] is True and result["recompute_checked"] == ["recompute"]
+    assert result["is_modify_flow"] is True
 
 
-def test_new_onboarding_still_follows_its_own_option():
-    assert _step4({}, options=["recompute"])["recompute"] is True
-    assert _step4({}, options=[])["recompute"] is False
-    assert _step4({}, options=["recompute"])["is_modify_flow"] is False
+def test_step4_has_nothing_to_fill_in_and_always_gives_the_previous_calendar_month():
+    start, end = onboarding._baseline_window()
+    for prior in ({}, MOD_BASELINE):
+        out = onboarding.next_step4(1, prior)
+        assert out[0] == 5
+        bl = out[1]
+        assert (bl["window_start"], bl["window_end"]) == (str(start), str(end))
+        assert bl["baseline_mode"] == onboarding.BASELINE_MODE_PREVIOUS_MONTH and bl["recompute"] is True
+    assert _step4({})["is_modify_flow"] is False
 
 
-def test_step4_tells_the_user_the_baseline_will_be_recomputed_when_editing():
-    edit = _all_text(onboarding.build_step4(dict(MOD_BASELINE, window_start="2026-10-01", window_end="2026-11-01")))
-    assert "The baseline will be recomputed." in edit and "last 30 complete days" in edit
-    assert _find(onboarding.build_step4(MOD_BASELINE), "ob-baseline-options-visible")["options"][0]["disabled"] is True
+def test_step4_keeps_the_tables_existing_lag_settings():
+    kept = _step4({"is_modify_flow": True, "validation_lag_days": 3, "baseline_lag_days": 2})
+    assert (kept["validation_lag_days"], kept["baseline_lag_days"]) == (3, 2)
+    default = _step4({})
+    assert (default["validation_lag_days"], default["baseline_lag_days"]) == (1, 1)
+
+
+def test_step4_is_read_only_and_shows_the_previous_calendar_month():
+    start, end = onboarding._baseline_window()
     new = _all_text(onboarding.build_step4({}))
-    assert "The baseline will be recomputed." not in new and "always triggered for new onboarding" in new
+    assert "previous calendar month" in new.lower() and f"{start} to {end}" in new
+    assert "on the 1st of every month" in new
+    edit = _all_text(onboarding.build_step4(MOD_BASELINE))
+    assert "The baseline will be recomputed." in edit and "The baseline will be recomputed." not in new
+    for removed in ("ob-baseline-mode-visible", "ob-baseline-start-visible", "ob-baseline-end-visible",
+                    "ob-baseline-lag-visible", "ob-validation-lag-visible", "ob-baseline-options-visible",
+                    "ob-preset", "Custom date range", "Advanced", "DatePicker"):
+        assert removed not in new, removed
+    page = onboarding.build_step4({})
+    assert _find(page, "ob-back-4-visible") is not None and _find(page, "ob-next-4-visible") is not None
+
+
+def test_review_step_shows_the_previous_calendar_month_baseline():
+    start, end = onboarding._baseline_window()
+    text = _all_text(onboarding.build_step5(
+        {"catalog": "c", "schema": "s", "table_name": "t"}, {}, {}, {"validation_lag_days": 1}))
+    assert f"Previous calendar month: {start} to {end}" in text
+    assert "1st of every month" in text and "Custom" not in text and "Minimum" not in text
 
 
 def test_review_texts_for_recompute_and_thresholds():
@@ -567,10 +590,10 @@ def _save(baseline, sid):
 
 
 def test_saving_an_edit_runs_the_shared_baseline_job_with_the_chosen_window(save_flow):
-    baseline = dict(is_modify_flow=True, recompute=True, baseline_mode="CUSTOM_DATES",
+    baseline = dict(is_modify_flow=True, recompute=True, baseline_mode="PREVIOUS_MONTH",
                     window_start="2026-10-16", window_end="2026-11-15")
     _, st, _, _ = _save(baseline, "edit-1")
-    assert save_flow == [("run_baseline", "2026-10-16", "2026-11-15", "CUSTOM_DATES")]
+    assert save_flow == [("run_baseline", "2026-10-16", "2026-11-15", "PREVIOUS_MONTH")]
     assert st["baseline_run_id"] == 9 and st["is_edit"] is True
     assert "baseline_job" not in st and "validation_job" not in st      # no per-table jobs any more
     body = _all_text(onboarding._render_baseline_modal_status(st))
@@ -579,10 +602,10 @@ def test_saving_an_edit_runs_the_shared_baseline_job_with_the_chosen_window(save
 
 
 def test_saving_an_edit_with_the_default_window_runs_the_baseline_too(save_flow):
-    baseline = dict(is_modify_flow=True, recompute=True, baseline_mode="LAST_30_COMPLETE_DAYS",
+    baseline = dict(is_modify_flow=True, recompute=True, baseline_mode="PREVIOUS_MONTH",
                     window_start="2026-11-01", window_end="2026-11-30")
     _, st, _, _ = _save(baseline, "edit-2")
-    assert ("run_baseline", "2026-11-01", "2026-11-30", "LAST_30_COMPLETE_DAYS") in save_flow
+    assert ("run_baseline", "2026-11-01", "2026-11-30", "PREVIOUS_MONTH") in save_flow
     assert st["baseline_run_id"] == 9
 
 
@@ -801,7 +824,7 @@ def test_edit_mode_shows_each_previously_selected_check_once_with_the_newest_set
     assert cols["start"]["enabled"] is True                                       # newest row decides
     assert (checks["VOLUME_ANOMALY"]["warn"], checks["VOLUME_ANOMALY"]["crit"]) == (25, 60)
     assert meta["date_column"] == "start" and meta["layer"] == "BRONZE"
-    assert baseline["recompute"] is True and baseline["baseline_mode"] == onboarding.BASELINE_MODE_LAST30
+    assert baseline["recompute"] is True and baseline["baseline_mode"] == onboarding.BASELINE_MODE_PREVIOUS_MONTH
     assert not [k for k in baseline if k.startswith("_original")]
 
 
@@ -885,12 +908,12 @@ def test_the_page_names_the_active_version_and_counts_the_inactive_ones(baseline
     assert store["active_version_id"] == "newbasel0"
 
 
-def test_next_scheduled_refresh_follows_the_1st_15th_schedule(baselines_page):
+def test_next_scheduled_refresh_is_the_1st_of_next_month(baselines_page):
     from datetime import date
     f = baselines_page.next_scheduled_refresh
-    assert f(date(2026, 12, 1)) == date(2026, 12, 15)
+    assert f(date(2026, 12, 1)) == date(2027, 1, 1)
     assert f(date(2026, 12, 15)) == date(2027, 1, 1)
-    assert f(date(2026, 12, 20)) == date(2027, 1, 1)
+    assert f(date(2026, 1, 31)) == date(2026, 2, 1)
 
 
 # ── Validation Results page: the Validate button uses the shared job found or created by name ──

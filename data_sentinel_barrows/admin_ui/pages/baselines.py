@@ -65,8 +65,9 @@ layout = dbc.Container([
         dbc.CardHeader(html.H5("Baseline Versions", className="mb-0")),
         dbc.CardBody([
             html.Small(
-                "Every baseline that is computed is kept as a version, whether it was started manually, "
-                "with custom dates or by the 1st/15th schedule. Only the NEWEST one is Active and used by "
+                "Every baseline that is computed is kept as a version, whether it was computed when a table "
+                "was saved or by the monthly job on the 1st. Each one covers the whole previous calendar month. "
+                "Only the NEWEST one is Active and used by "
                 "validation: when a new baseline is computed it becomes active immediately and the previous "
                 "one becomes Inactive. Click a version to see the values it holds.",
                 className="text-muted d-block mb-2",
@@ -177,13 +178,9 @@ def derive_version_states(versions: list) -> list:
     return ordered
 
 
-def next_scheduled_refresh(today: date, refresh_days=(1, 15)) -> date:
-    """Next date on the default 1st/15th baseline schedule, after `today`."""
-    later = [d for d in sorted(refresh_days) if d > today.day]
-    if later:
-        return today.replace(day=later[0])
-    first = (today.replace(day=1) + timedelta(days=32)).replace(day=1)
-    return first.replace(day=min(refresh_days))
+def next_scheduled_refresh(today: date) -> date:
+    """The next 1st of a month: the shared baseline job runs monthly."""
+    return (today.replace(day=1) + timedelta(days=32)).replace(day=1)
 
 
 def _run_link(run_id) -> str:
@@ -277,7 +274,7 @@ def load_versions(n_clicks, fqn):
                       (f"version {active['version']} ({active['run_mode']}, window {active['window_start']} to "
                        f"{active['window_end']}, computed {active['active_from']})" if active else
                        "no version yet, so validation would report NO_BASELINE")]),
-            html.Div(f"Active until the next baseline is computed; next scheduled run (1st/15th): "
+            html.Div(f"Active until the next baseline is computed; next scheduled run (the 1st of the month): "
                      f"{next_scheduled_refresh(date.today())}, sooner if someone recomputes.",
                      className="text-muted", style={"fontSize": "12px"}) if active else html.Div(),
             html.Div(f"{inactive} older version(s) are inactive: kept for history, not used by validation.",

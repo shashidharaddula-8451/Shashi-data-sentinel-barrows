@@ -44,11 +44,10 @@ from components.date_column_rules import (
     evaluate_date_column,
 )
 from components.baseline_window_policy import (
-    WINDOW_POLICY_MONTH,
-    compute_default_window,
     days_in_window,
     first_validation_business_date,
     next_refresh_date,
+    previous_month_window,
 )
 from datetime import date, timedelta
 import logging
@@ -252,12 +251,10 @@ def _validate_table_check_thresholds(table_checks: dict) -> list:
 # Every check the wizard offers is implemented in the Agent 1 notebooks.
 COMING_SOON_CHECKS = set()
 
-BASELINE_MODE_LAST30 = "LAST_30_COMPLETE_DAYS"
-BASELINE_MODE_CUSTOM = "CUSTOM_DATES"
+# The baseline is always the whole previous calendar month. Nobody picks the dates (no custom range).
+BASELINE_MODE_PREVIOUS_MONTH = "PREVIOUS_MONTH"
 DEFAULT_BASELINE_LAG_DAYS = 1
 DEFAULT_VALIDATION_LAG_DAYS = 1
-MIN_BASELINE_DAYS_RECOMMENDED = 15
-MAX_BASELINE_DAYS_ALLOWED = 90
 
 JOB_POLL_INTERVAL_SECONDS = 10
 JOB_POLL_TIMEOUT_SECONDS = 300
@@ -277,88 +274,9 @@ def _coerce_min_one_day(raw, default_val: int = 1) -> int:
         return max(1, int(default_val))
 
 
-def _compute_option_a_window(lag_days: int):
-    return compute_default_window(date.today(), lag_days, WINDOW_POLICY_MONTH)
-
-
-def _window_validation(mode: str, lag_days: int, start_raw: str, end_raw: str):
-    mode = mode or BASELINE_MODE_LAST30
-    lag = _coerce_min_one_day(lag_days, DEFAULT_BASELINE_LAG_DAYS)
-
-    if mode == BASELINE_MODE_LAST30:
-        start_dt, end_dt = _compute_option_a_window(lag)
-    else:
-        if not start_raw or not end_raw:
-            return {
-                "valid": False,
-                "color": "danger",
-                "message": "Select both custom start and end dates.",
-                "start": None,
-                "end": None,
-                "days": 0,
-            }
-        try:
-            start_dt = date.fromisoformat(str(start_raw)[:10])
-            end_dt = date.fromisoformat(str(end_raw)[:10])
-        except Exception:
-            return {
-                "valid": False,
-                "color": "danger",
-                "message": "Baseline dates must be valid ISO dates (YYYY-MM-DD).",
-                "start": None,
-                "end": None,
-                "days": 0,
-            }
-
-    max_end = date.today() - timedelta(days=lag)
-    if start_dt > end_dt:
-        return {
-            "valid": False,
-            "color": "danger",
-            "message": "Baseline start date must be on or before end date.",
-            "start": start_dt,
-            "end": end_dt,
-            "days": 0,
-        }
-    if end_dt > max_end:
-        return {
-            "valid": False,
-            "color": "danger",
-            "message": f"Baseline end date must be on or before {max_end}.",
-            "start": start_dt,
-            "end": end_dt,
-            "days": 0,
-        }
-
-    days = days_in_window(start_dt, end_dt)
-    if days > MAX_BASELINE_DAYS_ALLOWED:
-        return {
-            "valid": False,
-            "color": "danger",
-            "message": f"{days} days selected — maximum allowed is {MAX_BASELINE_DAYS_ALLOWED} days.",
-            "start": start_dt,
-            "end": end_dt,
-            "days": days,
-        }
-
-    if days < MIN_BASELINE_DAYS_RECOMMENDED:
-        return {
-            "valid": True,
-            "color": "warning",
-            "message": f"{days} days selected — minimum {MIN_BASELINE_DAYS_RECOMMENDED} recommended.",
-            "start": start_dt,
-            "end": end_dt,
-            "days": days,
-        }
-
-    return {
-        "valid": True,
-        "color": "success",
-        "message": f"{days} days selected — good baseline window ({start_dt} to {end_dt}).",
-        "start": start_dt,
-        "end": end_dt,
-        "days": days,
-    }
+def _baseline_window(as_of: date = None):
+    """(first, last) day of the previous calendar month: 2 Dec -> 1 Nov..30 Nov; 3 Mar -> 1 Feb..28 Feb."""
+    return previous_month_window(as_of or date.today())
 
 
 def get_default_checks_for_dtype(dtype: str, column_name: str = None, profile: dict = None) -> list:
@@ -640,10 +558,6 @@ def _initial_wizard_state(modify):
 
 def layout(modify=None, **_query):
     init, init_error = _initial_wizard_state(modify)
-    today    = date.today()
-    end_dt   = today - timedelta(days=1)
-    start_dt = end_dt - timedelta(days=29)
-
     return html.Div(id="ob-wizard-page", children=[
 
         # Fixed page background
@@ -666,9 +580,6 @@ def layout(modify=None, **_query):
         dcc.Store(id="ob-table-checks", data=init["checks"]),
         dcc.Store(id="ob-date-col-analysis", data={}),
         dcc.Store(id="ob-baseline",     data=init["baseline"]),
-        dcc.Store(id="ob-baseline-mode", data=BASELINE_MODE_LAST30),
-        dcc.Store(id="ob-baseline-lag-days", data=DEFAULT_BASELINE_LAG_DAYS),
-        dcc.Store(id="ob-validation-lag-days", data=DEFAULT_VALIDATION_LAG_DAYS),
         dcc.Store(id="ob-existing",     data={}),
         dcc.Store(id="ob-exec-status",  data={}),
 
@@ -703,29 +614,6 @@ def layout(modify=None, **_query):
                        style={"display": "none"}),
             dbc.Button(id="ob-restart-btn",   n_clicks=0,
                        style={"display": "none"}),
-
-            # ── Baseline date pickers — hidden persistent versions ─────────
-            dcc.DatePickerSingle(
-                id    = "ob-baseline-start",
-                date  = str(start_dt),
-                style = {"display": "none"},
-            ),
-            dcc.DatePickerSingle(
-                id    = "ob-baseline-end",
-                date  = str(end_dt),
-                style = {"display": "none"},
-            ),
-
-            # ── Baseline options — hidden persistent version ───────────────
-            dcc.Checklist(
-                id      = "ob-baseline-options",
-                options = [{"label": "", "value": "recompute"}],
-                value   = ["recompute"],
-                style   = {"display": "none"},
-            ),
-
-            # ── Baseline warning placeholder ───────────────────────────────
-            html.Div(id="ob-baseline-warning"),
 
         ], style={"display": "none"}),
 
@@ -1606,195 +1494,51 @@ def build_step3(prefill: dict = None) -> html.Div:
 # ── Step 4 — Baseline Window ───────────────────────────────────────────────
 
 def build_step4(prefill: dict = None) -> html.Div:
-    p        = prefill or {}
-    baseline_mode = p.get("baseline_mode", BASELINE_MODE_LAST30)
-    baseline_lag_days = _coerce_min_one_day(
-        p.get("baseline_lag_days", DEFAULT_BASELINE_LAG_DAYS),
-        DEFAULT_BASELINE_LAG_DAYS,
-    )
-    validation_lag_days = _coerce_min_one_day(
-        p.get("validation_lag_days", DEFAULT_VALIDATION_LAG_DAYS),
-        DEFAULT_VALIDATION_LAG_DAYS,
-    )
-
-    auto_start_dt, auto_end_dt = _compute_option_a_window(baseline_lag_days)
-    start_val = p.get("window_start", str(auto_start_dt))
-    end_val   = p.get("window_end",   str(auto_end_dt))
+    """
+    Step 4 is read only. The baseline is the whole previous calendar month relative to today, computed when
+    the table is saved and moved on by the shared baseline job on the 1st of every month. Nobody chooses dates.
+    """
+    p = prefill or {}
     is_modify_flow = bool(p.get("is_modify_flow", False))
-    recompute = p.get("recompute_checked", ["recompute"] if is_modify_flow else [])
-    max_allowed = date.today() - timedelta(days=baseline_lag_days)
+    validation_lag = _coerce_min_one_day(
+        p.get("validation_lag_days", DEFAULT_VALIDATION_LAG_DAYS), DEFAULT_VALIDATION_LAG_DAYS)
 
-    next_refresh = next_refresh_date(date.today(), (1, 15))
-    next_refresh_start, next_refresh_end = compute_default_window(
-        next_refresh,
-        baseline_lag_days,
-        WINDOW_POLICY_MONTH,
-    )
-    first_val_business_date = auto_end_dt + timedelta(days=1)
+    today = date.today()
+    start_dt, end_dt = _baseline_window(today)
+    days = days_in_window(start_dt, end_dt)
+    next_refresh = next_refresh_date(today)
+    next_start, next_end = _baseline_window(next_refresh)
+    first_validation = first_validation_business_date(today, validation_lag)
+
+    def fact(label, value):
+        return dbc.Row([
+            dbc.Col(html.Small(label, style={**MUTED_STYLE, "fontWeight": "600"}), md=4),
+            dbc.Col(html.Span(value, style={"color": TEXT_PRIMARY, "fontWeight": "600", "fontSize": "14px"}), md=8),
+        ], className="mb-2")
 
     return html.Div([
         html.Div([
             html.H4(
-                "Step 4 — Baseline Options",
-                style={"color": TEXT_HEADING, "fontWeight": "700",
-                       "marginBottom": "4px"}
+                "Step 4 — Baseline",
+                style={"color": TEXT_HEADING, "fontWeight": "700", "marginBottom": "4px"}
             ),
             html.P(
-                "Choose the initial baseline window. Later baselines refresh automatically on the 1st and 15th.",
-                style=MUTED_STYLE
+                "The baseline is computed automatically from the previous calendar month. It cannot be changed.",
+                style=MUTED_STYLE,
             ),
-        ], style={"marginBottom": "24px"}),
+        ], style={"marginBottom": "20px"}),
 
         html.Div([
-            dbc.Row([
-                dbc.Col([
-                    html.Label("Window Option", style=LABEL_STYLE),
-                    dbc.RadioItems(
-                        id="ob-baseline-mode-visible",
-                        options=[
-                            {
-                                "label": "Recommended — previous month of complete data",
-                                "value": BASELINE_MODE_LAST30,
-                            },
-                            {
-                                "label": "Custom date range",
-                                "value": BASELINE_MODE_CUSTOM,
-                            },
-                        ],
-                        value=baseline_mode,
-                        className="mb-2",
-                        style={"color": TEXT_PRIMARY},
-                    ),
-                    html.Small(
-                        f"Recommended window computes {auto_start_dt} to {auto_end_dt} from lag.",
-                        style=MUTED_STYLE,
-                    ) if baseline_mode == BASELINE_MODE_LAST30 else html.Div(),
-                ], md=12),
-            ], className="mb-3"),
-
-            dbc.Row([
-                dbc.Col([
-                    html.Label("Baseline Start Date", style=LABEL_STYLE),
-                    dcc.DatePickerSingle(
-                        id             = "ob-baseline-start-visible",
-                        date           = start_val,
-                        disabled       = baseline_mode != BASELINE_MODE_CUSTOM,
-                        max_date_allowed = str(max_allowed),
-                        display_format = "YYYY-MM-DD",
-                        style          = {"width": "100%"},
-                    ),
-                ], md=4),
-                dbc.Col([
-                    html.Label("Baseline End Date", style=LABEL_STYLE),
-                    dcc.DatePickerSingle(
-                        id             = "ob-baseline-end-visible",
-                        date           = end_val,
-                        disabled       = baseline_mode != BASELINE_MODE_CUSTOM,
-                        max_date_allowed = str(max_allowed),
-                        display_format = "YYYY-MM-DD",
-                        style          = {"width": "100%"},
-                    ),
-                ], md=4),
-                dbc.Col([
-                    html.Label("Minimum Recommended", style=LABEL_STYLE),
-                    html.Div(
-                        f"{MIN_BASELINE_DAYS_RECOMMENDED} days",
-                        style={**MUTED_STYLE, "paddingTop": "10px"}
-                    ),
-                ], md=4),
-            ], className="mb-4"),
-
-            dbc.Row([
-                dbc.Col([
-                    html.Label("Presets", style=LABEL_STYLE),
-                    html.Div([
-                        dbc.Button("Previous month", id="ob-preset-prev-month", color="secondary", outline=True, size="sm", className="me-2"),
-                        dbc.Button("Last 30 days", id="ob-preset-last-30", color="secondary", outline=True, size="sm", className="me-2"),
-                        dbc.Button("Last 60 days", id="ob-preset-last-60", color="secondary", outline=True, size="sm"),
-                    ]),
-                ])
-            ], className="mb-3"),
-
-            # Warning rendered here from persistent hidden component
-            html.Div(id="ob-baseline-warning-visible"),
-
-            dbc.Alert([
-                html.Div("After onboarding", style={"fontWeight": "700", "marginBottom": "4px"}),
-                html.Ul([
-                    html.Li(
-                        f"Baseline refreshes automatically on the 1st and 15th using the previous month of data. "
-                        f"Next refresh: {next_refresh} -> window {next_refresh_start} to {next_refresh_end}."
-                    ),
-                    html.Li(
-                        f"Daily validation starts {first_val_business_date} (checks data for {auto_end_dt})."
-                    ),
-                ], style={"marginBottom": "0px"}),
-            ], color="info", className="mb-3"),
-
-            dbc.Accordion([
-                dbc.AccordionItem([
-                    dbc.Row([
-                        dbc.Col([
-                            html.Label("Data completeness lag (days)", style=LABEL_STYLE),
-                            dbc.Input(
-                                id="ob-baseline-lag-visible",
-                                value=baseline_lag_days,
-                                type="number",
-                                min=1,
-                                step=1,
-                                style={
-                                    "backgroundColor": "#2C2E33",
-                                    "color": TEXT_PRIMARY,
-                                    "border": f"1px solid {BORDER_COLOR}",
-                                },
-                            ),
-                            html.Small("min 1; suggested 14 for late-arriving tables", style=MUTED_STYLE),
-                        ], md=6),
-                        dbc.Col([
-                            html.Label("Validation delay (days)", style=LABEL_STYLE),
-                            dbc.Input(
-                                id="ob-validation-lag-visible",
-                                value=validation_lag_days,
-                                type="number",
-                                min=1,
-                                step=1,
-                                style={
-                                    "backgroundColor": "#2C2E33",
-                                    "color": TEXT_PRIMARY,
-                                    "border": f"1px solid {BORDER_COLOR}",
-                                },
-                            ),
-                            html.Small("min 1; suggested 3 for late-arriving tables", style=MUTED_STYLE),
-                        ], md=6),
-                    ]),
-                ], title="Advanced")
-            ], start_collapsed=True, className="mb-2"),
-
-            html.Div([
-                html.Label("Options", style=LABEL_STYLE),
-                (dbc.Alert(
-                    [html.Strong("The baseline will be recomputed. "),
-                     "Any change to a table can affect its active baseline, so saving runs the baseline job "
-                     "with the window above: the default (last 30 complete days) or the custom dates you chose. "
-                     "The new baseline becomes the active one right away and is used by validation; the "
-                     "previous baseline becomes inactive and stays in the history."],
-                    color="info", className="mb-2",
-                 ) if is_modify_flow else html.Div()),
-                dbc.Checklist(
-                    id="ob-baseline-options-visible",
-                    options=[{"label": "Recompute baseline with the new configuration", "value": "recompute",
-                              "disabled": bool(is_modify_flow)}],
-                    value=recompute,
-                    style={
-                        "color": TEXT_PRIMARY,
-                        "display": "block" if is_modify_flow else "none",
-                    },
-                ),
-                html.Small(
-                    "Baseline recompute is always triggered for new onboarding.",
-                    style=MUTED_STYLE,
-                ) if not is_modify_flow else html.Div(),
-            ]),
+            fact("Baseline window", f"{start_dt} to {end_dt} ({days} days)"),
+            fact("Computed", "when you save this table"),
+            fact("Refreshed", f"on the 1st of every month. Next: {next_refresh} (window {next_start} to {next_end})"),
+            fact("Daily validation", f"starts with {first_validation} and compares each day with this baseline"),
+            dbc.Alert(
+                [html.Strong("The baseline will be recomputed. "),
+                 "Saving this change runs the baseline for the previous month. The new baseline becomes the "
+                 "active one right away; the previous baseline becomes inactive and stays in the history."],
+                color="info", className="mt-3 mb-0",
+            ) if is_modify_flow else html.Div(),
         ], style=CARD_STYLE),
 
         _nav_buttons(step=4, show_back=True),
@@ -1842,29 +1586,16 @@ def build_step5(
     total_tbl_checks = len(enabled_checks)
     total_checks     = total_col_checks + total_tbl_checks
 
-    bl_start = baseline.get("window_start", "—")
-    bl_end   = baseline.get("window_end",   "—")
-    bl_mode  = baseline.get("baseline_mode", BASELINE_MODE_LAST30)
-    bl_lag   = baseline.get("baseline_lag_days", DEFAULT_BASELINE_LAG_DAYS)
+    bl_start_dt, bl_end_dt = _baseline_window()
+    bl_start = str(bl_start_dt)
+    bl_end   = str(bl_end_dt)
     val_lag  = baseline.get("validation_lag_days", DEFAULT_VALIDATION_LAG_DAYS)
     recompute= baseline.get("recompute",    True)
 
-    try:
-        days = (
-            date.fromisoformat(bl_end) -
-            date.fromisoformat(bl_start)
-        ).days + 1
-    except Exception:
-        days = 0
-
-    try:
-        first_validation_dt = date.fromisoformat(str(bl_end)[:10]) + timedelta(days=1)
-    except Exception:
-        first_validation_dt = date.today()
-
-    lag_for_refresh = _coerce_min_one_day(bl_lag, DEFAULT_BASELINE_LAG_DAYS)
-    next_refresh = next_refresh_date(date.today(), (1, 15))
-    next_start, next_end = compute_default_window(next_refresh, lag_for_refresh, WINDOW_POLICY_MONTH)
+    days = days_in_window(bl_start_dt, bl_end_dt)
+    first_validation_dt = first_validation_business_date(date.today(), val_lag)
+    next_refresh = next_refresh_date(date.today())
+    next_start, next_end = _baseline_window(next_refresh)
 
     def srow(label, value, color=TEXT_PRIMARY):
         return dbc.Row([
@@ -2094,24 +1825,14 @@ def build_step5(
             html.H6("📊 Baseline Settings",
                     style={"color": TEXT_HEADING, "fontWeight": "700",
                            "marginBottom": "16px"}),
-            srow("Mode", "Recommended month-back window" if bl_mode == BASELINE_MODE_LAST30 else "Custom dates"),
-            srow("Data completeness lag", f"{bl_lag} day(s)"),
+            srow("Baseline", f"Previous calendar month: {bl_start} to {bl_end} ({days} days)"),
+            srow("Next refresh", f"{next_refresh} (window {next_start} to {next_end})"),
             srow("Validation delay", f"{val_lag} day(s)"),
-            srow("Initial window start",   bl_start),
-            srow("Initial window end",     bl_end),
-            srow("Window",       f"{days} days",
-                 STEP_COMPLETE if days >= MIN_BASELINE_DAYS_RECOMMENDED else "#dc3545"),
-            srow("Next refresh", f"{next_refresh} ({next_start} to {next_end})"),
-            srow("First validation date", f"{first_validation_dt} (checks {bl_end})"),
+            srow("First validation date", f"{first_validation_dt}"),
             srow("Total Checks", f"{total_checks}"),
             srow("Recompute",    _recompute_summary(baseline, recompute)),
             srow("Schedule", "Managed by the platform team: the shared validation job runs daily and "
-                             "the shared baseline job on the 1st and 15th, for every active table"),
-            dbc.Alert(
-                f"⚠️ Only {days} days selected. "
-                f"Minimum {MIN_BASELINE_DAYS_RECOMMENDED} days recommended.",
-                color="warning", className="mb-0 mt-2",
-            ) if days < MIN_BASELINE_DAYS_RECOMMENDED else html.Div(),
+                             "the shared baseline job on the 1st of every month, for every active table"),
         ], style={**CARD_STYLE, "marginBottom": "24px"}),
 
         dbc.Row([
@@ -2374,7 +2095,7 @@ def _workspace_client_pat() -> WorkspaceClient:
 
 # ── Shared jobs ───────────────────────────────────────────────────────────
 # Schedules are owned by the platform team, not by the wizard. Two shared jobs serve every table
-# (baseline: 1st and 15th; validation -> AI summary -> alerts: daily). The app never stores a job id:
+# (baseline: the 1st of every month; validation -> AI summary -> alerts: daily). The app never stores a job id:
 # db/connection.py (ensure_job) finds each job by name and creates it when it is missing, never editing an
 # existing one. Saving a table starts the baseline job once for that table.
 
@@ -2488,21 +2209,11 @@ def _trigger_agent1_baseline_job(table_meta: dict, baseline: dict, notify_email:
         f"{table_meta.get('schema')}."
         f"{table_meta.get('table_name')}"
     )
-    mode = baseline.get("baseline_mode", BASELINE_MODE_LAST30)
-    run_mode = "CUSTOM" if mode == BASELINE_MODE_CUSTOM else "INITIAL"
-    baseline_start = str(baseline.get("window_start") or "")
-    baseline_end = str(baseline.get("window_end") or "")
-    try:
-        as_of_date = str(date.fromisoformat(baseline_end[:10]) + timedelta(days=1))
-    except Exception:
-        as_of_date = str(date.today())
-
+    # No dates are sent: the job takes the previous calendar month of the as-of date (today).
     params = {
-        "run_mode": run_mode,
+        "run_mode": "INITIAL",
         "table_filter": fqn,
-        "baseline_start": baseline_start,
-        "baseline_end": baseline_end,
-        "as_of_date": as_of_date,
+        "as_of_date": str(date.today()),
     }
 
     w = _workspace_client_pat()
@@ -3544,101 +3255,6 @@ def show_date_justification(selected, analysis):
     )
 
 
-# ── Baseline warning (reads from visible pickers) ─────────────────────────
-
-@callback(
-    Output("ob-baseline-warning-visible", "children"),
-    Input("ob-baseline-mode-visible",     "value"),
-    Input("ob-baseline-lag-visible",      "value"),
-    Input("ob-baseline-start-visible",    "date"),
-    Input("ob-baseline-end-visible",      "date"),
-)
-def baseline_warning_visible(mode, lag_days, start, end):
-    try:
-        status = _window_validation(mode, lag_days, start, end)
-        icon = "✅" if status["color"] == "success" else "⚠️"
-        return dbc.Alert(
-            f"{icon} {status['message']}",
-            color=status["color"],
-            className="mb-3",
-        )
-    except Exception:
-        return html.Div()
-
-
-@callback(
-    Output("ob-baseline-start-visible", "disabled"),
-    Output("ob-baseline-end-visible", "disabled"),
-    Input("ob-baseline-mode-visible", "value"),
-)
-def toggle_custom_date_inputs(mode):
-    custom_on = (mode or BASELINE_MODE_LAST30) == BASELINE_MODE_CUSTOM
-    return (not custom_on), (not custom_on)
-
-
-@callback(
-    Output("ob-baseline-start-visible", "date", allow_duplicate=True),
-    Output("ob-baseline-end-visible", "date", allow_duplicate=True),
-    Input("ob-baseline-mode-visible", "value"),
-    Input("ob-baseline-lag-visible", "value"),
-    prevent_initial_call=True,
-)
-def sync_option_a_dates(mode, lag_days):
-    if (mode or BASELINE_MODE_LAST30) != BASELINE_MODE_LAST30:
-        return dash.no_update, dash.no_update
-    start_dt, end_dt = _compute_option_a_window(lag_days)
-    return str(start_dt), str(end_dt)
-
-
-@callback(
-    Output("ob-baseline-start-visible", "max_date_allowed"),
-    Output("ob-baseline-end-visible", "max_date_allowed"),
-    Input("ob-baseline-lag-visible", "value"),
-)
-def sync_custom_date_max_allowed(lag_days):
-    lag = _coerce_min_one_day(lag_days, DEFAULT_BASELINE_LAG_DAYS)
-    max_allowed = str(date.today() - timedelta(days=lag))
-    return max_allowed, max_allowed
-
-
-@callback(
-    Output("ob-baseline-start-visible", "date", allow_duplicate=True),
-    Output("ob-baseline-end-visible", "date", allow_duplicate=True),
-    Input("ob-preset-prev-month", "n_clicks"),
-    Input("ob-preset-last-30", "n_clicks"),
-    Input("ob-preset-last-60", "n_clicks"),
-    State("ob-baseline-lag-visible", "value"),
-    prevent_initial_call=True,
-)
-def apply_date_presets(n_prev, n_30, n_60, lag_days):
-    trig = ctx.triggered_id
-    lag = _coerce_min_one_day(lag_days, DEFAULT_BASELINE_LAG_DAYS)
-    _, end_dt = _compute_option_a_window(lag)
-    if trig == "ob-preset-last-60":
-        start_dt = end_dt - timedelta(days=59)
-    elif trig == "ob-preset-prev-month":
-        start_dt, end_dt = _compute_option_a_window(lag)
-    else:
-        start_dt = end_dt - timedelta(days=29)
-    return str(start_dt), str(end_dt)
-
-
-@callback(
-    Output("ob-next-4-visible", "disabled"),
-    Input("ob-baseline-mode-visible", "value"),
-    Input("ob-baseline-lag-visible", "value"),
-    Input("ob-baseline-start-visible", "date"),
-    Input("ob-baseline-end-visible", "date"),
-)
-def disable_review_for_invalid_baseline(mode, lag_days, start, end):
-    status = _window_validation(mode, lag_days, start, end)
-    return not status["valid"]
-
-
-# ══════════════════════════════════════════════════════════════════════════
-# BRIDGE CALLBACKS — sync visible → hidden persistent components
-# ══════════════════════════════════════════════════════════════════════════
-
 @callback(
     Output("ob-next-1", "n_clicks"),
     Input("ob-next-1-visible", "n_clicks"),
@@ -3718,64 +3334,6 @@ def sync_back_existing(n):
 )
 def sync_modify(n):
     return n or 0
-
-@callback(
-    Output("ob-baseline-options", "value"),
-    Input("ob-baseline-options-visible", "value"),
-    prevent_initial_call=True,
-)
-def sync_baseline_options(val):
-    return val or []
-
-@callback(
-    Output("ob-baseline-start", "date"),
-    Input("ob-baseline-start-visible", "date"),
-    prevent_initial_call=True,
-)
-def sync_baseline_start(d):
-    return d
-
-@callback(
-    Output("ob-baseline-end", "date"),
-    Input("ob-baseline-end-visible", "date"),
-    prevent_initial_call=True,
-)
-def sync_baseline_end(d):
-    return d
-
-
-@callback(
-    Output("ob-baseline-mode", "data"),
-    Input("ob-baseline-mode-visible", "value"),
-    prevent_initial_call=True,
-)
-def sync_baseline_mode(mode):
-    return mode or BASELINE_MODE_LAST30
-
-
-@callback(
-    Output("ob-baseline-lag-days", "data"),
-    Input("ob-baseline-lag-visible", "value"),
-    prevent_initial_call=True,
-)
-def sync_baseline_lag_days(val):
-    try:
-        return max(1, int(val))
-    except Exception:
-        return DEFAULT_BASELINE_LAG_DAYS
-
-
-@callback(
-    Output("ob-validation-lag-days", "data"),
-    Input("ob-validation-lag-visible", "value"),
-    prevent_initial_call=True,
-)
-def sync_validation_lag_days(val):
-    try:
-        return max(1, int(val))
-    except Exception:
-        return DEFAULT_VALIDATION_LAG_DAYS
-
 
 # ══════════════════════════════════════════════════════════════════════════
 # STEP NAVIGATION CALLBACKS
@@ -4241,55 +3799,27 @@ def next_step3(
     Output("ob-baseline", "data",     allow_duplicate=True),
     Output("ob-alert",    "children", allow_duplicate=True),
     Input("ob-next-4",    "n_clicks"),
-    State("ob-baseline-mode",    "data"),
-    State("ob-baseline-lag-days", "data"),
-    State("ob-validation-lag-days", "data"),
-    State("ob-baseline-start",   "date"),
-    State("ob-baseline-end",     "date"),
-    State("ob-baseline-options", "value"),
-    State("ob-baseline",         "data"),
+    State("ob-baseline",  "data"),
     prevent_initial_call=True,
 )
-def next_step4(n_clicks, mode, bl_lag_days, val_lag_days, bl_start, bl_end, bl_options, baseline_state):
+def next_step4(n_clicks, baseline_state):
+    """Step 4 has nothing to fill in: the baseline is the previous calendar month."""
     if not n_clicks:
         raise dash.exceptions.PreventUpdate
 
-    mode = mode or BASELINE_MODE_LAST30
-
-    baseline_lag_days = _coerce_min_one_day(bl_lag_days, DEFAULT_BASELINE_LAG_DAYS)
-    validation_lag_days = _coerce_min_one_day(val_lag_days, DEFAULT_VALIDATION_LAG_DAYS)
-
-    status = _window_validation(mode, baseline_lag_days, bl_start, bl_end)
-    if not status["valid"]:
-        return (
-            dash.no_update,
-            dash.no_update,
-            error_alert(status["message"]),
-        )
-
-    start_dt = status["start"]
-    end_dt = status["end"]
-    bl_start = str(start_dt)
-    bl_end = str(end_dt)
-
     prior = baseline_state or {}
-    is_modify = bool(prior.get("is_modify_flow", False))
-    # Editing a table always recomputes its baseline (default window or the custom dates chosen above).
-    recompute = is_modify or ("recompute" in (bl_options or []))
-
+    start_dt, end_dt = _baseline_window()
     new_bl = {
-        "baseline_mode"    : mode,
-        "baseline_lag_days" : baseline_lag_days,
-        "validation_lag_days": validation_lag_days,
-        "window_start"     : bl_start,
-        "window_end"       : bl_end,
-        "recompute"        : recompute,
-        "recompute_checked": ["recompute"] if recompute else [],
-        "is_modify_flow"   : is_modify,
+        "baseline_mode"      : BASELINE_MODE_PREVIOUS_MONTH,
+        "baseline_lag_days"  : _coerce_min_one_day(prior.get("baseline_lag_days"), DEFAULT_BASELINE_LAG_DAYS),
+        "validation_lag_days": _coerce_min_one_day(prior.get("validation_lag_days"), DEFAULT_VALIDATION_LAG_DAYS),
+        "window_start"       : str(start_dt),
+        "window_end"         : str(end_dt),
+        "recompute"          : True,                    # a saved table always gets its baseline computed
+        "recompute_checked"  : ["recompute"],
+        "is_modify_flow"     : bool(prior.get("is_modify_flow", False)),
     }
     return 5, new_bl, html.Div()
-
-
 
 
 # ── Back buttons ───────────────────────────────────────────────────────────
@@ -4321,7 +3851,7 @@ def handle_back(b2, b3, b4, b5, b_ex):
 
 def _recompute_summary(baseline: dict, recompute: bool) -> str:
     if (baseline or {}).get("is_modify_flow"):
-        return "Yes: the table is being edited, so its baseline is recomputed with the window above"
+        return "Yes: the table is being edited, so its baseline is recomputed for the previous calendar month"
     return "Yes" if recompute else "No"
 
 
@@ -4473,9 +4003,9 @@ def _load_modify_state(fqn: str, table_meta: dict = None):
             "crit": row.get("critical_threshold"),
         }
 
-    m_start, m_end = _compute_option_a_window(DEFAULT_BASELINE_LAG_DAYS)
+    m_start, m_end = _baseline_window()
     baseline = {
-        "baseline_mode": BASELINE_MODE_LAST30,
+        "baseline_mode": BASELINE_MODE_PREVIOUS_MONTH,
         "baseline_lag_days": DEFAULT_BASELINE_LAG_DAYS,
         "validation_lag_days": DEFAULT_VALIDATION_LAG_DAYS,
         "window_start": str(m_start),
