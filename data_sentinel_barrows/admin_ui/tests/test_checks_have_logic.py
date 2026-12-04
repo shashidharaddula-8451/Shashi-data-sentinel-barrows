@@ -326,3 +326,21 @@ def test_the_baseline_notebook_has_no_custom_dates_and_runs_monthly():
         assert removed not in BASELINE, removed
     assert 'RUN_MODE == "SCHEDULED" and ANCHOR_DATE.day != 1' in BASELINE      # a stray run on the 15th does nothing
     assert "previous_month_window(ANCHOR_DATE)" in BASELINE
+
+
+def test_the_data_threshold_shown_in_the_wizard_equals_the_notebook_threshold():
+    import re
+    from components.baseline_window_policy import MIN_BASELINE_DAYS
+    notebook = int(re.search(r"^MIN_BASELINE_DAYS\s*=\s*(\d+)", BASELINE, re.M).group(1))
+    assert MIN_BASELINE_DAYS == notebook
+
+
+# ── Duplicate active checks: the newest save wins ─────────────────────────
+
+def test_validation_keeps_the_newest_row_when_a_check_is_active_twice():
+    start = VALIDATION.index("def load_column_validations")
+    body = VALIDATION[start:VALIDATION.index("def resolve_baseline_version", start)]
+    assert body.count('.orderBy(F.col("created_timestamp").desc())') == 2        # column and table checks
+    # the caller keeps the first row per check, which is now the newest one
+    assert "key not in unique_tv_lookup" in VALIDATION and "unique_tv_lookup[key] = tv" in VALIDATION
+    assert "if key in seen_col_pairs:" in VALIDATION

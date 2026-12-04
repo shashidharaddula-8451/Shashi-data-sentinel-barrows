@@ -10,6 +10,8 @@ from db.connection import (
 import json
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as _FutureTimeout
+from datetime import datetime, timezone
 from databricks.sdk import WorkspaceClient
 from config.settings import (
     TARGET_CATALOG, TARGET_SCHEMA,
@@ -44,11 +46,17 @@ from components.date_column_rules import (
     evaluate_date_column,
 )
 from components.baseline_window_policy import (
+    BASELINE_RUN_TIME_UTC,
+    MIN_BASELINE_DAYS,
+    VALIDATION_RUN_TIME_UTC,
     days_in_window,
-    first_validation_business_date,
+    first_validated_day_new_table,
+    next_day_for_existing_table,
     next_refresh_date,
+    next_validation_run,
     previous_month_window,
 )
+from db.queries import get_baseline_versions_for_table
 from datetime import date, timedelta
 import logging
 import uuid
@@ -274,9 +282,175 @@ def _coerce_min_one_day(raw, default_val: int = 1) -> int:
         return max(1, int(default_val))
 
 
+def _utc_today() -> date:
+    return datetime.now(timezone.utc).date()
+
+
 def _baseline_window(as_of: date = None):
     """(first, last) day of the previous calendar month: 2 Dec -> 1 Nov..30 Nov; 3 Mar -> 1 Feb..28 Feb."""
-    return previous_month_window(as_of or date.today())
+    return previous_month_window(as_of or _utc_today())
+
+
+# ── What Step 4 and the Review step tell the user about the baseline ──────
+# One place for the numbers and the wording, so both steps always say the same thing.
+
+_DATA_DAYS_CACHE = {}               # (fqn, date column, start, end) -> (epoch seconds, days)
+_DATA_DAYS_TTL_SECONDS = 300
+_DATA_DAYS_TIMEOUT_SECONDS = 20
+
+
+def _query_with_timeout(sql: str, params: dict, seconds: int):
+    """execute_query with a time limit. Returns the DataFrame, or None on timeout."""
+    pool = ThreadPoolExecutor(max_workers=1)
+    future = pool.submit(execute_query, sql, params)
+    pool.shutdown(wait=False)               # do not wait for a slow query once the limit is over
+    try:
+        return future.result(timeout=seconds)
+    except _FutureTimeout:
+        return None
+    except Exception as e:
+        logger.warning(f"baseline facts query failed: {e}")
+        return None
+
+
+def _days_with_data(fqn: str, date_col: str, columns, start: date, end: date):
+    """
+    Distinct business days that have rows inside the baseline window, counted the way
+    01_baseline_computation counts them (date part of the business date column; a table with __END_AT keeps
+    current rows only unless the date column is __START_AT). Read only. None = could not check.
+    """
+    if not fqn or not date_col or date_col == _NO_DATE_COL_VALUE:
+        return None
+    names = {str(c).lower(): str(c) for c in (columns or [])}
+    if columns and date_col.lower() not in names:
+        return None                                    # the column must be one of the table's real columns
+    key = (fqn, date_col, str(start), str(end))
+    hit = _DATA_DAYS_CACHE.get(key)
+    if hit and time.time() - hit[0] < _DATA_DAYS_TTL_SECONDS:
+        return hit[1]
+    try:
+        table = _quote_fqn(validate_identifier(fqn))
+    except ValueError:
+        return None
+    column = "`" + date_col.replace("`", "``") + "`"
+    expr = f"try_cast({column} AS DATE)"
+    scope = ""
+    end_col = names.get("__end_at")
+    if end_col and date_col.lower() != "__start_at":
+        scope = " AND `" + end_col.replace("`", "``") + "` IS NULL"
+    sql = (f"SELECT count(DISTINCT {expr}) AS days FROM {table} "
+           f"WHERE {expr} BETWEEN CAST(:window_start AS DATE) AND CAST(:window_end AS DATE){scope}")
+    df = _query_with_timeout(sql, {"window_start": str(start), "window_end": str(end)}, _DATA_DAYS_TIMEOUT_SECONDS)
+    if df is None or df.empty:                         # execute_query returns an empty frame on an error
+        return None
+    try:
+        days = int(df.iloc[0]["days"] or 0)
+    except Exception:
+        return None
+    _DATA_DAYS_CACHE[key] = (time.time(), days)
+    return days
+
+
+def _last_validated_day(fqn: str):
+    """Last business day with a completed validation run (the same days 02_validation_agent skips), or None."""
+    if not fqn:
+        return None
+    try:                                    # execute_query raises on an error; this must never break the step
+        df = execute_query(
+            f"SELECT max(business_date) AS last_day FROM {PREFIX}uc1_validation_run_b "
+            f"WHERE fully_qualified_name = :fqn AND overall_status NOT IN ('WAITING_FOR_DATA', 'NO_BASELINE')",
+            {"fqn": fqn})
+        if df is None or df.empty:
+            return None
+        value = df.iloc[0]["last_day"]
+        if value is None or str(value) in ("", "None", "nan", "NaT"):
+            return None
+        return date.fromisoformat(str(value)[:10])
+    except Exception:
+        return None
+
+
+def _active_baseline_summary(fqn: str):
+    """The baseline version this table has now (newest completed one), or None."""
+    if not fqn:
+        return None
+    try:
+        df = execute_query(*get_baseline_versions_for_table(fqn))
+        if df is None or df.empty:
+            return None
+        for row in df.to_dict("records"):
+            if int(row.get("valid_rows") or 0) + int(row.get("insufficient_rows") or 0) > 0:
+                return {"version": str(row.get("baseline_version_id") or "")[:8],
+                        "window_start": str(row.get("window_start") or "")[:10],
+                        "window_end": str(row.get("window_end") or "")[:10]}
+    except Exception as e:
+        logger.warning(f"could not read the current baseline of {fqn}: {e}")
+    return None
+
+
+def _baseline_facts(table_meta: dict, col_config: dict, baseline: dict, now_utc: datetime = None) -> dict:
+    """The baseline facts shown on Step 4 and on the Review step (same values, same wording)."""
+    meta = table_meta or {}
+    base = baseline or {}
+    now = now_utc or datetime.now(timezone.utc)
+    today = now.date()
+    start, end = _baseline_window(today)
+    days = days_in_window(start, end)
+    next_refresh = next_refresh_date(today)
+    next_start, next_end = _baseline_window(next_refresh)
+    lag = _coerce_min_one_day(base.get("validation_lag_days"), DEFAULT_VALIDATION_LAG_DAYS)
+    fqn = meta.get("fqn") or (
+        f"{meta.get('catalog')}.{meta.get('schema')}.{meta.get('table_name')}" if meta.get("table_name") else "")
+    is_modify = bool(base.get("is_modify_flow", False))
+
+    # data in the window
+    date_col = meta.get("date_column")
+    n = _days_with_data(fqn, date_col, list((col_config or {}).keys()), start, end)
+    data_alert = None
+    if not date_col or date_col == _NO_DATE_COL_VALUE:
+        data_text = "No date column, so the whole table is one snapshot"
+    elif n is None:
+        data_text = "Could not check data in the window"
+    else:
+        data_text = f"{n} of {days} days have data"
+        if n == 0:
+            data_alert = ("danger", f"No data in {start}..{end}. No baseline can be built; "
+                                    f"validation will report no baseline.")
+        elif n < MIN_BASELINE_DAYS:
+            data_alert = ("warning", f"Only {n} of {days} days have data. Checks that need a baseline will be "
+                                     f"marked Insufficient data until next month's refresh.")
+
+    # daily validation
+    run_clock = VALIDATION_RUN_TIME_UTC.strftime("%H:%M")
+    last_validated = _last_validated_day(fqn) if is_modify else None
+    if last_validated:
+        validation_label = "Continues from"
+        validation_text = (f"{next_day_for_existing_table(last_validated)} "
+                           f"(last validated day {last_validated}). Each day is compared with this baseline.")
+    else:
+        run_at = next_validation_run(now)
+        validation_label = "First check"
+        validation_text = (f"{first_validated_day_new_table(now, lag)}, run at {run_clock} UTC on {run_at.date()}. "
+                           f"Each day is compared with this baseline.")
+
+    replaces = _active_baseline_summary(fqn) if is_modify else None
+    replaces_text = (f"It replaces baseline {replaces['version']} "
+                     f"({replaces['window_start']} to {replaces['window_end']}).") if replaces else ""
+
+    return {
+        "window": f"{start} to {end} ({days} days)",
+        "days": days,
+        "data_days": n,
+        "data_text": data_text,
+        "data_alert": data_alert,
+        "computed": "When you save this table (about 3 minutes). Until it finishes, checks have no baseline.",
+        "refreshed": (f"On the 1st of every month at {BASELINE_RUN_TIME_UTC.strftime('%H:%M')} UTC. "
+                      f"Next: {next_refresh} (window {next_start} to {next_end})"),
+        "validation_label": validation_label,
+        "validation_text": validation_text,
+        "validation_lag": lag,
+        "replaces_text": replaces_text,
+    }
 
 
 def get_default_checks_for_dtype(dtype: str, column_name: str = None, profile: dict = None) -> list:
@@ -1493,29 +1667,23 @@ def build_step3(prefill: dict = None) -> html.Div:
 
 # ── Step 4 — Baseline Window ───────────────────────────────────────────────
 
-def build_step4(prefill: dict = None) -> html.Div:
+def build_step4(prefill: dict = None, table_meta: dict = None, col_config: dict = None) -> html.Div:
     """
     Step 4 is read only. The baseline is the whole previous calendar month relative to today, computed when
     the table is saved and moved on by the shared baseline job on the 1st of every month. Nobody chooses dates.
     """
     p = prefill or {}
     is_modify_flow = bool(p.get("is_modify_flow", False))
-    validation_lag = _coerce_min_one_day(
-        p.get("validation_lag_days", DEFAULT_VALIDATION_LAG_DAYS), DEFAULT_VALIDATION_LAG_DAYS)
+    facts = _baseline_facts(table_meta, col_config, p)
 
-    today = date.today()
-    start_dt, end_dt = _baseline_window(today)
-    days = days_in_window(start_dt, end_dt)
-    next_refresh = next_refresh_date(today)
-    next_start, next_end = _baseline_window(next_refresh)
-    first_validation = first_validation_business_date(today, validation_lag)
-
-    def fact(label, value):
+    def fact(label, value, muted=False):
         return dbc.Row([
             dbc.Col(html.Small(label, style={**MUTED_STYLE, "fontWeight": "600"}), md=4),
-            dbc.Col(html.Span(value, style={"color": TEXT_PRIMARY, "fontWeight": "600", "fontSize": "14px"}), md=8),
+            dbc.Col(html.Span(value, style={"color": TEXT_MUTED if muted else TEXT_PRIMARY,
+                                            "fontWeight": "600", "fontSize": "14px"}), md=8),
         ], className="mb-2")
 
+    alert = facts["data_alert"]
     return html.Div([
         html.Div([
             html.H4(
@@ -1529,14 +1697,17 @@ def build_step4(prefill: dict = None) -> html.Div:
         ], style={"marginBottom": "20px"}),
 
         html.Div([
-            fact("Baseline window", f"{start_dt} to {end_dt} ({days} days)"),
-            fact("Computed", "when you save this table"),
-            fact("Refreshed", f"on the 1st of every month. Next: {next_refresh} (window {next_start} to {next_end})"),
-            fact("Daily validation", f"starts with {first_validation} and compares each day with this baseline"),
+            fact("Baseline window", facts["window"]),
+            fact("Data in window", facts["data_text"], muted=facts["data_days"] is None),
+            dbc.Alert(alert[1], color=alert[0], className="mb-3") if alert else html.Div(),
+            fact("Computed", facts["computed"]),
+            fact("Refreshed", facts["refreshed"]),
+            fact("Daily validation", f"{facts['validation_label']}: {facts['validation_text']}"),
             dbc.Alert(
                 [html.Strong("The baseline will be recomputed. "),
                  "Saving this change runs the baseline for the previous month. The new baseline becomes the "
-                 "active one right away; the previous baseline becomes inactive and stays in the history."],
+                 "active one right away; the previous baseline becomes inactive and stays in the history. ",
+                 facts["replaces_text"]],
                 color="info", className="mt-3 mb-0",
             ) if is_modify_flow else html.Div(),
         ], style=CARD_STYLE),
@@ -1586,16 +1757,9 @@ def build_step5(
     total_tbl_checks = len(enabled_checks)
     total_checks     = total_col_checks + total_tbl_checks
 
-    bl_start_dt, bl_end_dt = _baseline_window()
-    bl_start = str(bl_start_dt)
-    bl_end   = str(bl_end_dt)
-    val_lag  = baseline.get("validation_lag_days", DEFAULT_VALIDATION_LAG_DAYS)
-    recompute= baseline.get("recompute",    True)
-
-    days = days_in_window(bl_start_dt, bl_end_dt)
-    first_validation_dt = first_validation_business_date(date.today(), val_lag)
-    next_refresh = next_refresh_date(date.today())
-    next_start, next_end = _baseline_window(next_refresh)
+    facts = _baseline_facts(table_meta, col_config, baseline)       # same values and wording as Step 4
+    recompute = baseline.get("recompute", True)
+    data_alert = facts["data_alert"]
 
     def srow(label, value, color=TEXT_PRIMARY):
         return dbc.Row([
@@ -1825,10 +1989,12 @@ def build_step5(
             html.H6("📊 Baseline Settings",
                     style={"color": TEXT_HEADING, "fontWeight": "700",
                            "marginBottom": "16px"}),
-            srow("Baseline", f"Previous calendar month: {bl_start} to {bl_end} ({days} days)"),
-            srow("Next refresh", f"{next_refresh} (window {next_start} to {next_end})"),
-            srow("Validation delay", f"{val_lag} day(s)"),
-            srow("First validation date", f"{first_validation_dt}"),
+            srow("Baseline", f"Previous calendar month: {facts['window']}"),
+            srow("Data in window", facts["data_text"]),
+            dbc.Alert(data_alert[1], color=data_alert[0], className="mb-2") if data_alert else html.Div(),
+            srow("Next refresh", facts["refreshed"]),
+            srow("Validation delay", f"{facts['validation_lag']} day(s)"),
+            srow(facts["validation_label"], facts["validation_text"]),
             srow("Total Checks", f"{total_checks}"),
             srow("Recompute",    _recompute_summary(baseline, recompute)),
             srow("Schedule", "Managed by the platform team: the shared validation job runs daily and "
@@ -2213,7 +2379,7 @@ def _trigger_agent1_baseline_job(table_meta: dict, baseline: dict, notify_email:
     params = {
         "run_mode": "INITIAL",
         "table_filter": fqn,
-        "as_of_date": str(date.today()),
+        "as_of_date": str(_utc_today()),
     }
 
     w = _workspace_client_pat()
@@ -4157,7 +4323,7 @@ def render_step(
         return build_step3(table_checks), progress
 
     if step == 4:
-        return build_step4(baseline), progress
+        return build_step4(baseline, table_meta or {}, col_config or {}), progress
 
     if step == 5:
         return build_step5(

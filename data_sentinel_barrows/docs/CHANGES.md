@@ -203,6 +203,20 @@ Files changed:
                       the app rule identical for every day from 2026 to 2029. An existing baseline job in the
                       workspace is never edited by the app: change its cron to 0 0 6 1 * ? or delete it so
                       the app recreates it.
+  STEP 4 AND REVIEW TELL THE TRUTH ABOUT THE BASELINE (onboarding.py, baseline_window_policy.py): UI text and
+                      read-only queries only; no notebook, job, schema or data change, and still no way to pick
+                      dates. One helper (_baseline_facts) feeds Step 4 and the Review step, so both say the same.
+                      Shown: baseline window; "Data in window" (n of N days have data, counted like 01 counts
+                      them, read only, bound dates, columns checked against the table's real columns, cached 5 min,
+                      20 s limit; a warning under 15 days, a red alert at 0, "Could not check" on an error; Save is
+                      never blocked); when it is computed (about 3 minutes, no baseline until then); refresh on the
+                      1st at 06:00 UTC with the next window; daily validation. The old "starts today - lag" was
+                      wrong for a table saved after the 06:30 UTC run, so a new table now shows "First check: <day>,
+                      run at 06:30 UTC on <date>" (next run date - lag, as plan_table_days does), and a table being
+                      edited shows "Continues from <last validated day + 1>" (last validated day = newest run that
+                      is not WAITING_FOR_DATA / NO_BASELINE) and "It replaces baseline <id> (<window>)". Times and
+                      the 15-day threshold live in baseline_window_policy.py; tests check they equal JOB_CRONS and
+                      01's MIN_BASELINE_DAYS. Dates now come from UTC, not the server's local date.
 
 No table/DDL changes (uses existing custom_parameters column; per-value baseline rows).
 

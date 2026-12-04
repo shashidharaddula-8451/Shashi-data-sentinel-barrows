@@ -228,7 +228,7 @@ def test_a_missing_baseline_job_is_created_and_started_for_this_table_only(fake_
     job_id = fake_jobs.runs[-1][0]
     params = fake_jobs.runs[-1][1]
     # no dates are sent: the job takes the previous calendar month of the as-of date
-    assert params == {"run_mode": "INITIAL", "table_filter": "c.s.t", "as_of_date": str(date.today())}
+    assert params == {"run_mode": "INITIAL", "table_filter": "c.s.t", "as_of_date": str(onboarding._utc_today())}
     assert r["run_url"] == f"https://adb.example.net/jobs/{job_id}/runs/777"
     body = fake_jobs.created[0]
     assert body["name"] == onboarding.SHARED_JOB_NAMES["baseline"]
@@ -528,7 +528,7 @@ def test_step4_is_read_only_and_shows_the_previous_calendar_month():
     start, end = onboarding._baseline_window()
     new = _all_text(onboarding.build_step4({}))
     assert "previous calendar month" in new.lower() and f"{start} to {end}" in new
-    assert "on the 1st of every month" in new
+    assert "On the 1st of every month at 06:00 UTC" in new
     edit = _all_text(onboarding.build_step4(MOD_BASELINE))
     assert "The baseline will be recomputed." in edit and "The baseline will be recomputed." not in new
     for removed in ("ob-baseline-mode-visible", "ob-baseline-start-visible", "ob-baseline-end-visible",
@@ -954,3 +954,198 @@ def test_validate_button_reports_why_the_job_cannot_be_created(validations_page,
     out = validations_page.submit_validation_runs(1, "c.s.t", ["2026-11-30"], None)
     assert out["runs"][-1]["status"] == "FAILED" and "02_validation_agent" in out["runs"][-1]["message"]
     assert fake_jobs.runs == []
+
+
+# ── Step 4 and Review: the same baseline facts, with a data-in-window check ──
+
+from datetime import datetime, timezone  # noqa: E402
+
+
+def _utc_dt(*args):
+    return datetime(*args, tzinfo=timezone.utc)
+
+
+FACT_META = {"catalog": "c", "schema": "s", "table_name": "t", "fqn": "c.s.t", "date_column": "__START_AT"}
+FACT_COLS = {"id": {}, "__START_AT": {}, "__END_AT": {}}
+
+
+@pytest.fixture
+def facts_env(monkeypatch):
+    env = types.SimpleNamespace(days=28, last_validated=None, active=None, sql=[])
+    monkeypatch.setattr(onboarding, "_days_with_data", lambda *a, **k: env.days)
+    monkeypatch.setattr(onboarding, "_last_validated_day", lambda fqn: env.last_validated)
+    monkeypatch.setattr(onboarding, "_active_baseline_summary", lambda fqn: env.active)
+    return env
+
+
+def test_step4_says_how_many_days_have_data_and_never_blocks_the_save(facts_env):
+    page = None
+    for n, color, text in ((28, None, "28 of 30 days have data"),
+                           (10, "warning", "Only 10 of 30 days have data. Checks that need a baseline will be "
+                                           "marked Insufficient data until next month's refresh."),
+                           (0, "danger", "No baseline can be built; validation will report no baseline."),
+                           (None, None, "Could not check data in the window")):
+        facts_env.days = n
+        facts = onboarding._baseline_facts(FACT_META, FACT_COLS, {}, _utc_dt(2026, 12, 4, 5, 0))
+        page = _all_text(onboarding.build_step4({}, FACT_META, FACT_COLS))
+        assert text in (facts["data_alert"][1] if facts["data_alert"] else facts["data_text"]) or text in page
+        assert (facts["data_alert"][0] if facts["data_alert"] else None) == color
+        assert not _find(onboarding.build_step4({}, FACT_META, FACT_COLS), "ob-next-4-visible").get("disabled")
+
+
+def test_step4_and_review_show_the_same_baseline_facts(facts_env):
+    facts_env.days = 28
+    step4 = _all_text(onboarding.build_step4({}, FACT_META, FACT_COLS))
+    review = _all_text(onboarding.build_step5(FACT_META, FACT_COLS, {}, {}))
+    facts = onboarding._baseline_facts(FACT_META, FACT_COLS, {})
+    for fragment in (facts["window"], facts["data_text"], facts["refreshed"], facts["validation_text"]):
+        assert fragment in step4 and fragment in review, fragment
+    assert facts["validation_label"] in step4 and facts["validation_label"] in review
+
+
+def test_a_new_table_is_first_checked_by_the_next_06_30_run(facts_env):
+    early = onboarding._baseline_facts(FACT_META, FACT_COLS, {}, _utc_dt(2026, 12, 4, 5, 0))
+    assert early["validation_label"] == "First check"
+    assert early["validation_text"].startswith("2026-12-03, run at 06:30 UTC on 2026-12-04.")
+    late = onboarding._baseline_facts(FACT_META, FACT_COLS, {}, _utc_dt(2026, 12, 4, 17, 30))
+    assert late["validation_text"].startswith("2026-12-04, run at 06:30 UTC on 2026-12-05.")
+    year_end = onboarding._baseline_facts(FACT_META, FACT_COLS, {}, _utc_dt(2026, 12, 31, 23, 0))
+    assert year_end["validation_text"].startswith("2026-12-31, run at 06:30 UTC on 2027-01-01.")
+    assert year_end["window"] == "2026-11-01 to 2026-11-30 (30 days)"       # on 31 Dec the previous month is November
+    assert year_end["refreshed"] == ("On the 1st of every month at 06:00 UTC. "
+                                     "Next: 2027-01-01 (window 2026-12-01 to 2026-12-31)")
+    long_lag = onboarding._baseline_facts(FACT_META, FACT_COLS, {"validation_lag_days": 2}, _utc_dt(2026, 12, 4, 5, 0))
+    assert long_lag["validation_text"].startswith("2026-12-02, run at 06:30 UTC on 2026-12-04.")
+
+
+def test_editing_a_table_continues_after_its_last_validated_day_and_names_the_baseline_it_replaces(facts_env):
+    facts_env.last_validated = date(2026, 12, 3)
+    facts_env.active = {"version": "abcd1234", "window_start": "2026-10-01", "window_end": "2026-10-30"}
+    edit = {"is_modify_flow": True}
+    facts = onboarding._baseline_facts(FACT_META, FACT_COLS, edit, _utc_dt(2026, 12, 4, 17, 30))
+    assert facts["validation_label"] == "Continues from"
+    assert facts["validation_text"].startswith("2026-12-04 (last validated day 2026-12-03)")
+    assert facts["replaces_text"] == "It replaces baseline abcd1234 (2026-10-01 to 2026-10-30)."
+    page = _all_text(onboarding.build_step4(edit, FACT_META, FACT_COLS))
+    assert "The baseline will be recomputed." in page and "It replaces baseline abcd1234" in page
+    # no validated days yet: the new-table wording
+    facts_env.last_validated = None
+    facts_env.active = None
+    again = onboarding._baseline_facts(FACT_META, FACT_COLS, edit, _utc_dt(2026, 12, 4, 5, 0))
+    assert again["validation_label"] == "First check" and again["replaces_text"] == ""
+    # a new table never asks for either
+    facts_env.last_validated = date(2026, 12, 3)
+    assert onboarding._baseline_facts(FACT_META, FACT_COLS, {}, _utc_dt(2026, 12, 4, 5, 0))["validation_label"] == "First check"
+
+
+@pytest.fixture
+def data_days_env(monkeypatch):
+    env = types.SimpleNamespace(calls=[], rows=[{"days": 28}])
+    onboarding._DATA_DAYS_CACHE.clear()
+
+    def fake_query(sql, params=None, conn=None):
+        env.calls.append((sql, params))
+        return _Frame(env.rows)
+
+    monkeypatch.setattr(onboarding, "execute_query", fake_query)
+    return env
+
+
+def test_days_with_data_counts_like_the_baseline_notebook(data_days_env):
+    start, end = date(2026, 11, 1), date(2026, 11, 30)
+    cols = ["id", "date", "__START_AT", "__END_AT"]
+    # arrival column: every version that landed counts, no current-row filter
+    assert onboarding._days_with_data("c.s.t", "__START_AT", cols, start, end) == 28
+    sql, params = data_days_env.calls[-1]
+    assert "__END_AT" not in sql and "try_cast(`__START_AT` AS DATE)" in sql and "`c`.`s`.`t`" in sql
+    assert params == {"window_start": "2026-11-01", "window_end": "2026-11-30"}       # bound, not pasted into the SQL
+    assert "2026-11-01" not in sql
+    # any other date column on a table with __END_AT: current rows only
+    onboarding._days_with_data("c.s.t", "date", cols, start, end)
+    assert "`__END_AT` IS NULL" in data_days_env.calls[-1][0]
+    # a table without __END_AT has no such filter
+    onboarding._days_with_data("c.s.t2", "date", ["id", "date"], start, end)
+    assert "__END_AT" not in data_days_env.calls[-1][0]
+
+
+def test_days_with_data_refuses_unknown_columns_and_unsafe_names_and_never_raises(data_days_env):
+    start, end = date(2026, 11, 1), date(2026, 11, 30)
+    assert onboarding._days_with_data("c.s.t", "nope", ["id", "date"], start, end) is None     # not a real column
+    assert onboarding._days_with_data("c.s.t; DROP TABLE x", "date", ["date"], start, end) is None
+    assert onboarding._days_with_data("c.s.t", onboarding._NO_DATE_COL_VALUE, ["date"], start, end) is None
+    assert onboarding._days_with_data("c.s.t", "", ["date"], start, end) is None
+    assert data_days_env.calls == []                                                           # nothing was queried
+    data_days_env.rows = []                                                                    # execute_query's error result
+    assert onboarding._days_with_data("c.s.t", "date", ["date"], start, end) is None
+
+
+def test_days_with_data_is_cached_and_the_wait_is_limited(data_days_env, monkeypatch):
+    start, end = date(2026, 11, 1), date(2026, 11, 30)
+    onboarding._days_with_data("c.s.t", "date", ["date"], start, end)
+    onboarding._days_with_data("c.s.t", "date", ["date"], start, end)
+    assert len(data_days_env.calls) == 1                                                       # second call from cache
+    import time as _time
+
+    def slow(sql, params=None, conn=None):
+        _time.sleep(0.5)
+        return _Frame([{"days": 5}])
+
+    monkeypatch.setattr(onboarding, "execute_query", slow)
+    started = _time.time()
+    assert onboarding._query_with_timeout("select 1", {}, 0.05) is None
+    assert _time.time() - started < 0.4                                                        # did not wait for the query
+
+
+def test_last_validated_day_ignores_days_that_the_validation_agent_would_redo(data_days_env):
+    data_days_env.rows = [{"last_day": "2026-12-03"}]
+    assert onboarding._last_validated_day("c.s.t") == date(2026, 12, 3)
+    sql, params = data_days_env.calls[-1]
+    assert "overall_status NOT IN ('WAITING_FOR_DATA', 'NO_BASELINE')" in sql and params == {"fqn": "c.s.t"}
+    data_days_env.rows = [{"last_day": None}]
+    assert onboarding._last_validated_day("c.s.t") is None
+    data_days_env.rows = []
+    assert onboarding._last_validated_day("c.s.t") is None
+    assert onboarding._last_validated_day("") is None
+
+
+def test_the_active_baseline_it_replaces_is_the_newest_completed_version(data_days_env):
+    data_days_env.rows = [
+        {"baseline_version_id": "ffff0000-1", "window_start": "2026-11-01", "window_end": "2026-11-30",
+         "valid_rows": 0, "insufficient_rows": 0},                                # newest, nothing usable
+        {"baseline_version_id": "7af92638-cb64", "window_start": "2026-10-01", "window_end": "2026-10-30",
+         "valid_rows": 70, "insufficient_rows": 4},
+    ]
+    assert onboarding._active_baseline_summary("c.s.t") == {
+        "version": "7af92638", "window_start": "2026-10-01", "window_end": "2026-10-30"}
+    data_days_env.rows = []
+    assert onboarding._active_baseline_summary("c.s.t") is None
+
+
+def test_job_times_and_the_data_threshold_match_the_backend():
+    from db.connection import JOB_CRONS
+    from components import baseline_window_policy as policy
+
+    def clock(cron):                                        # Quartz: seconds minutes hours ...
+        _sec, minute, hour = cron.split()[:3]
+        return int(hour), int(minute)
+
+    assert clock(JOB_CRONS["baseline"]) == (policy.BASELINE_RUN_TIME_UTC.hour, policy.BASELINE_RUN_TIME_UTC.minute)
+    assert clock(JOB_CRONS["validation"]) == (policy.VALIDATION_RUN_TIME_UTC.hour, policy.VALIDATION_RUN_TIME_UTC.minute)
+    assert JOB_CRONS["baseline"].split()[3] == "1"          # the 1st of the month
+
+
+def test_step4_and_review_never_break_when_the_extra_queries_fail(monkeypatch):
+    """execute_query raises on an error: the baseline facts must show 'could not check', not crash the page."""
+    def boom(*a, **k):
+        raise RuntimeError("warehouse unavailable")
+
+    monkeypatch.setattr(onboarding, "execute_query", boom)
+    onboarding._DATA_DAYS_CACHE.clear()
+    edit = {"is_modify_flow": True}
+    step4 = _all_text(onboarding.build_step4(edit, FACT_META, FACT_COLS))
+    review = _all_text(onboarding.build_step5(FACT_META, FACT_COLS, {}, edit))
+    for page in (step4, review):
+        assert "Could not check data in the window" in page
+        assert "First check" in page and "Continues from" not in page and "It replaces baseline" not in page
+    assert onboarding._last_validated_day("c.s.t") is None
+    assert onboarding._active_baseline_summary("c.s.t") is None
