@@ -759,18 +759,12 @@ def build_step2(layers: list, checks_prefill: dict = None, source_fqn: str = "")
 
             # AGGREGATE: switched on, the columns are listed and each gets its own warn and crit
             if is_aggregate:
-                both, target_only = metric_candidates(columns_of(from_fqn), columns_of(to_fqn))
+                both, _ = metric_candidates(columns_of(from_fqn), columns_of(to_fqn))
                 if both:
                     body = [
                         html.Label("Columns to reconcile", style={**LABEL_STYLE, "fontSize": "11px"}),
                         _metric_table(trans_key, both, chk_pre.get("metrics"),
                                       chk["warn"] if warn is None else warn, chk["crit"] if crit is None else crit),
-                        html.Small(
-                            f"{len(both)} numeric column(s) exist in both {from_fqn.split('.')[-1]} and "
-                            f"{to_fqn.split('.')[-1]}. Each switched-on column is compared as a total across the layers "
-                            f"and gets its own warn and crit; the defaults above fill them in."
-                            + (f" Only in the target, so not offered: {', '.join(target_only)}." if target_only else ""),
-                            style=MUTED_STYLE),
                     ]
                 else:
                     body = [html.Div("No numeric column exists in both layers, so there is nothing to reconcile "
