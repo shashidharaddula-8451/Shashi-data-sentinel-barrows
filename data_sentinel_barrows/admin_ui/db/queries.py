@@ -9,85 +9,13 @@ from config.settings import (
     TABLE_VALIDATION_REGISTRY,
     BASELINE_METRICS
 )
-from db.connection import validate_identifier, execute_query, execute_write
-import logging
-import time as _time
-
-logger = logging.getLogger(__name__)
+from db.connection import validate_identifier, execute_query
 
 # ── Agent 2 Table References ───────────────────────────────────────────────
 
 LAYER_REGISTRY     = f"{TARGET_CATALOG}.{TARGET_SCHEMA}.uc2_layer_registry_b"
 RECON_RUN          = f"{TARGET_CATALOG}.{TARGET_SCHEMA}.uc2_reconciliation_run_b"
 RECON_RESULTS      = f"{TARGET_CATALOG}.{TARGET_SCHEMA}.uc2_reconciliation_results_b"
-_METRIC_CONFIG_TABLE = f"{TARGET_CATALOG}.{TARGET_SCHEMA}.uc2_reconciliation_metric_config_b"
-
-# Columns Agent 2 needs on top of the original tables (added once, nullable, by ensure_agent2_schema):
-#   layer registry   row_filter       SQL predicate that selects the layer's rows for the day, e.g. __END_AT IS NULL
-#   metric config    aggregation      SUM | AVG | MIN | MAX | COUNT | COUNT_DISTINCT | NULL_COUNT (blank = SUM)
-#                    comparison       PERCENT | ABSOLUTE (blank = PERCENT)
-#   results          metric_config_id, source_column, target_column, aggregation, comparison
-AGENT2_NEW_COLUMNS = [
-    (LAYER_REGISTRY,        [("row_filter", "STRING")]),
-    (_METRIC_CONFIG_TABLE,  [("aggregation", "STRING"), ("comparison", "STRING")]),
-    (RECON_RESULTS,         [("metric_config_id", "STRING"), ("source_column", "STRING"),
-                             ("target_column", "STRING"), ("aggregation", "STRING"), ("comparison", "STRING")]),
-]
-
-_COLUMN_CACHE = {}              # table -> (epoch seconds, set of lower-case column names)
-_COLUMN_CACHE_SECONDS = 60
-
-
-def table_columns(table: str, max_age: int = _COLUMN_CACHE_SECONDS) -> set:
-    """Lower-case column names of a table (cached for a minute). Empty set when the table cannot be read."""
-    hit = _COLUMN_CACHE.get(table)
-    if hit and _time.time() - hit[0] < max_age:
-        return hit[1]
-    try:
-        df = execute_query(f"DESCRIBE TABLE {validate_identifier(table)}")
-    except Exception as e:
-        logger.warning(f"could not describe {table}: {e}")
-        return set()
-    names = set()
-    if df is not None and not df.empty:
-        for _, row in df.iterrows():
-            name = str(row.iloc[0]).strip()
-            if name and not name.startswith("#"):
-                names.add(name.lower())
-    _COLUMN_CACHE[table] = (_time.time(), names)
-    return names
-
-
-def _select_optional(table: str, columns: list, prefix: str = "") -> str:
-    """Select list for columns that may not exist yet: the real column, or NULL when the migration is pending."""
-    present = table_columns(table)
-    return ",\n            ".join(
-        f"{prefix}{c}" if c.lower() in present else f"CAST(NULL AS STRING) AS {c}" for c in columns)
-
-
-def agent2_missing_columns() -> list:
-    """[(table, column, type)] that the Agent 2 migration still has to add."""
-    missing = []
-    for table, columns in AGENT2_NEW_COLUMNS:
-        present = table_columns(table, max_age=0)
-        if not present:                         # table missing or unreadable: nothing to alter
-            continue
-        missing += [(table, name, typ) for name, typ in columns if name.lower() not in present]
-    return missing
-
-
-def ensure_agent2_schema(conn=None) -> list:
-    """
-    Adds the Agent 2 columns that are missing (additive, nullable, idempotent). Returns the statements it ran.
-    Nothing is dropped, renamed or rewritten.
-    """
-    ran = []
-    for table, name, typ in agent2_missing_columns():
-        statement = f"ALTER TABLE {validate_identifier(table)} ADD COLUMNS ({name} {typ})"
-        execute_write(statement, conn=conn)
-        _COLUMN_CACHE.pop(table, None)
-        ran.append(statement)
-    return ran
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -626,7 +554,6 @@ def get_all_layers():
             layer_name,
             layer_fully_qualified_name,
             business_date_column,
-            {_select_optional(LAYER_REGISTRY, ["row_filter"])},
             ROUND(expected_survival_rate * 100, 1) AS expected_survival_pct,
             expected_latency_minutes,
             reconciliation_metrics,
@@ -657,8 +584,7 @@ def insert_layer(
     expected_survival_rate     : float,
     expected_latency_minutes   : int,
     reconciliation_metrics     : str,
-    registered_by              : str,
-    row_filter                 : str = None
+    registered_by              : str
 ):
     survival = (
         expected_survival_rate / 100
@@ -666,7 +592,6 @@ def insert_layer(
         else expected_survival_rate
     )
 
-    has_filter = "row_filter" in table_columns(LAYER_REGISTRY)
     query = f"""
         INSERT INTO {LAYER_REGISTRY} (
             layer_id,
@@ -676,7 +601,7 @@ def insert_layer(
             layer_catalog,
             layer_schema,
             layer_table,
-            business_date_column,{"" if not has_filter else chr(10) + "            row_filter,"}
+            business_date_column,
             expected_survival_rate,
             expected_latency_minutes,
             reconciliation_metrics,
@@ -691,7 +616,7 @@ def insert_layer(
             :layer_catalog,
             :layer_schema,
             :layer_table,
-            :business_date_column,{"" if not has_filter else chr(10) + "            :row_filter,"}
+            :business_date_column,
             :expected_survival_rate,
             :expected_latency_minutes,
             :reconciliation_metrics,
@@ -714,9 +639,21 @@ def insert_layer(
         "reconciliation_metrics": reconciliation_metrics,
         "registered_by": registered_by,
     }
-    if has_filter:
-        params["row_filter"] = (row_filter or "").strip() or None
     return query, params
+
+
+def active_layer_exists(source_fully_qualified_name: str, layer_name: str) -> bool:
+    """
+    True when this source table already has an ACTIVE row for this layer (BRONZE and RAW are the same layer).
+    Raises when the registry cannot be read, so a failed check never reads as "not registered".
+    """
+    names = ["BRONZE", "RAW"] if str(layer_name).upper() in ("BRONZE", "RAW") else [str(layer_name).upper()]
+    marks = ", ".join(f":layer_{i}" for i in range(len(names)))
+    df = execute_query(
+        f"SELECT 1 FROM {LAYER_REGISTRY} WHERE source_fully_qualified_name = :source_fqn "
+        f"AND is_active = true AND UPPER(layer_name) IN ({marks}) LIMIT 1",
+        {"source_fqn": source_fully_qualified_name, **{f"layer_{i}": n for i, n in enumerate(names)}})
+    return df is not None and not df.empty
 
 
 def update_layer(
@@ -725,8 +662,7 @@ def update_layer(
     business_date_column       : str,
     expected_survival_rate     : float,
     expected_latency_minutes   : int,
-    reconciliation_metrics     : str,
-    row_filter                 : str = None
+    reconciliation_metrics     : str
 ):
     survival = (
         expected_survival_rate / 100
@@ -734,12 +670,11 @@ def update_layer(
         else expected_survival_rate
     )
 
-    has_filter = row_filter is not None and "row_filter" in table_columns(LAYER_REGISTRY)
     query = f"""
         UPDATE {LAYER_REGISTRY}
         SET
             layer_fully_qualified_name = :layer_fully_qualified_name,
-            business_date_column       = :business_date_column,{"" if not has_filter else chr(10) + "            row_filter                 = :row_filter,"}
+            business_date_column       = :business_date_column,
             expected_survival_rate     = :expected_survival_rate,
             expected_latency_minutes   = :expected_latency_minutes,
             reconciliation_metrics     = :reconciliation_metrics
@@ -753,8 +688,6 @@ def update_layer(
         "reconciliation_metrics": reconciliation_metrics,
         "layer_id": layer_id,
     }
-    if has_filter:
-        params["row_filter"] = row_filter.strip() or None
     return query, params
 
 
@@ -804,7 +737,6 @@ def get_reconciliation_results_for_run(reconciliation_run_id: str):
             to_layer,
             check_type,
             metric_name,
-            {_select_optional(RECON_RESULTS, ["source_column", "target_column", "aggregation", "comparison"])},
             check_status,
             ROUND(source_value, 4)         AS source_value,
             ROUND(target_value, 4)         AS target_value,
@@ -1837,10 +1769,10 @@ def toggle_kpi_active(kpi_id: str, is_active: bool):
 # AGENT 2: METRIC CONFIGURATION QUERIES
 # ─────────────────────────────────────────────
 
-METRIC_CONFIG = _METRIC_CONFIG_TABLE
-
-AGGREGATIONS = ["SUM", "AVG", "MIN", "MAX", "COUNT", "COUNT_DISTINCT", "NULL_COUNT"]
-COMPARISONS = ["PERCENT", "ABSOLUTE"]
+METRIC_CONFIG = (
+    f"{TARGET_CATALOG}.{TARGET_SCHEMA}"
+    f".uc2_reconciliation_metric_config_b"
+)
 
 
 def get_all_metric_configs():
@@ -1857,7 +1789,6 @@ def get_all_metric_configs():
             metric_name,
             source_column,
             target_column,
-            {_select_optional(METRIC_CONFIG, ["aggregation", "comparison"])},
             warning_threshold,
             critical_threshold,
             threshold_unit,
@@ -1888,12 +1819,8 @@ def insert_metric_config(
     critical_threshold          : float,
     threshold_unit              : str,
     display_order               : int,
-    created_by                  : str,
-    aggregation                 : str = None,
-    comparison                  : str = None
+    created_by                  : str
 ):
-    present = table_columns(METRIC_CONFIG)
-    extra_cols = [c for c in ("aggregation", "comparison") if c in present]
     query = f"""
         INSERT INTO {METRIC_CONFIG} (
             metric_config_id,
@@ -1903,7 +1830,7 @@ def insert_metric_config(
             check_type,
             metric_name,
             source_column,
-            target_column,{"".join(chr(10) + "            " + c + "," for c in extra_cols)}
+            target_column,
             warning_threshold,
             critical_threshold,
             threshold_unit,
@@ -1921,7 +1848,7 @@ def insert_metric_config(
             :check_type,
             :metric_name,
             :source_column,
-            :target_column,{"".join(chr(10) + "            :" + c + "," for c in extra_cols)}
+            :target_column,
             :warning_threshold,
             :critical_threshold,
             :threshold_unit,
@@ -1948,17 +1875,7 @@ def insert_metric_config(
         "display_order": display_order,
         "created_by": created_by,
     }
-    if "aggregation" in extra_cols:
-        params["aggregation"] = _clean_choice(aggregation, AGGREGATIONS, "SUM")
-    if "comparison" in extra_cols:
-        params["comparison"] = _clean_choice(comparison, COMPARISONS, "PERCENT")
     return query, params
-
-
-def _clean_choice(value, allowed, default):
-    """One of the allowed words (any case), else the default. Keeps free text out of the config table."""
-    word = str(value or "").strip().upper()
-    return word if word in allowed else default
 
 
 def update_metric_config(
@@ -1968,14 +1885,8 @@ def update_metric_config(
     threshold_unit    : str,
     source_column     : str,
     target_column     : str,
-    updated_by        : str,
-    aggregation       : str = None,
-    comparison        : str = None
+    updated_by        : str
 ):
-    present = table_columns(METRIC_CONFIG)
-    extra_sets = "".join(
-        f"\n            {c}  = :{c}," for c, v in (("aggregation", aggregation), ("comparison", comparison))
-        if v is not None and c in present)
     query = f"""
         UPDATE {METRIC_CONFIG}
         SET
@@ -1983,7 +1894,7 @@ def update_metric_config(
             critical_threshold = :critical_threshold,
             threshold_unit     = :threshold_unit,
             source_column      = :source_column,
-            target_column      = :target_column,{extra_sets}
+            target_column      = :target_column,
             updated_timestamp  = current_timestamp(),
             updated_by         = :updated_by
         WHERE metric_config_id = :metric_config_id
@@ -1997,10 +1908,6 @@ def update_metric_config(
         "updated_by": updated_by,
         "metric_config_id": metric_config_id,
     }
-    if aggregation is not None and "aggregation" in present:
-        params["aggregation"] = _clean_choice(aggregation, AGGREGATIONS, "SUM")
-    if comparison is not None and "comparison" in present:
-        params["comparison"] = _clean_choice(comparison, COMPARISONS, "PERCENT")
     return query, params
 
 
@@ -2094,7 +2001,6 @@ def get_hierarchy_view():
             mc.metric_name,
             mc.source_column,
             mc.target_column,
-            {_select_optional(METRIC_CONFIG, ["aggregation", "comparison"], "mc.")},
             mc.warning_threshold                    AS metric_warning,
             mc.critical_threshold                   AS metric_critical,
             mc.is_active                            AS metric_active,

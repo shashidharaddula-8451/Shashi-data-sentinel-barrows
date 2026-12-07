@@ -5,10 +5,8 @@ import dash
 from dash import dcc, html, Input, Output, State, callback, ALL, ctx, MATCH
 import dash_bootstrap_components as dbc
 from db.connection import execute_query, execute_write, validate_identifier, get_connection
-from db.queries import ensure_agent2_schema, table_columns, AGGREGATIONS, COMPARISONS
 from config.settings import TARGET_CATALOG, TARGET_SCHEMA, THRESHOLD_UNITS
 from components.alerts import error_alert, warning_alert
-from components.date_column_rules import suggest_date_column
 from datetime import date, timedelta
 import logging
 import re
@@ -78,7 +76,7 @@ CHECK_TYPES = [
     {
         "id"         : "AGGREGATE",
         "label"      : "Aggregate Reconciliation",
-        "description": "Compares each chosen column across layers, with its own aggregation and thresholds",
+        "description": "SUM comparison of numeric columns across layers",
         "default_on" : True,
         "warn"       : 2,
         "crit"       : 5,
@@ -86,8 +84,8 @@ CHECK_TYPES = [
     },
     {
         "id"         : "FRESHNESS",
-        "label"      : "Data Presence",
-        "description": "Checks that each layer has rows for the day. It does not measure how late data arrives",
+        "label"      : "Data Freshness",
+        "description": "Checks data presence and latency between layers",
         "default_on" : True,
         "warn"       : 30,
         "crit"       : 60,
@@ -203,6 +201,7 @@ def layout() -> html.Div:
         dcc.Store(id="lo-source-meta",   data={}),
         dcc.Store(id="lo-layers",        data=[]),
         dcc.Store(id="lo-checks",        data={}),
+        dcc.Store(id="lo-mode",          data={}),      # {"modify": True, "source": fqn} while editing a saved config
         dcc.Store(id="lo-render-trigger", data=0),
 
         # Hidden persistent buttons (bridge pattern)
@@ -256,28 +255,13 @@ def layout() -> html.Div:
 
 # ── Table and column helpers ─────────────────────────────────────────────────
 
-_DATE_TYPES = {"DATE", "TIMESTAMP", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ", "DATETIME"}
 _NUMERIC_TYPES = {"INT", "INTEGER", "BIGINT", "SMALLINT", "TINYINT", "LONG", "SHORT",
                   "FLOAT", "DOUBLE", "REAL", "DECIMAL", "DEC", "NUMERIC"}
-# Columns that describe the pipeline, not the data: never offered as a metric.
+# Columns that describe the pipeline, not the data: never offered for an aggregate comparison.
 _METADATA_COLUMNS = {"_commit_version", "_commit_timestamp", "_change_type", "_rescued_data",
                      "__start_at", "__end_at"}
-_PREFERRED_DATE_NAMES = ["business_date", "measurement_date", "date", "report_date", "event_date"]
-# SUM of a ratio or a rate is meaningless: these default to AVG.
+# A SUM of a ratio or a rate means nothing, so these start switched off.
 _RATIO_NAME = re.compile(r"(percent|pct|rate|ratio|share|score|average|avg|mean|frequency|sov|uptime)", re.I)
-
-_FILTER_FORBIDDEN = re.compile(
-    r"(;|--|/\*|\*/|\b(select|insert|update|delete|drop|alter|create|merge|truncate|grant|revoke|union|"
-    r"from|join|exec|call|copy|vacuum|optimize|into|set|using)\b)", re.IGNORECASE)
-_FILTER_ALLOWED = re.compile(r"^[\w\s`'\"=<>!().,%+\-*/]*$")
-
-
-def validate_row_filter(text) -> str:
-    """A row filter is a plain predicate (for example `__END_AT IS NULL`). Returns it, or raises ValueError."""
-    cleaned = str(text or "").strip()
-    if cleaned and (_FILTER_FORBIDDEN.search(cleaned) or not _FILTER_ALLOWED.match(cleaned)):
-        raise ValueError(f"The row filter {cleaned!r} is not allowed. Use a plain condition such as __END_AT IS NULL.")
-    return cleaned
 
 
 def _base_type(dtype: str) -> str:
@@ -303,34 +287,6 @@ def _describe_columns(fqn: str) -> list:
     return columns
 
 
-def _date_like_columns(columns: list) -> list:
-    return [name for name, dtype in columns
-            if _base_type(dtype) in _DATE_TYPES
-            or (_base_type(dtype) in {"STRING", "VARCHAR"} and re.search(r"(date|time|_at$|^updated$|^created$)", name, re.I))]
-
-
-def suggest_scope(table_name: str, columns: list) -> tuple:
-    """
-    Default business date column and row filter of a layer, as (date column, row filter).
-    The reconciliation needs the day a row BELONGS to (date, measurement_date), not the day it arrived, and for a
-    versioned table only the current rows: bronze_barrows_measurement is `date` + `__END_AT IS NULL`, which
-    matches silver_barrows_measurement on `measurement_date` row for row.
-    """
-    candidates = _date_like_columns(columns)
-    lower = {c.lower(): c for c in candidates}
-    chosen = next((lower[n] for n in _PREFERRED_DATE_NAMES if n in lower), None)
-    if not chosen:
-        guess = suggest_date_column(table_name, [{"name": n, "dtype": t} for n, t in columns])
-        chosen = guess.get("recommended_column") or (candidates[0] if candidates else None)
-    has_end = any(n.lower() == "__end_at" for n, _ in columns)
-    row_filter = "__END_AT IS NULL" if has_end and chosen and chosen.lower() != "__start_at" else ""
-    return chosen, row_filter
-
-
-def default_aggregation(column: str) -> str:
-    return "AVG" if _RATIO_NAME.search(str(column or "")) else "SUM"
-
-
 def _is_metric_column(name: str, dtype: str) -> bool:
     low = str(name).lower()
     if _base_type(dtype) not in _NUMERIC_TYPES or low in _METADATA_COLUMNS:
@@ -341,25 +297,24 @@ def _is_metric_column(name: str, dtype: str) -> bool:
 
 def metric_candidates(from_columns: list, to_columns: list) -> tuple:
     """
-    Numeric columns that exist in BOTH layers (matched by name, any case), as
-    ([{source_column, target_column, dtype}], [target-only column names]).
-    Target-only columns cannot be compared with a total from the source, so they are not offered.
+    Numeric columns that exist, with the same name, in BOTH layers: ([{column, dtype}], [target-only names]).
+    The aggregate is the total of one column in each layer, so a column that exists in only one of them has
+    nothing to be compared with and is not offered.
     """
-    source = {n.lower(): (n, t) for n, t in from_columns if _is_metric_column(n, t)}
+    source = {n for n, t in from_columns if _is_metric_column(n, t)}
     both, target_only = [], []
     for name, dtype in to_columns:
         if not _is_metric_column(name, dtype):
             continue
-        hit = source.get(name.lower())
-        if hit:
-            both.append({"source_column": hit[0], "target_column": name, "dtype": _base_type(dtype)})
+        if name in source:
+            both.append({"column": name, "dtype": _base_type(dtype)})
         else:
             target_only.append(name)
     return both, target_only
 
 
-def _metric_index(trans_key: str, source_column: str, target_column: str) -> str:
-    return f"{trans_key}||{source_column}||{target_column}"
+def _metric_index(trans_key: str, column: str) -> str:
+    return f"{trans_key}||{column}"
 
 
 def _seed_options(val):
@@ -371,34 +326,193 @@ def _seed_options(val):
     return []
 
 
+# ── A source table that already has a layer configuration ─────────────────────
+
+def _val(row: dict, key: str, default=None):
+    """A value from a row dict; None and NaN count as missing."""
+    v = row.get(key)
+    return default if v is None or (isinstance(v, float) and v != v) else v
+
+
+def _canon_layer_name(name) -> str:
+    n = str(name or "").strip().upper()
+    return "BRONZE" if n == "RAW" else n
+
+
+def build_existing_state(layer_rows: list, check_rows: list, metric_rows: list):
+    """
+    The wizard state (source meta, layers, checks) rebuilt from the saved rows of ONE source table, plus a
+    small summary for the "already configured" box. None when the source has no layer rows.
+    Where something was saved more than once, the newest row wins.
+    """
+    def newest(rows, *stamps):
+        return sorted(rows, key=lambda r: next((str(r[s]) for s in stamps if _val(r, s)), ""), reverse=True)
+
+    by_layer = {}
+    for r in newest(layer_rows, "registered_timestamp"):
+        by_layer.setdefault(_canon_layer_name(r.get("layer_name")), r)
+    if not by_layer:
+        return None
+    first = by_layer.get("BRONZE") or next(iter(by_layer.values()))
+    source_fqn = first.get("source_fully_qualified_name")
+
+    layers = []
+    for name in LAYER_NAMES:
+        r = by_layer.get(name)
+        if name == "BRONZE" or r is None:
+            continue
+        survival = _val(r, "expected_survival_rate")
+        layers.append({
+            "layer_name": name, "catalog": _val(r, "layer_catalog", ""), "schema": _val(r, "layer_schema", ""),
+            "table": _val(r, "layer_table", ""), "fqn": _val(r, "layer_fully_qualified_name", ""),
+            "survival_rate": round(float(survival) * 100, 2) if survival is not None else 92,
+            "latency": int(_val(r, "expected_latency_minutes", 120) or 0),
+        })
+
+    def transition(r):
+        return f"{_canon_layer_name(r.get('from_layer'))}_{_canon_layer_name(r.get('to_layer'))}"
+
+    saved_checks = {}
+    for r in newest(check_rows, "created_timestamp"):
+        saved_checks.setdefault(transition(r), {}).setdefault(str(r.get("check_type") or "").upper(), r)
+    saved_metrics, seen = {}, set()
+    for r in newest(metric_rows, "updated_timestamp", "created_timestamp"):
+        if str(r.get("check_type") or "").upper() != "AGGREGATE":
+            continue
+        column = _val(r, "source_column") or _val(r, "metric_name")
+        key = (transition(r), str(column).lower())
+        if not column or key in seen:
+            continue
+        seen.add(key)
+        saved_metrics.setdefault(transition(r), []).append({
+            "column": column, "enabled": True,
+            "warn": float(_val(r, "warning_threshold", 0) or 0), "crit": float(_val(r, "critical_threshold", 0) or 0),
+        })
+
+    checks, enabled_checks, metric_count = {}, 0, 0
+    previous = "BRONZE"
+    for lyr in layers:
+        key = f"{previous}_{lyr['layer_name']}"
+        checks[key] = {}
+        for chk in CHECK_TYPES:
+            row = saved_checks.get(key, {}).get(chk["id"])
+            entry = {"enabled": row is not None,
+                     "warn": float(_val(row, "default_warning_threshold", chk["warn"])) if row else chk["warn"],
+                     "crit": float(_val(row, "default_critical_threshold", chk["crit"])) if row else chk["crit"]}
+            if chk["id"] == "AGGREGATE":
+                entry["metrics"] = saved_metrics.get(key, [])
+                entry["columns"] = [m["column"] for m in entry["metrics"]]
+                metric_count += len(entry["metrics"]) if row else 0
+            enabled_checks += 1 if row else 0
+            checks[key][chk["id"]] = entry
+        previous = lyr["layer_name"]
+
+    summary = {
+        "source_fqn": source_fqn,
+        "chain": " → ".join(["BRONZE"] + [l["layer_name"] for l in layers]),
+        "tables": [f"{l['layer_name']}: {l['fqn']}" for l in layers],
+        "checks": enabled_checks, "metrics": metric_count,
+        "registered_by": _val(first, "registered_by", "—"),
+        "registered": str(_val(first, "registered_timestamp", "—"))[:19],
+    }
+    return {"source_meta": {"source_fqn": source_fqn}, "layers": layers, "checks": checks, "summary": summary}
+
+
+def load_existing_config(source_fqn: str):
+    """The saved layer configuration of a source table as wizard state, or None when it has none."""
+    if not source_fqn:
+        return None
+    params = {"fqn": source_fqn}
+    where = "WHERE source_fully_qualified_name = :fqn AND is_active = true"
+    layer_df = execute_query(f"SELECT * FROM {PREFIX}uc2_layer_registry_b {where}", params)
+    if layer_df is None or layer_df.empty:
+        return None
+    check_df = execute_query(f"SELECT * FROM {PREFIX}uc2_layer_check_config_b {where}", params)
+    metric_df = execute_query(f"SELECT * FROM {PREFIX}uc2_reconciliation_metric_config_b {where}", params)
+    rows = lambda df: [] if df is None or df.empty else df.to_dict("records")
+    return build_existing_state(rows(layer_df), rows(check_df), rows(metric_df))
+
+
+def has_active_config(source_fqn: str) -> bool:
+    """True when the source table already has an active layer configuration. Raises when it cannot be checked."""
+    if not source_fqn:
+        return False
+    df = execute_query(
+        f"SELECT 1 FROM {PREFIX}uc2_layer_registry_b "
+        f"WHERE source_fully_qualified_name = :fqn AND is_active = true LIMIT 1", {"fqn": source_fqn})
+    return df is not None and not df.empty
+
+
+def is_modifying(mode, source_fqn) -> bool:
+    return bool((mode or {}).get("modify")) and (mode or {}).get("source") == source_fqn
+
+
+def existing_box(summary: dict) -> html.Div:
+    """Shown when the chosen source table is already configured: what exists, and how to change it."""
+    def line(label, value):
+        return dbc.Row([
+            dbc.Col(html.Small(label, style={**MUTED_STYLE, "fontWeight": "600"}), md=3),
+            dbc.Col(html.Small(value, style={"color": TEXT_PRIMARY, "wordBreak": "break-all"}), md=9),
+        ], className="mb-1")
+
+    return html.Div([
+        dbc.Alert([
+            html.H6("⚠️ Layers Already Configured", className="mb-1"),
+            html.Div("This table already has a layer reconciliation configuration, so it cannot be registered again. "
+                     "Modify the existing one, or pick a different table.", style={"fontSize": "13px"}),
+        ], color="warning", className="mb-2"),
+        html.Div([
+            line("Chain", summary.get("chain", "—")),
+            *[line("Layer", t) for t in summary.get("tables", [])],
+            line("Checks switched on", str(summary.get("checks", 0))),
+            line("Columns reconciled", str(summary.get("metrics", 0))),
+            line("Registered by", f"{summary.get('registered_by', '—')} on {summary.get('registered', '—')}"),
+        ], style={"padding": "12px", "marginBottom": "12px", "border": f"1px solid {BORDER_COLOR}",
+                  "borderRadius": "8px", "backgroundColor": CARD_BG}),
+        dbc.Button("✏️ Modify Configuration", id="lo-modify-btn", color="primary", style={"fontWeight": "600"}),
+    ], style={"marginTop": "12px"})
+
+
+def modify_banner(summary: dict = None) -> html.Div:
+    note = f" (registered by {summary.get('registered_by', '—')} on {summary.get('registered', '—')})" if summary else ""
+    return dbc.Alert(
+        [html.Strong("Editing the existing configuration" + note + ". "),
+         "The table cannot be changed. Saving replaces the current layers, checks and columns; "
+         "the previous ones are switched off."],
+        color="info", className="mt-3 mb-0")
+
+
 # ── Step 1 — Source Table & Layer Chain ───────────────────────────────────────
 
-INPUT_STYLE = {"backgroundColor": "#2C2E33", "color": TEXT_PRIMARY,
-               "border": f"1px solid {BORDER_COLOR}", "fontSize": "13px"}
-
-
-def build_step1(prefill: dict = None, layers: list = None) -> html.Div:
+def build_step1(prefill: dict = None, layers: list = None, mode: dict = None) -> html.Div:
     p = prefill or {}
     layers = layers or []
+    modifying = is_modifying(mode, p.get("source_fqn"))
 
+    # Build layer rows
+    layer_rows = []
     if not layers:
         layers = [{"layer_name": "SILVER", "catalog": "", "schema": "",
-                   "table": "", "survival_rate": 92, "date_column": "", "row_filter": ""}]
-    layer_rows = [_build_layer_row(idx, lyr) for idx, lyr in enumerate(layers)]
+                   "table": "", "survival_rate": 92, "latency": 120}]
+
+    for idx, lyr in enumerate(layers):
+        layer_rows.append(_build_layer_row(idx, lyr))
 
     return html.Div([
         html.Div([
             html.H4("Step 1 — Source Table & Layer Chain",
-                    style={"color": TEXT_HEADING, "fontWeight": "700", "marginBottom": "4px"}),
-            html.P("Select the source table (already onboarded) and define the downstream layers. "
-                   "Each layer needs the column that tells which day a row belongs to.",
+                    style={"color": TEXT_HEADING, "fontWeight": "700",
+                           "marginBottom": "4px"}),
+            html.P("Select the source table (already onboarded) and "
+                   "define downstream layers.",
                    style=MUTED_STYLE),
         ], style={"marginBottom": "24px"}),
 
         # Source table selection
         html.Div([
-            html.H6("📋 Source Table (first layer)",
-                    style={"color": TEXT_HEADING, "fontWeight": "700", "marginBottom": "16px"}),
+            html.H6("📋 Source Table",
+                    style={"color": TEXT_HEADING, "fontWeight": "700",
+                           "marginBottom": "16px"}),
             dbc.Row([
                 dbc.Col([
                     html.Label("Registered Table", style=LABEL_STYLE),
@@ -408,30 +522,17 @@ def build_step1(prefill: dict = None, layers: list = None) -> html.Div:
                         placeholder="Loading registered tables…",
                         value=p.get("source_fqn"),
                         clearable=False,
+                        disabled=modifying,
                         className="ob-dropdown",
                     ),
-                    html.Small("Only tables onboarded via Validation Agent are available.", style=MUTED_STYLE),
+                    html.Small(
+                        "Only tables onboarded via Validation Agent are available. "
+                        "Tables that are already configured are marked ✓.",
+                        style=MUTED_STYLE,
+                    ),
+                    html.Div(id="lo-existing-box", children=modify_banner() if modifying else []),
                 ], md=12),
             ], className="mb-3"),
-            dbc.Row([
-                dbc.Col([
-                    html.Label("Business date column", style=LABEL_STYLE),
-                    dcc.Dropdown(
-                        id="lo-source-datecol",
-                        options=_seed_options(p.get("date_column")),
-                        value=p.get("date_column") or None,
-                        placeholder="Pick the table first…",
-                        className="ob-dropdown",
-                    ),
-                    html.Small("The day a row belongs to (not the day it arrived).", style=MUTED_STYLE),
-                ], md=6),
-                dbc.Col([
-                    html.Label("Row filter (optional)", style=LABEL_STYLE),
-                    dbc.Input(id="lo-source-filter", type="text", value=p.get("row_filter") or "",
-                              placeholder="__END_AT IS NULL", style=INPUT_STYLE),
-                    html.Small("Which rows count, for example only current versions.", style=MUTED_STYLE),
-                ], md=6),
-            ], className="g-3"),
         ], style=CARD_STYLE),
 
         html.Hr(style={"borderColor": BORDER_COLOR, "margin": "24px 0"}),
@@ -441,8 +542,11 @@ def build_step1(prefill: dict = None, layers: list = None) -> html.Div:
             html.Div([
                 html.H6("🔗 Downstream Layers",
                         style={"color": TEXT_HEADING, "fontWeight": "700"}),
-                dbc.Button("+ Add Layer", id="lo-add-layer-btn", color="info", size="sm",
-                           outline=True, style={"fontSize": "12px"}),
+                dbc.Button(
+                    "+ Add Layer", id="lo-add-layer-btn",
+                    color="info", size="sm", outline=True,
+                    style={"fontSize": "12px"},
+                ),
             ], style={"display": "flex", "justifyContent": "space-between",
                       "alignItems": "center", "marginBottom": "16px"}),
 
@@ -453,13 +557,16 @@ def build_step1(prefill: dict = None, layers: list = None) -> html.Div:
     ])
 
 
+INPUT_STYLE = {"backgroundColor": "#2C2E33", "color": TEXT_PRIMARY,
+               "border": f"1px solid {BORDER_COLOR}", "fontSize": "13px"}
+
+
 def _build_layer_row(idx, lyr=None):
-    """One card per downstream layer: where it is (row 1) and how to pick one day of it (row 2)."""
+    """One card per downstream layer: where it is (row 1), its survival and latency (row 2)."""
     lyr = lyr or {}
     cat_val = lyr.get("catalog", "") or None
     sch_val = lyr.get("schema", "") or None
     tbl_val = lyr.get("table", "") or None
-    date_val = lyr.get("date_column", "") or None
     fqn = ".".join(x for x in (cat_val, sch_val, tbl_val) if x)
     return html.Div([
         dbc.Row([
@@ -468,14 +575,18 @@ def _build_layer_row(idx, lyr=None):
                 dcc.Dropdown(
                     id={"type": "lo-layer-name", "index": idx},
                     options=[{"label": n, "value": n} for n in LAYER_NAMES],
-                    value=lyr.get("layer_name", "SILVER"), clearable=False, className="ob-dropdown",
+                    value=lyr.get("layer_name", "SILVER"),
+                    clearable=False,
+                    className="ob-dropdown",
                 ),
             ], md=2),
             dbc.Col([
-                html.Label("Catalog", style=LABEL_STYLE),
+                html.Label("Target Catalog", style=LABEL_STYLE),
                 dcc.Dropdown(
                     id={"type": "lo-layer-catalog", "index": idx},
-                    options=_seed_options(cat_val), placeholder="Catalog…", value=cat_val,
+                    options=_seed_options(cat_val),
+                    placeholder="Catalog…",
+                    value=cat_val,
                     className="ob-dropdown",
                 ),
             ], md=3),
@@ -483,7 +594,9 @@ def _build_layer_row(idx, lyr=None):
                 html.Label("Schema", style=LABEL_STYLE),
                 dcc.Dropdown(
                     id={"type": "lo-layer-schema", "index": idx},
-                    options=_seed_options(sch_val), placeholder="Schema…", value=sch_val,
+                    options=_seed_options(sch_val),
+                    placeholder="Schema…",
+                    value=sch_val,
                     className="ob-dropdown",
                 ),
             ], md=3),
@@ -491,38 +604,44 @@ def _build_layer_row(idx, lyr=None):
                 html.Label("Table", style=LABEL_STYLE),
                 dcc.Dropdown(
                     id={"type": "lo-layer-table", "index": idx},
-                    options=_seed_options(tbl_val), placeholder="Table…", value=tbl_val,
+                    options=_seed_options(tbl_val),
+                    placeholder="Table…",
+                    value=tbl_val,
                     className="ob-dropdown",
                 ),
             ], md=4),
         ], className="mb-2 g-2"),
         dbc.Row([
             dbc.Col([
-                html.Label("Business date column", style=LABEL_STYLE),
-                dcc.Dropdown(
-                    id={"type": "lo-layer-datecol", "index": idx},
-                    options=_seed_options(date_val), placeholder="Pick the table first…", value=date_val,
-                    className="ob-dropdown",
+                html.Label("Survival %", style=LABEL_STYLE),
+                dbc.Input(
+                    id={"type": "lo-layer-survival", "index": idx},
+                    type="number", min=0, max=100,
+                    value=lyr.get("survival_rate", 92),
+                    style=INPUT_STYLE,
                 ),
-            ], md=4),
+            ], md=2),
             dbc.Col([
-                html.Label("Row filter (optional)", style=LABEL_STYLE),
-                dbc.Input(id={"type": "lo-layer-filter", "index": idx}, type="text",
-                          value=lyr.get("row_filter", "") or "", placeholder="__END_AT IS NULL",
-                          style=INPUT_STYLE),
-            ], md=4),
-            dbc.Col([
-                html.Label("Expected survival %", style=LABEL_STYLE),
-                dbc.Input(id={"type": "lo-layer-survival", "index": idx}, type="number", min=0, max=100,
-                          value=lyr.get("survival_rate", 92), style=INPUT_STYLE),
+                html.Label("Latency (min)", style=LABEL_STYLE),
+                dbc.Input(
+                    id={"type": "lo-layer-latency", "index": idx},
+                    type="number", min=0,
+                    value=lyr.get("latency", 120),
+                    style=INPUT_STYLE,
+                ),
             ], md=2),
             dbc.Col([
                 html.Label(" ", style=LABEL_STYLE),
-                dbc.Button("✕ Remove", id={"type": "lo-remove-layer", "index": idx},
-                           color="danger", size="sm", outline=True, style={"width": "100%"}),
+                dbc.Button(
+                    "✕ Remove", id={"type": "lo-remove-layer", "index": idx},
+                    color="danger", size="sm", outline=True,
+                    style={"width": "100%"},
+                ),
             ], md=2),
-        ], className="mb-1 align-items-end g-2"),
-        html.Small(fqn or "Choose catalog, schema and table", style={**MUTED_STYLE, "wordBreak": "break-all"}),
+            dbc.Col(html.Small(fqn or "Choose catalog, schema and table",
+                               style={**MUTED_STYLE, "wordBreak": "break-all"}),
+                    md=6, className="d-flex align-items-end"),
+        ], className="mb-1 g-2 align-items-end"),
     ], style={"padding": "16px", "marginBottom": "12px", "border": f"1px solid {BORDER_COLOR}",
               "borderRadius": "8px", "backgroundColor": CARD_BG})
 
@@ -535,39 +654,28 @@ _HEAD = {**_CELL, "color": TEXT_MUTED, "fontSize": "11px", "fontWeight": "700", 
 
 
 def _metric_table(trans_key, candidates, pre_metrics, default_warn, default_crit):
-    """One row per column that exists in both layers: switch, aggregation, comparison, warn, crit."""
-    pre = {(m.get("source_column", "").lower(), m.get("target_column", "").lower()): m for m in pre_metrics or []}
+    """One row per column that exists in both layers: a switch and the column's own warn and crit."""
+    pre = {m.get("column"): m for m in pre_metrics or []}
     rows = []
     for c in candidates:
-        key = (c["source_column"].lower(), c["target_column"].lower())
-        saved = pre.get(key)
-        idx = _metric_index(trans_key, c["source_column"], c["target_column"])
-        agg = (saved or {}).get("aggregation") or default_aggregation(c["source_column"])
-        enabled = bool(saved.get("enabled", True)) if saved is not None else (not pre_metrics and agg == "SUM")
-        label = c["source_column"] if c["source_column"] == c["target_column"] \
-            else f"{c['source_column']} → {c['target_column']}"
+        saved = pre.get(c["column"])
+        idx = _metric_index(trans_key, c["column"])
+        enabled = bool(saved.get("enabled", True)) if saved is not None else (
+            not pre_metrics and not _RATIO_NAME.search(c["column"]))
         rows.append(html.Tr([
             html.Td([
-                dbc.Switch(id={"type": "lo-metric-enabled", "index": idx}, value=enabled, label=label,
+                dbc.Switch(id={"type": "lo-metric-enabled", "index": idx}, value=enabled, label=c["column"],
                            style={"color": TEXT_PRIMARY, "fontSize": "13px"}),
                 html.Small(c["dtype"], style=MUTED_STYLE),
-            ], style={**_CELL, "minWidth": "220px"}),
-            html.Td(dcc.Dropdown(id={"type": "lo-metric-agg", "index": idx}, value=agg, clearable=False,
-                                 options=[{"label": a, "value": a} for a in AGGREGATIONS],
-                                 className="ob-dropdown"), style={**_CELL, "minWidth": "150px"}),
-            html.Td(dcc.Dropdown(id={"type": "lo-metric-cmp", "index": idx}, clearable=False,
-                                 value=(saved or {}).get("comparison") or "PERCENT",
-                                 options=[{"label": a, "value": a} for a in COMPARISONS],
-                                 className="ob-dropdown"), style={**_CELL, "minWidth": "130px"}),
+            ], style={**_CELL, "minWidth": "240px"}),
             html.Td(dbc.Input(id={"type": "lo-metric-warn", "index": idx}, type="number", min=0,
-                              value=(saved or {}).get("warn", default_warn), style=INPUT_STYLE),
-                    style={**_CELL, "width": "90px"}),
+                              value=(saved or {}).get("warn", default_warn), disabled=not enabled,
+                              style=INPUT_STYLE), style={**_CELL, "width": "110px"}),
             html.Td(dbc.Input(id={"type": "lo-metric-crit", "index": idx}, type="number", min=0,
-                              value=(saved or {}).get("crit", default_crit), style=INPUT_STYLE),
-                    style={**_CELL, "width": "90px"}),
+                              value=(saved or {}).get("crit", default_crit), disabled=not enabled,
+                              style=INPUT_STYLE), style={**_CELL, "width": "110px"}),
         ]))
-    head = html.Tr([html.Th(t, style=_HEAD) for t in
-                    ("Column", "Aggregation", "Compare as", "Warn", "Crit")])
+    head = html.Tr([html.Th(t, style=_HEAD) for t in ("Column", "Warn", "Crit")])
     return html.Div(html.Table([html.Thead(head), html.Tbody(rows)],
                                style={"width": "100%", "borderCollapse": "collapse"}),
                     style={"overflowX": "auto", "maxHeight": "420px", "overflowY": "auto"})
@@ -604,65 +712,83 @@ def build_step2(layers: list, checks_prefill: dict = None, source_fqn: str = "")
             enabled = chk_pre.get("enabled", chk["default_on"])
             warn    = chk_pre.get("warn", chk["warn"])
             crit    = chk_pre.get("crit", chk["crit"])
-            no_thresholds = chk["id"] == "FRESHNESS"      # presence only: nothing is compared to a threshold
+            is_aggregate = chk["id"] == "AGGREGATE"
 
             check_rows.append(
                 dbc.Row([
                     dbc.Col([
-                        dbc.Switch(id={"type": "lo-check-enabled", "index": f"{trans_key}__{chk['id']}"},
-                                   value=enabled, label=chk["label"], style={"color": TEXT_PRIMARY}),
+                        dbc.Switch(
+                            id={"type": "lo-check-enabled",
+                                "index": f"{trans_key}__{chk['id']}"},
+                            value=enabled,
+                            label=chk["label"],
+                            style={"color": TEXT_PRIMARY},
+                        ),
                         html.Small(chk["description"], style=MUTED_STYLE),
                     ], md=6),
                     dbc.Col([
-                        html.Label("Warn" if chk["id"] != "AGGREGATE" else "Default warn",
+                        html.Label("Default warn" if is_aggregate else "Warn",
                                    style={**LABEL_STYLE, "fontSize": "11px"}),
-                        dbc.Input(id={"type": "lo-check-warn", "index": f"{trans_key}__{chk['id']}"},
-                                  type="number", min=0, value=None if no_thresholds else warn,
-                                  placeholder="—" if no_thresholds else None,
-                                  disabled=(not enabled) or no_thresholds, style=INPUT_STYLE),
+                        dbc.Input(
+                            id={"type": "lo-check-warn",
+                                "index": f"{trans_key}__{chk['id']}"},
+                            type="number", min=0, value=warn,
+                            disabled=not enabled, style=INPUT_STYLE,
+                        ),
                     ], md=2),
                     dbc.Col([
-                        html.Label("Crit" if chk["id"] != "AGGREGATE" else "Default crit",
+                        html.Label("Default crit" if is_aggregate else "Crit",
                                    style={**LABEL_STYLE, "fontSize": "11px"}),
-                        dbc.Input(id={"type": "lo-check-crit", "index": f"{trans_key}__{chk['id']}"},
-                                  type="number", min=0, value=None if no_thresholds else crit,
-                                  placeholder="—" if no_thresholds else None,
-                                  disabled=(not enabled) or no_thresholds, style=INPUT_STYLE),
+                        dbc.Input(
+                            id={"type": "lo-check-crit",
+                                "index": f"{trans_key}__{chk['id']}"},
+                            type="number", min=0, value=crit,
+                            disabled=not enabled, style=INPUT_STYLE,
+                        ),
                     ], md=2),
                     dbc.Col([
                         html.Label("Unit", style={**LABEL_STYLE, "fontSize": "11px"}),
-                        html.Div(dbc.Badge("—" if no_thresholds else chk["unit"], color="secondary",
-                                           style={"fontSize": "11px"}), style={"paddingTop": "8px"}),
+                        html.Div(
+                            dbc.Badge(chk["unit"], color="secondary",
+                                      style={"fontSize": "11px"}),
+                            style={"paddingTop": "8px"},
+                        ),
                     ], md=2),
                 ], className="mb-3 align-items-end")
             )
 
-            # AGGREGATE: one row per column present in BOTH layers
-            if chk["id"] == "AGGREGATE":
+            # AGGREGATE: switched on, the columns are listed and each gets its own warn and crit
+            if is_aggregate:
                 both, target_only = metric_candidates(columns_of(from_fqn), columns_of(to_fqn))
                 if both:
-                    check_rows.append(html.Div([
+                    body = [
                         html.Label("Columns to reconcile", style={**LABEL_STYLE, "fontSize": "11px"}),
-                        _metric_table(trans_key, both, chk_pre.get("metrics"), chk["warn"] if warn is None else warn,
-                                      chk["crit"] if crit is None else crit),
+                        _metric_table(trans_key, both, chk_pre.get("metrics"),
+                                      chk["warn"] if warn is None else warn, chk["crit"] if crit is None else crit),
                         html.Small(
                             f"{len(both)} numeric column(s) exist in both {from_fqn.split('.')[-1]} and "
-                            f"{to_fqn.split('.')[-1]}. AVG is the default for ratios and rates (a SUM of a ratio means nothing)."
+                            f"{to_fqn.split('.')[-1]}. Each switched-on column is compared as a total across the layers "
+                            f"and gets its own warn and crit; the defaults above fill them in."
                             + (f" Only in the target, so not offered: {', '.join(target_only)}." if target_only else ""),
                             style=MUTED_STYLE),
-                    ], className="mb-3"))
+                    ]
                 else:
-                    check_rows.append(html.Div(
-                        "No numeric column exists in both layers, so there is nothing to reconcile by total.",
-                        style={**MUTED_STYLE, "marginBottom": "12px"}))
+                    body = [html.Div("No numeric column exists in both layers, so there is nothing to reconcile "
+                                     "by total.", style={**MUTED_STYLE, "marginBottom": "12px"})]
+                check_rows.append(html.Div(body, id={"type": "lo-agg-box", "index": trans_key}, className="mb-3",
+                                           style={"display": "block" if enabled else "none"}))
 
+        target_fqn = lyr.get("fqn", "?")
         transition_cards.append(
             html.Div([
                 html.Div([
-                    dbc.Badge(from_layer, color="secondary", className="me-2", style={"fontSize": "12px"}),
-                    html.Span("→ ", style={"color": TEXT_MUTED, "fontSize": "16px"}),
-                    dbc.Badge(to_layer, color="info", className="ms-2", style={"fontSize": "12px"}),
-                    html.Small(f"  ({to_fqn or '?'})",
+                    dbc.Badge(from_layer, color="secondary",
+                              className="me-2", style={"fontSize": "12px"}),
+                    html.Span("→ ", style={"color": TEXT_MUTED,
+                                           "fontSize": "16px"}),
+                    dbc.Badge(to_layer, color="info",
+                              className="ms-2", style={"fontSize": "12px"}),
+                    html.Small(f"  ({target_fqn})",
                                style={**MUTED_STYLE, "marginLeft": "12px", "wordBreak": "break-all"}),
                 ], style={"marginBottom": "16px"}),
                 *check_rows,
@@ -672,8 +798,12 @@ def build_step2(layers: list, checks_prefill: dict = None, source_fqn: str = "")
     return html.Div([
         html.Div([
             html.H4("Step 2 — Reconciliation Checks",
-                    style={"color": TEXT_HEADING, "fontWeight": "700", "marginBottom": "4px"}),
-            html.P(f"{len(layers)} layer transition(s) to configure.", style=MUTED_STYLE),
+                    style={"color": TEXT_HEADING, "fontWeight": "700",
+                           "marginBottom": "4px"}),
+            html.P(
+                f"{len(layers)} layer transition(s) to configure.",
+                style=MUTED_STYLE,
+            ),
         ], style={"marginBottom": "24px"}),
         *transition_cards,
         _nav_buttons(step=2, show_back=True),
@@ -682,102 +812,153 @@ def build_step2(layers: list, checks_prefill: dict = None, source_fqn: str = "")
 
 # ── Step 3 — Review & Confirm ─────────────────────────────────────────────────
 
-def build_step3(source_meta: dict, layers: list, checks: dict) -> html.Div:
+def build_step3(source_meta: dict, layers: list, checks: dict, mode: dict = None) -> html.Div:
     source_fqn = source_meta.get("source_fqn", "—")
+    modifying = is_modifying(mode, source_meta.get("source_fqn"))
 
     def srow(label, value, color=TEXT_PRIMARY):
         return dbc.Row([
-            dbc.Col(html.Small(label, style={**MUTED_STYLE, "fontWeight": "600"}), md=4),
-            dbc.Col(html.Span(value, style={"color": color, "fontWeight": "600", "fontSize": "14px",
-                                            "wordBreak": "break-all"}), md=8),
+            dbc.Col(html.Small(label,
+                               style={**MUTED_STYLE, "fontWeight": "600"}),
+                    md=4),
+            dbc.Col(html.Span(value,
+                              style={"color": color, "fontWeight": "600",
+                                     "fontSize": "14px"}), md=8),
         ], className="mb-2")
 
-    def cell(text, color=TEXT_PRIMARY, bold=False):
-        return html.Td(str(text), style={**_CELL, "color": color, "fontSize": "13px",
-                                         "fontWeight": "600" if bold else "400"})
-
+    # Layer summary rows
     layer_rows = []
     for idx, lyr in enumerate(layers):
-        from_layer = "BRONZE" if idx == 0 else layers[idx - 1].get("layer_name", "?")
+        from_layer = "BRONZE" if idx == 0 else layers[idx-1].get("layer_name", "?")
         to_layer   = lyr.get("layer_name", "?")
         trans_key  = f"{from_layer}_{to_layer}"
         trans_chks = checks.get(trans_key, {})
-        from_scope = source_meta if idx == 0 else layers[idx - 1]
+        enabled_chks = [k for k, v in trans_chks.items()
+                        if v.get("enabled", False)]
 
-        simple = []                                   # row count and data presence
-        for chk in CHECK_TYPES:
-            if chk["id"] == "AGGREGATE" or not trans_chks.get(chk["id"], {}).get("enabled", False):
+        # Check data rows (the aggregate check is followed by one row per column with its own thresholds)
+        check_rows = []
+        for k, v in trans_chks.items():
+            if not v.get("enabled", False):
                 continue
-            v = trans_chks[chk["id"]]
-            simple.append(html.Tr([
-                cell(chk["label"], bold=True),
-                cell("—" if chk["id"] == "FRESHNESS" else v.get("warn", "—"), "#ffa500", True),
-                cell("—" if chk["id"] == "FRESHNESS" else v.get("crit", "—"), "#ff6b6b", True),
-            ]))
+            check_rows.append(
+                dbc.Row([
+                    dbc.Col(html.Small(
+                        k if k != "AGGREGATE" else "AGGREGATE (default)",
+                        style={"color": TEXT_PRIMARY, "fontWeight": "600"}), md=5),
+                    dbc.Col(html.Small(
+                        f"{v.get('warn', '—')}",
+                        style={"color": "#ffa500", "fontWeight": "600"}), md=3),
+                    dbc.Col(html.Small(
+                        f"{v.get('crit', '—')}",
+                        style={"color": "#ff6b6b", "fontWeight": "600"}), md=3),
+                ], className="mb-1")
+            )
+            if k == "AGGREGATE":
+                for m in v.get("metrics", []):
+                    if not m.get("enabled", True):
+                        continue
+                    check_rows.append(
+                        dbc.Row([
+                            dbc.Col(html.Small(f"   ↳ {m['column']}",
+                                               style={"color": TEXT_PRIMARY}), md=5),
+                            dbc.Col(html.Small(f"{m.get('warn', '—')}",
+                                               style={"color": "#ffa500", "fontWeight": "600"}), md=3),
+                            dbc.Col(html.Small(f"{m.get('crit', '—')}",
+                                               style={"color": "#ff6b6b", "fontWeight": "600"}), md=3),
+                        ], className="mb-1")
+                    )
 
-        metric_rows = []
-        agg = trans_chks.get("AGGREGATE", {})
-        if agg.get("enabled"):
-            for m in agg.get("metrics", []):
-                if not m.get("enabled", True):
-                    continue
-                same = m["source_column"] == m["target_column"]
-                metric_rows.append(html.Tr([
-                    cell(m["source_column"] if same else f"{m['source_column']} → {m['target_column']}", bold=True),
-                    cell(m.get("aggregation", "SUM")), cell(m.get("comparison", "PERCENT")),
-                    cell(m.get("warn", "—"), "#ffa500", True), cell(m.get("crit", "—"), "#ff6b6b", True),
-                ]))
+        # Per-section mini header
+        section_header = dbc.Row([
+            dbc.Col(html.Small("Check",
+                style={**MUTED_STYLE, "fontWeight": "700"}), md=5),
+            dbc.Col(html.Small("Warn",
+                style={**MUTED_STYLE, "fontWeight": "700",
+                       "color": "#ffa500"}), md=3),
+            dbc.Col(html.Small("Crit",
+                style={**MUTED_STYLE, "fontWeight": "700",
+                       "color": "#ff6b6b"}), md=3),
+        ], style={"borderBottom": f"1px solid {BORDER_COLOR}",
+                  "paddingBottom": "4px", "marginBottom": "6px"})
 
-        def head(*names):
-            return html.Thead(html.Tr([html.Th(n, style=_HEAD) for n in names]))
-
-        layer_rows.append(html.Div([
+        layer_rows.append(
             html.Div([
-                dbc.Badge(from_layer, color="secondary", className="me-1"),
-                html.Span(" → ", style={"color": TEXT_MUTED}),
-                dbc.Badge(to_layer, color="info", className="ms-1"),
-                html.Small(f"  {lyr.get('fqn', '?')}", style={**MUTED_STYLE, "marginLeft": "8px", "wordBreak": "break-all"}),
-            ], style={"marginBottom": "10px"}),
-            srow("Source day / filter", f"{from_scope.get('date_column') or '—'}  |  {from_scope.get('row_filter') or 'no filter'}"),
-            srow("Target day / filter", f"{lyr.get('date_column') or '—'}  |  {lyr.get('row_filter') or 'no filter'}"),
-            srow("Expected survival", f"{lyr.get('survival_rate', '—')}%"),
-            html.Div(html.Table([head("Check", "Warn", "Crit"), html.Tbody(simple)],
-                                style={"width": "100%", "borderCollapse": "collapse"}),
-                     style={"overflowX": "auto"}) if simple else html.Div(),
-            html.Div([
-                html.Label(f"Columns reconciled ({len(metric_rows)})",
-                           style={**LABEL_STYLE, "fontSize": "11px", "marginTop": "10px"}),
-                html.Div(html.Table([head("Column", "Aggregation", "Compare as", "Warn", "Crit"),
-                                     html.Tbody(metric_rows)],
-                                    style={"width": "100%", "borderCollapse": "collapse"}),
-                         style={"overflowX": "auto"}),
-            ]) if metric_rows else html.Div(),
-        ], style={"padding": "12px", "marginBottom": "8px", "borderBottom": f"1px solid {BORDER_COLOR}"}))
+                # Transition badge row
+                html.Div([
+                    dbc.Badge(from_layer, color="secondary",
+                              className="me-1"),
+                    html.Span(" → ", style={"color": TEXT_MUTED}),
+                    dbc.Badge(to_layer, color="info", className="ms-1"),
+                    html.Small(
+                        f"  {lyr.get('fqn', '?')}",
+                        style={**MUTED_STYLE, "marginLeft": "8px"},
+                    ),
+                ], style={"marginBottom": "10px"}),
+                # Stats row
+                dbc.Row([
+                    dbc.Col(html.Small(
+                        f"Survival: {lyr.get('survival_rate', '—')}%",
+                        style={**MUTED_STYLE, "fontWeight": "600"}), md=3),
+                    dbc.Col(html.Small(
+                        f"Latency: {lyr.get('latency', '—')} min",
+                        style={**MUTED_STYLE, "fontWeight": "600"}), md=3),
+                    dbc.Col(html.Small([
+                        "Checks: ",
+                        html.Span(
+                            f"{len(enabled_chks)}",
+                            style={"color": STEP_COMPLETE
+                                   if enabled_chks else TEXT_MUTED,
+                                   "fontWeight": "700"}),
+                    ], style={**MUTED_STYLE, "fontWeight": "600"}), md=3),
+                ], className="mb-3"),
+                # Section header + check rows
+                section_header,
+                *check_rows,
+            ], style={"padding": "12px", "marginBottom": "8px",
+                      "borderBottom": f"1px solid {BORDER_COLOR}"})
+        )
 
     return html.Div([
         html.Div([
             html.H4("Step 3 — Review & Confirm",
-                    style={"color": TEXT_HEADING, "fontWeight": "700", "marginBottom": "4px"}),
-            html.P("Review the configuration before registering.", style=MUTED_STYLE),
+                    style={"color": TEXT_HEADING, "fontWeight": "700",
+                           "marginBottom": "4px"}),
+            html.P("Review the configuration before registering.",
+                   style=MUTED_STYLE),
+            modify_banner() if modifying else html.Div(),
         ], style={"marginBottom": "24px"}),
 
+        # Source summary
         html.Div([
-            html.H6("📋 Source Table", style={"color": TEXT_HEADING, "fontWeight": "700", "marginBottom": "16px"}),
+            html.H6("📋 Source Table",
+                    style={"color": TEXT_HEADING, "fontWeight": "700",
+                           "marginBottom": "16px"}),
             srow("Source", source_fqn),
             srow("Layers", f"{len(layers)}"),
         ], style={**CARD_STYLE, "marginBottom": "16px"}),
 
+        # Layers + checks
         html.Div([
             html.H6("🔗 Layer Transitions & Checks",
-                    style={"color": TEXT_HEADING, "fontWeight": "700", "marginBottom": "16px"}),
+                    style={"color": TEXT_HEADING, "fontWeight": "700",
+                           "marginBottom": "16px"}),
             *layer_rows,
         ], style={**CARD_STYLE, "marginBottom": "24px"}),
 
+        # Buttons
         html.Div([
-            dbc.Button("← Back", id="lo-back-3-visible", color="light", outline=True,
-                       style={"color": TEXT_PRIMARY, "borderColor": BORDER_COLOR, "marginRight": "12px"}),
-            dbc.Button("🚀 Register Layers", id="lo-execute-btn-visible", color="primary", size="lg",
-                       style={"fontWeight": "700", "padding": "10px 32px"}),
+            dbc.Button(
+                "← Back", id="lo-back-3-visible",
+                color="light", outline=True,
+                style={"color": TEXT_PRIMARY, "borderColor": BORDER_COLOR,
+                       "marginRight": "12px"},
+            ),
+            dbc.Button(
+                "💾 Update Layers" if modifying else "🚀 Register Layers", id="lo-execute-btn-visible",
+                color="primary", size="lg",
+                style={"fontWeight": "700", "padding": "10px 32px"},
+            ),
         ]),
     ])
 
@@ -789,23 +970,22 @@ def build_step3(source_meta: dict, layers: list, checks: dict) -> html.Div:
 # ── Master renderer ───────────────────────────────────────────────────────────
 
 def _collect_layers_from_form(names, ids, catalogs, schemas, tables,
-                              survivals, date_cols, row_filters):
+                              survivals, latencies):
     """Gather current Step 1 form state into a layers list."""
-    def at(values, i, default=""):
-        return (values[i] if i < len(values) else default) or default
-
     layers = []
     for i in range(len(ids)):
         layers.append({
-            "layer_name"   : at(names, i, "SILVER"),
-            "catalog"      : at(catalogs, i),
-            "schema"       : at(schemas, i),
-            "table"        : at(tables, i),
-            "fqn"          : ".".join(x for x in (at(catalogs, i), at(schemas, i), at(tables, i)) if x),
-            "survival_rate": survivals[i] if i < len(survivals) and survivals[i] is not None else 92,
-            "latency"      : 120,
-            "date_column"  : at(date_cols, i),
-            "row_filter"   : at(row_filters, i),
+            "layer_name"   : names[i] if i < len(names) else "SILVER",
+            "catalog"      : (catalogs[i] if i < len(catalogs) else "") or "",
+            "schema"       : (schemas[i]  if i < len(schemas)  else "") or "",
+            "table"        : (tables[i]   if i < len(tables)   else "") or "",
+            "fqn"          : ".".join(filter(None, [
+                catalogs[i] if i < len(catalogs) else "",
+                schemas[i]  if i < len(schemas)  else "",
+                tables[i]   if i < len(tables)   else "",
+            ])) or "",
+            "survival_rate": survivals[i] if i < len(survivals) else 92,
+            "latency"      : latencies[i] if i < len(latencies) else 120,
         })
     return layers
 
@@ -818,26 +998,29 @@ def _collect_layers_from_form(names, ids, catalogs, schemas, tables,
     State("lo-source-meta",    "data"),
     State("lo-layers",         "data"),
     State("lo-checks",         "data"),
+    State("lo-mode",           "data"),
 )
-def render_step(step, _trigger, source_meta, layers, checks):
+def render_step(step, _trigger, source_meta, layers, checks, mode):
     step = step or 1
     bar  = build_progress_bar(step)
 
     if step == 1:
-        return build_step1(source_meta, layers), bar
+        return build_step1(source_meta, layers, mode), bar
     elif step == 2:
         return build_step2(layers, checks, (source_meta or {}).get("source_fqn", "")), bar
     elif step == 3:
-        return build_step3(source_meta, layers, checks), bar
+        return build_step3(source_meta, layers, checks, mode), bar
     return html.Div("Unknown step"), bar
 
 
 # ── Add / Remove layer rows ───────────────────────────────────────────────────
 
-_FORM_STATES = [
+@callback(
+    Output("lo-layers",          "data", allow_duplicate=True),
+    Output("lo-source-meta",     "data", allow_duplicate=True),
+    Output("lo-render-trigger",  "data", allow_duplicate=True),
+    Input("lo-add-layer-btn",                          "n_clicks"),
     State("lo-source-table",                           "value"),
-    State("lo-source-datecol",                         "value"),
-    State("lo-source-filter",                          "value"),
     State("lo-render-trigger",                         "data"),
     State({"type": "lo-layer-name",     "index": ALL}, "value"),
     State({"type": "lo-layer-name",     "index": ALL}, "id"),
@@ -845,33 +1028,16 @@ _FORM_STATES = [
     State({"type": "lo-layer-schema",   "index": ALL}, "value"),
     State({"type": "lo-layer-table",    "index": ALL}, "value"),
     State({"type": "lo-layer-survival", "index": ALL}, "value"),
-    State({"type": "lo-layer-datecol",  "index": ALL}, "value"),
-    State({"type": "lo-layer-filter",   "index": ALL}, "value"),
-]
-
-
-def _source_meta(source_fqn, source_datecol, source_filter) -> dict:
-    meta = {"source_fqn": source_fqn} if source_fqn else {}
-    if meta:
-        meta["date_column"] = source_datecol or ""
-        meta["row_filter"] = source_filter or ""
-    return meta
-
-
-@callback(
-    Output("lo-layers",          "data", allow_duplicate=True),
-    Output("lo-source-meta",     "data", allow_duplicate=True),
-    Output("lo-render-trigger",  "data", allow_duplicate=True),
-    Input("lo-add-layer-btn",    "n_clicks"),
-    *_FORM_STATES,
+    State({"type": "lo-layer-latency",  "index": ALL}, "value"),
     prevent_initial_call=True,
 )
-def add_layer(n, source_fqn, source_datecol, source_filter, trigger,
-              names, ids, catalogs, schemas, tables, survivals, date_cols, row_filters):
+def add_layer(n, source_fqn, trigger, names, ids, catalogs, schemas,
+              tables, survivals, latencies):
     if not n:
         raise dash.exceptions.PreventUpdate
     layers = _collect_layers_from_form(
-        names, ids, catalogs, schemas, tables, survivals, date_cols, row_filters)
+        names, ids, catalogs, schemas, tables, survivals, latencies
+    )
     # Pick next sensible default name
     used = {l["layer_name"] for l in layers}
     new_name = "GOLD"
@@ -880,10 +1046,11 @@ def add_layer(n, source_fqn, source_datecol, source_filter, trigger,
             new_name = candidate
             break
     layers.append({
-        "layer_name": new_name, "catalog": "", "schema": "", "table": "", "fqn": "",
-        "survival_rate": 92, "latency": 120, "date_column": "", "row_filter": "",
+        "layer_name": new_name, "catalog": "", "schema": "",
+        "table": "", "fqn": "", "survival_rate": 92, "latency": 60,
     })
-    return layers, _source_meta(source_fqn, source_datecol, source_filter), (trigger or 0) + 1
+    meta = {"source_fqn": source_fqn} if source_fqn else {}
+    return layers, meta, (trigger or 0) + 1
 
 
 @callback(
@@ -891,22 +1058,32 @@ def add_layer(n, source_fqn, source_datecol, source_filter, trigger,
     Output("lo-source-meta",     "data", allow_duplicate=True),
     Output("lo-render-trigger",  "data", allow_duplicate=True),
     Input({"type": "lo-remove-layer", "index": ALL},   "n_clicks"),
-    *_FORM_STATES,
+    State("lo-source-table",                           "value"),
+    State("lo-render-trigger",                         "data"),
+    State({"type": "lo-layer-name",     "index": ALL}, "value"),
+    State({"type": "lo-layer-name",     "index": ALL}, "id"),
+    State({"type": "lo-layer-catalog",  "index": ALL}, "value"),
+    State({"type": "lo-layer-schema",   "index": ALL}, "value"),
+    State({"type": "lo-layer-table",    "index": ALL}, "value"),
+    State({"type": "lo-layer-survival", "index": ALL}, "value"),
+    State({"type": "lo-layer-latency",  "index": ALL}, "value"),
     prevent_initial_call=True,
 )
-def remove_layer(clicks, source_fqn, source_datecol, source_filter, trigger,
-                 names, ids, catalogs, schemas, tables, survivals, date_cols, row_filters):
+def remove_layer(clicks, source_fqn, trigger, names, ids, catalogs,
+                 schemas, tables, survivals, latencies):
     if not clicks or not any(clicks):
         raise dash.exceptions.PreventUpdate
     layers = _collect_layers_from_form(
-        names, ids, catalogs, schemas, tables, survivals, date_cols, row_filters)
+        names, ids, catalogs, schemas, tables, survivals, latencies
+    )
     # Find which button was clicked
     triggered_id = ctx.triggered_id
     if isinstance(triggered_id, dict):
         rm_idx = triggered_id["index"]
         if 0 <= rm_idx < len(layers) and len(layers) > 1:
             layers.pop(rm_idx)
-    return layers, _source_meta(source_fqn, source_datecol, source_filter), (trigger or 0) + 1
+    meta = {"source_fqn": source_fqn} if source_fqn else {}
+    return layers, meta, (trigger or 0) + 1
 
 
 # ── Load registered tables (source dropdown) ──────────────────────────────────
@@ -925,8 +1102,16 @@ def load_source_tables(_):
         """)
         if df.empty:
             return []
+        try:
+            done = execute_query(
+                f"SELECT DISTINCT source_fully_qualified_name AS fqn FROM {PREFIX}uc2_layer_registry_b "
+                f"WHERE is_active = true")
+            configured = set(done["fqn"].tolist()) if done is not None and not done.empty else set()
+        except Exception as e:
+            logger.warning(f"could not mark configured tables: {e}")
+            configured = set()
         return [
-            {"label": r, "value": r}
+            {"label": f"{r}  ✓ already configured" if r in configured else r, "value": r}
             for r in df["fully_qualified_name"].tolist()
         ]
     except Exception as e:
@@ -995,52 +1180,100 @@ def load_layer_tables(schema, _, catalog):
         return []
 
 
-# ── Business date column + row filter: options and sensible defaults ──────────
+# ── Already configured: show it, block a second registration, offer Modify ───
 
-def _scope_for_table(fqn, current_col, current_filter):
-    """(options, date column, row filter): keep what the user already has when it fits this table."""
-    columns = _describe_columns(fqn)
-    if not columns:
-        return [], None, current_filter or ""
-    names = [n for n, _ in columns]
-    date_like = _date_like_columns(columns)
-    options = [{"label": n, "value": n} for n in date_like]
-    if current_col and current_col in names:
-        if current_col not in date_like:
-            options.append({"label": current_col, "value": current_col})
-        return options, current_col, current_filter or ""
-    chosen, row_filter = suggest_scope(fqn.split(".")[-1], columns)
-    return options, chosen, row_filter
+@callback(
+    Output("lo-existing-box",    "children"),
+    Output("lo-next-1-visible",  "disabled"),
+    Input("lo-source-table",     "value"),
+    Input("lo-mode",             "data"),
+)
+def show_existing_config(source_fqn, mode):
+    if not source_fqn:
+        return [], False
+    try:
+        existing = load_existing_config(source_fqn)
+    except Exception as e:
+        logger.error(f"show_existing_config({source_fqn}): {e}")
+        return [warning_alert("Could not check whether this table is already configured. "
+                              "The check runs again when you continue.")], False
+    if is_modifying(mode, source_fqn):
+        return modify_banner(existing["summary"] if existing else None), False
+    if existing:
+        return existing_box(existing["summary"]), True          # Next stays locked until it is modified
+    return [], False
 
 
 @callback(
-    Output("lo-source-datecol", "options"),
-    Output("lo-source-datecol", "value"),
-    Output("lo-source-filter",  "value"),
-    Input("lo-source-table",    "value"),
-    State("lo-source-datecol",  "value"),
-    State("lo-source-filter",   "value"),
+    Output("lo-mode",            "data"),
+    Output("lo-source-meta",     "data", allow_duplicate=True),
+    Output("lo-layers",          "data", allow_duplicate=True),
+    Output("lo-checks",          "data", allow_duplicate=True),
+    Output("lo-render-trigger",  "data", allow_duplicate=True),
+    Output("lo-alert",           "children", allow_duplicate=True),
+    Input("lo-modify-btn",       "n_clicks"),
+    State("lo-source-table",     "value"),
+    State("lo-render-trigger",   "data"),
+    prevent_initial_call=True,
 )
-def load_source_scope(fqn, current_col, current_filter):
-    if not fqn:
-        return [], None, ""
-    return _scope_for_table(fqn, current_col, current_filter)
+def start_modify(n, source_fqn, trigger):
+    """Load the saved configuration into the wizard and switch it to editing mode."""
+    if not n or not source_fqn:
+        raise dash.exceptions.PreventUpdate
+    try:
+        existing = load_existing_config(source_fqn)
+    except Exception as e:
+        return (dash.no_update,) * 5 + (error_alert(f"Could not load the saved configuration: {str(e)[:150]}"),)
+    if not existing:
+        return (dash.no_update,) * 5 + (error_alert("This table has no saved configuration to modify."),)
+    mode = {"modify": True, "source": source_fqn}
+    return mode, existing["source_meta"], existing["layers"], existing["checks"], (trigger or 0) + 1, html.Div()
+
+
+# ── Step 2: the switch opens the column list; switched-off inputs are locked ──
+
+def agg_inputs_state(metric_values, metric_ids, check_values, check_ids) -> tuple:
+    """
+    ({transition: show the column list}, {column row: locked}, {check: locked}).
+    The column list of a transition is open while its Aggregate Reconciliation switch is on, a column row is
+    locked while its own switch is off, and the Warn / Crit boxes of a check follow the check's switch.
+    """
+    aggregate_on = {c["index"].split("__")[0]: bool(v)
+                    for v, c in zip(check_values or [], check_ids or []) if c["index"].endswith("__AGGREGATE")}
+    metric_locked = {i["index"]: not v for v, i in zip(metric_values or [], metric_ids or [])}
+    check_locked = {c["index"]: not v for v, c in zip(check_values or [], check_ids or [])}
+    return aggregate_on, metric_locked, check_locked
+
+
+def grey_out_updates(metric_values, check_values, metric_ids, check_ids, outputs_list) -> tuple:
+    """The five lists for the callback below, each in the order Dash lists its components."""
+    aggregate_on, metric_locked, check_locked = agg_inputs_state(metric_values, metric_ids, check_values, check_ids)
+
+    def aligned(position, make):
+        return [make(o["id"]["index"]) for o in (outputs_list[position] if position < len(outputs_list) else [])]
+
+    return (
+        aligned(0, lambda i: {"display": "block" if aggregate_on.get(i, True) else "none"}),
+        aligned(1, lambda i: metric_locked.get(i, False)),
+        aligned(2, lambda i: metric_locked.get(i, False)),
+        aligned(3, lambda i: check_locked.get(i, False)),
+        aligned(4, lambda i: check_locked.get(i, False)),
+    )
 
 
 @callback(
-    Output({"type": "lo-layer-datecol", "index": MATCH}, "options"),
-    Output({"type": "lo-layer-datecol", "index": MATCH}, "value"),
-    Output({"type": "lo-layer-filter",  "index": MATCH}, "value"),
-    Input({"type": "lo-layer-table",    "index": MATCH}, "value"),
-    State({"type": "lo-layer-catalog",  "index": MATCH}, "value"),
-    State({"type": "lo-layer-schema",   "index": MATCH}, "value"),
-    State({"type": "lo-layer-datecol",  "index": MATCH}, "value"),
-    State({"type": "lo-layer-filter",   "index": MATCH}, "value"),
+    Output({"type": "lo-agg-box",     "index": ALL}, "style"),
+    Output({"type": "lo-metric-warn", "index": ALL}, "disabled"),
+    Output({"type": "lo-metric-crit", "index": ALL}, "disabled"),
+    Output({"type": "lo-check-warn",  "index": ALL}, "disabled"),
+    Output({"type": "lo-check-crit",  "index": ALL}, "disabled"),
+    Input({"type": "lo-metric-enabled", "index": ALL}, "value"),
+    Input({"type": "lo-check-enabled",  "index": ALL}, "value"),
+    State({"type": "lo-metric-enabled", "index": ALL}, "id"),
+    State({"type": "lo-check-enabled",  "index": ALL}, "id"),
 )
-def load_layer_scope(table, catalog, schema, current_col, current_filter):
-    if not (table and catalog and schema):
-        return [], None, ""
-    return _scope_for_table(f"{catalog}.{schema}.{table}", current_col, current_filter)
+def open_columns_and_lock_switched_off_inputs(metric_values, check_values, metric_ids, check_ids):
+    return grey_out_updates(metric_values, check_values, metric_ids, check_ids, ctx.outputs_list)
 
 
 # ── Bridge callbacks (visible → hidden) ───────────────────────────────────────
@@ -1074,47 +1307,60 @@ callback(
     Output("lo-layers",      "data",     allow_duplicate=True),
     Output("lo-alert",       "children", allow_duplicate=True),
     Input("lo-next-1",       "n_clicks"),
-    *_FORM_STATES,
+    State("lo-source-table",             "value"),
+    State({"type": "lo-layer-name",     "index": ALL}, "value"),
+    State({"type": "lo-layer-name",     "index": ALL}, "id"),
+    State({"type": "lo-layer-catalog",  "index": ALL}, "value"),
+    State({"type": "lo-layer-schema",   "index": ALL}, "value"),
+    State({"type": "lo-layer-table",    "index": ALL}, "value"),
+    State({"type": "lo-layer-survival", "index": ALL}, "value"),
+    State({"type": "lo-layer-latency",  "index": ALL}, "value"),
+    State("lo-mode",                                     "data"),
     prevent_initial_call=True,
 )
-def next_step1(n, source_fqn, source_datecol, source_filter, _trigger,
-               names, ids, catalogs, schemas, tables, survivals, date_cols, row_filters):
+def next_step1(n, source_fqn,
+               names, ids, catalogs, schemas, tables,
+               survivals, latencies, mode=None):
     if not n:
         raise dash.exceptions.PreventUpdate
 
-    def stop(message):
-        return dash.no_update, dash.no_update, dash.no_update, error_alert(message)
-
     if not source_fqn:
-        return stop("Please select a source table.")
-    if not source_datecol:
-        return stop("Please pick the business date column of the source table.")
-    try:
-        source_filter = validate_row_filter(source_filter)
-    except ValueError as e:
-        return stop(f"Source table: {e}")
+        return (dash.no_update, dash.no_update, dash.no_update,
+                error_alert("Please select a source table."))
 
-    layers = _collect_layers_from_form(
-        names, ids, catalogs, schemas, tables, survivals, date_cols, row_filters)
-    for i, lyr in enumerate(layers):
-        label = f"Layer {i + 1} ({lyr['layer_name']})"
-        if not all([lyr["catalog"], lyr["schema"], lyr["table"]]):
-            return stop(f"{label}: please fill catalog, schema, and table.")
-        if not lyr["date_column"]:
-            return stop(f"{label}: please pick the business date column.")
+    if not is_modifying(mode, source_fqn):
         try:
-            lyr["row_filter"] = validate_row_filter(lyr["row_filter"])
-        except ValueError as e:
-            return stop(f"{label}: {e}")
-        try:
-            survival = float(lyr["survival_rate"])
-        except (TypeError, ValueError):
-            return stop(f"{label}: the expected survival must be a number between 0 and 100.")
-        if not 0 <= survival <= 100:
-            return stop(f"{label}: the expected survival must be between 0 and 100.")
-        lyr["survival_rate"] = survival
+            configured = has_active_config(source_fqn)
+        except Exception as e:
+            return (dash.no_update, dash.no_update, dash.no_update,
+                    error_alert(f"Could not check whether {source_fqn} is already configured: {str(e)[:120]}"))
+        if configured:
+            return (dash.no_update, dash.no_update, dash.no_update,
+                    error_alert(f"{source_fqn} already has a layer reconciliation configuration. "
+                                f"Click Modify Configuration to change it, or pick a different table."))
 
-    return 2, {"source_fqn": source_fqn, "date_column": source_datecol, "row_filter": source_filter}, layers, html.Div()
+    source_meta = {"source_fqn": source_fqn}
+    layers = []
+    for i in range(len(ids)):
+        cat = catalogs[i] if i < len(catalogs) else ""
+        sch = schemas[i]  if i < len(schemas)  else ""
+        tbl = tables[i]   if i < len(tables)   else ""
+        if not all([cat, sch, tbl]):
+            return (dash.no_update, dash.no_update, dash.no_update,
+                    error_alert(
+                        f"Layer {i+1}: please fill catalog, schema, and table."
+                    ))
+        layers.append({
+            "layer_name"   : names[i] if i < len(names) else "SILVER",
+            "catalog"      : cat,
+            "schema"       : sch,
+            "table"        : tbl,
+            "fqn"          : f"{cat}.{sch}.{tbl}",
+            "survival_rate": survivals[i] if i < len(survivals) else 92,
+            "latency"      : latencies[i] if i < len(latencies) else 120,
+        })
+
+    return 2, source_meta, layers, html.Div()
 
 
 # ── Back 2 → 1 ────────────────────────────────────────────────────────────────
@@ -1133,34 +1379,11 @@ def back_step2(n):
 
 # ── Next Step 2 → 3 ──────────────────────────────────────────────────────────
 
-_METRIC_STATE_TYPES = ["lo-metric-enabled", "lo-metric-agg", "lo-metric-cmp", "lo-metric-warn", "lo-metric-crit"]
-
-
 def _num(value, default=0.0):
     try:
         return float(value) if value is not None and value != "" else default
     except (TypeError, ValueError):
         return default
-
-
-def collect_metrics(states: dict) -> dict:
-    """
-    {trans_key: [metric dicts]} from the metric rows of Step 2. `states` maps a component type to
-    {index: value}; the index is "<transition>||<source column>||<target column>".
-    """
-    out = {}
-    for index in states.get("lo-metric-enabled", {}):
-        trans_key, source_column, target_column = index.split("||")
-        out.setdefault(trans_key, []).append({
-            "source_column": source_column,
-            "target_column": target_column,
-            "enabled"      : bool(states["lo-metric-enabled"].get(index)),
-            "aggregation"  : states["lo-metric-agg"].get(index) or "SUM",
-            "comparison"   : states["lo-metric-cmp"].get(index) or "PERCENT",
-            "warn"         : _num(states["lo-metric-warn"].get(index)),
-            "crit"         : _num(states["lo-metric-crit"].get(index)),
-        })
-    return out
 
 
 @callback(
@@ -1174,15 +1397,13 @@ def collect_metrics(states: dict) -> dict:
     State({"type": "lo-check-crit",    "index": ALL}, "value"),
     State({"type": "lo-metric-enabled", "index": ALL}, "value"),
     State({"type": "lo-metric-enabled", "index": ALL}, "id"),
-    State({"type": "lo-metric-agg",     "index": ALL}, "value"),
-    State({"type": "lo-metric-cmp",     "index": ALL}, "value"),
     State({"type": "lo-metric-warn",    "index": ALL}, "value"),
     State({"type": "lo-metric-crit",    "index": ALL}, "value"),
     State("lo-checks",                 "data"),
     prevent_initial_call=True,
 )
 def next_step2(n, en_vals, en_ids, warn_vals, crit_vals,
-               m_en, m_ids, m_agg, m_cmp, m_warn, m_crit, existing_checks):
+               m_en, m_ids, m_warn, m_crit, existing_checks):
     if not n:
         raise dash.exceptions.PreventUpdate
 
@@ -1196,27 +1417,31 @@ def next_step2(n, en_vals, en_ids, warn_vals, crit_vals,
             "crit"   : _num(crit_vals[i] if i < len(crit_vals) else None),
         }
 
-    # metric rows, matched by their index (never by list position)
-    by_type = {t: {} for t in _METRIC_STATE_TYPES}
+    # the column rows of each transition, matched by their index (never by list position)
+    metrics = {}
     for i, id_dict in enumerate(m_ids or []):
-        idx = id_dict["index"]
-        for t, values in zip(_METRIC_STATE_TYPES, (m_en, m_agg, m_cmp, m_warn, m_crit)):
-            by_type[t][idx] = values[i] if i < len(values) else None
-    metrics = collect_metrics(by_type)
-
+        trans_key, column = id_dict["index"].split("||", 1)
+        metrics.setdefault(trans_key, []).append({
+            "column"  : column,
+            "enabled" : bool(m_en[i]) if i < len(m_en) else False,
+            "warn"    : _num(m_warn[i] if i < len(m_warn) else None),
+            "crit"    : _num(m_crit[i] if i < len(m_crit) else None),
+        })
     for trans_key, rows in metrics.items():
         agg = checks.get(trans_key, {}).get("AGGREGATE")
         if agg is None:
             continue
         agg["metrics"] = rows
-        if agg["enabled"] and not any(r["enabled"] for r in rows):
+        agg["columns"] = [m["column"] for m in rows if m["enabled"]]      # what the layer registry keeps
+        label = trans_key.replace("_", " → ")
+        if agg["enabled"] and not agg["columns"]:
             return dash.no_update, dash.no_update, error_alert(
-                f"{trans_key.replace('_', ' → ')}: Aggregate Reconciliation is on but no column is selected. "
+                f"{label}: Aggregate Reconciliation is on but no column is selected. "
                 f"Switch a column on, or switch the check off.")
-        for r in rows:
-            if r["enabled"] and r["warn"] > r["crit"]:
+        for m in rows:
+            if agg["enabled"] and m["enabled"] and m["warn"] > m["crit"]:
                 return dash.no_update, dash.no_update, error_alert(
-                    f"{trans_key.replace('_', ' → ')}: {r['source_column']} has a warning above its critical threshold.")
+                    f"{label}: {m['column']} has a warning above its critical threshold.")
 
     return 3, checks, html.Div()
 
@@ -1243,7 +1468,7 @@ _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 def deactivate_previous_sql(table_name: str, id_column: str, keep_ids) -> str:
     """
     UPDATE that switches off every active row of this source except the rows just inserted. Selecting by id
-    (not by time) keeps it free of timestamp bind parameters and makes a repeated save replace, not add.
+    (not by time) keeps it free of timestamp bind parameters and makes an edit replace, not add.
     """
     ids = [str(i) for i in (keep_ids or [])]
     bad = [i for i in ids if not _UUID_RE.match(i)]
@@ -1258,103 +1483,15 @@ def deactivate_previous_sql(table_name: str, id_column: str, keep_ids) -> str:
     )
 
 
-def _enabled_metrics(checks: dict, trans_key: str) -> list:
-    agg = (checks.get(trans_key) or {}).get("AGGREGATE") or {}
-    return [m for m in agg.get("metrics", []) if m.get("enabled", True)] if agg.get("enabled") else []
+def aggregate_column_rows(agg_cfg: dict) -> list:
+    """[{column, warn, crit}] to save for an aggregate check: each switched-on column with its OWN thresholds."""
+    default_warn, default_crit = agg_cfg.get("warn", 2), agg_cfg.get("crit", 5)
+    chosen = [m for m in agg_cfg.get("metrics", []) if m.get("enabled", True)]
+    if not chosen:                                  # a configuration saved before per-column thresholds
+        chosen = [{"column": c} for c in agg_cfg.get("columns", [])]
+    return [{"column": m["column"], "warn": m.get("warn", default_warn), "crit": m.get("crit", default_crit)}
+            for m in chosen]
 
-
-def build_layer_rows(source_fqn: str, source_meta: dict, layers: list, checks: dict, has_filter: bool):
-    """Rows for uc2_layer_registry_b: the source (BRONZE) first, then each downstream layer."""
-    columns = (["layer_id", "source_fully_qualified_name", "layer_name", "layer_fully_qualified_name",
-                "layer_catalog", "layer_schema", "layer_table", "business_date_column"]
-               + (["row_filter"] if has_filter else [])
-               + ["expected_survival_rate", "expected_latency_minutes", "reconciliation_metrics",
-                  "is_active", "registered_timestamp", "registered_by"])
-    entries = [{"name": "BRONZE", "fqn": source_fqn, "date": source_meta.get("date_column"),
-                "filter": source_meta.get("row_filter"), "survival": 1.0, "latency": 0, "metrics": None}]
-    for idx, lyr in enumerate(layers):
-        from_layer = "BRONZE" if idx == 0 else layers[idx - 1]["layer_name"]
-        metrics = [m["source_column"] for m in _enabled_metrics(checks, f"{from_layer}_{lyr['layer_name']}")]
-        entries.append({"name": lyr["layer_name"], "fqn": lyr["fqn"], "date": lyr.get("date_column"),
-                        "filter": lyr.get("row_filter"), "survival": float(lyr.get("survival_rate", 92)) / 100.0,
-                        "latency": int(lyr.get("latency", 120)), "metrics": json.dumps(metrics)})
-    sql_rows, params, ids = [], {"source_fqn": source_fqn}, []
-    for i, e in enumerate(entries):
-        parts = e["fqn"].split(".")
-        values = {
-            "layer_id": f":layer_id_{i}", "source_fully_qualified_name": ":source_fqn",
-            "layer_name": f":layer_name_{i}", "layer_fully_qualified_name": f":layer_fqn_{i}",
-            "layer_catalog": f":layer_catalog_{i}", "layer_schema": f":layer_schema_{i}",
-            "layer_table": f":layer_table_{i}", "business_date_column": f":business_date_column_{i}",
-            "row_filter": f":row_filter_{i}", "expected_survival_rate": f":survival_{i}",
-            "expected_latency_minutes": f":latency_{i}", "reconciliation_metrics": f":recon_metrics_{i}",
-            "is_active": "true", "registered_timestamp": "current_timestamp()", "registered_by": "'layer_wizard'",
-        }
-        sql_rows.append("(" + ", ".join(values[c] for c in columns) + ")")
-        layer_id = str(uuid.uuid4())
-        ids.append(layer_id)
-        params.update({
-            f"layer_id_{i}": layer_id, f"layer_name_{i}": e["name"], f"layer_fqn_{i}": e["fqn"],
-            f"layer_catalog_{i}": parts[0], f"layer_schema_{i}": parts[1], f"layer_table_{i}": parts[2],
-            f"business_date_column_{i}": e["date"] or None, f"row_filter_{i}": (e["filter"] or "").strip() or None,
-            f"survival_{i}": e["survival"], f"latency_{i}": e["latency"], f"recon_metrics_{i}": e["metrics"],
-        })
-    if not has_filter:
-        for i in range(len(entries)):
-            params.pop(f"row_filter_{i}", None)
-    return columns, sql_rows, params, ids
-
-
-def build_metric_rows(source_fqn: str, checks: dict, with_choices: bool):
-    """Rows for uc2_reconciliation_metric_config_b: row count, data presence, and one row per chosen column."""
-    columns = (["metric_config_id", "source_fully_qualified_name", "from_layer", "to_layer", "check_type",
-                "metric_name", "source_column", "target_column"]
-               + (["aggregation", "comparison"] if with_choices else [])
-               + ["warning_threshold", "critical_threshold", "threshold_unit", "is_active", "display_order",
-                  "created_timestamp", "created_by"])
-    rows, params, ids = [], {"source_fqn": source_fqn}, []
-
-    def add(from_layer, to_layer, check_type, metric_name, source_column, target_column, aggregation,
-            comparison, warn, crit, unit, order):
-        i = len(rows)
-        values = {
-            "metric_config_id": f":metric_config_id_{i}", "source_fully_qualified_name": ":source_fqn",
-            "from_layer": f":from_layer_{i}", "to_layer": f":to_layer_{i}", "check_type": f"'{check_type}'",
-            "metric_name": f":metric_name_{i}", "source_column": f":source_column_{i}",
-            "target_column": f":target_column_{i}", "aggregation": f":aggregation_{i}",
-            "comparison": f":comparison_{i}", "warning_threshold": f":warning_threshold_{i}",
-            "critical_threshold": f":critical_threshold_{i}", "threshold_unit": f"'{unit}'",
-            "is_active": "true", "display_order": str(int(order)),
-            "created_timestamp": "current_timestamp()", "created_by": "'layer_wizard'",
-        }
-        rows.append("(" + ", ".join(values[c] for c in columns) + ")")
-        metric_id = str(uuid.uuid4())
-        ids.append(metric_id)
-        params.update({
-            f"metric_config_id_{i}": metric_id, f"from_layer_{i}": from_layer, f"to_layer_{i}": to_layer,
-            f"metric_name_{i}": metric_name, f"source_column_{i}": source_column, f"target_column_{i}": target_column,
-            f"aggregation_{i}": aggregation, f"comparison_{i}": comparison,
-            f"warning_threshold_{i}": float(warn), f"critical_threshold_{i}": float(crit),
-        })
-
-    for trans_key, trans_checks in checks.items():
-        from_layer, to_layer = trans_key.split("_")[:2]
-        if trans_checks.get("ROW_COUNT", {}).get("enabled"):
-            rc = trans_checks["ROW_COUNT"]
-            add(from_layer, to_layer, "ROW_COUNT", "row_count_survival_rate", None, None, None, None,
-                rc.get("warn", 5), rc.get("crit", 10), "PERCENTAGE", 1)
-        if trans_checks.get("FRESHNESS", {}).get("enabled"):
-            add(from_layer, to_layer, "FRESHNESS", f"{to_layer.lower()}_data_presence", None, None, None, None,
-                0, 0, "MINUTES", 99)
-        for order, m in enumerate(_enabled_metrics(checks, trans_key), start=2):
-            add(from_layer, to_layer, "AGGREGATE", m["source_column"], m["source_column"], m["target_column"],
-                m.get("aggregation", "SUM"), m.get("comparison", "PERCENT"), m.get("warn", 2), m.get("crit", 5),
-                "COUNT" if m.get("comparison") == "ABSOLUTE" else "PERCENTAGE", order)
-    if not with_choices:
-        for i in range(len(rows)):
-            params.pop(f"aggregation_{i}", None)
-            params.pop(f"comparison_{i}", None)
-    return columns, rows, params, ids
 
 
 @callback(
@@ -1364,133 +1501,350 @@ def build_metric_rows(source_fqn: str, checks: dict, with_choices: bool):
     State("lo-source-meta", "data"),
     State("lo-layers",      "data"),
     State("lo-checks",      "data"),
+    State("lo-mode",        "data"),
     background=True,
     prevent_initial_call=True,
 )
-def execute_onboarding(n, source_meta, layers, checks):
+def execute_onboarding(n, source_meta, layers, checks, mode=None):
     if not n:
         raise dash.exceptions.PreventUpdate
 
     source_fqn = source_meta.get("source_fqn", "")
+    modify = is_modifying(mode, source_fqn)
     steps = []
     all_ok = True
 
-    # A single shared connection for the whole run (each separate call costs about a second).
+    # A second registration of the same table (a double click, a second tab) must not go through:
+    # editing is the only way to change a saved configuration.
+    if not modify:
+        try:
+            configured = has_active_config(source_fqn)
+            guard_error = (f"{source_fqn} already has a layer reconciliation configuration. "
+                           f"Open the wizard again and choose Modify Configuration.") if configured else ""
+        except Exception as e:
+            guard_error = f"could not check whether {source_fqn} is already configured: {str(e)[:120]}"
+        if guard_error:
+            return True, html.Div([
+                html.H5("⚠️ Completed with errors", style={"color": "#ffa500", "marginBottom": "16px"}),
+                html.Div([html.Span("❌", style={"marginRight": "10px", "fontSize": "18px"}),
+                          html.Span("Already configured", style={"fontWeight": "600", "color": "#ff6b6b",
+                                                                 "marginRight": "12px"}),
+                          html.Small(guard_error, style=MUTED_STYLE)],
+                         style={"padding": "8px 0"}),
+            ])
+
+    # A single shared connection for the whole run: each step below used to
+    # open its own SQL-warehouse session (~1s each), and many layers/checks
+    # easily racked up dozens of those sequentially — enough to blow past
+    # the Databricks Apps 120s reverse-proxy request timeout and leave the
+    # review page's spinner hanging with no visible error.
     conn = get_connection()
 
-    # ── Schema: the Agent 2 columns must exist before anything is written ──
-    try:
-        added = ensure_agent2_schema(conn)
-        steps.append({"label": "Agent 2 tables ready", "state": "done",
-                      "detail": f"{len(added)} column(s) added" if added else "already up to date"})
-    except Exception as e:
-        steps.append({"label": "Agent 2 tables ready", "state": "error", "detail": str(e)[:160]})
-        conn.close()
-        return True, _result_body(steps, False)
-
     # ── Register layers ───────────────────────────────────────────────────
-    layer_ids, check_ids, metric_ids = [], [], []
-    layer_ok = check_ok = metric_ok = True
+    # One multi-row INSERT for all layers (RAW + each configured layer)
+    # instead of one INSERT per row — same rationale as onboarding.py's
+    # column/check batching: cuts N warehouse round-trips (~1-1.5s each)
+    # down to 1.
+    layer_count = 0
+    layer_err   = []
+    layer_rows, layer_params = [], {"source_fqn": source_fqn}
+
+    # RAW layer (source itself) — no reconciliation_metrics of its own
+    layer_rows.append("""(
+        :layer_id_0, :source_fqn, 'BRONZE',
+        :layer_fqn_0, :layer_catalog_0, :layer_schema_0, :layer_table_0,
+        1.0, 0, NULL, true, current_timestamp(), 'layer_wizard'
+    )""")
+    layer_params.update({
+        "layer_id_0"      : str(uuid.uuid4()),
+        "layer_fqn_0"     : source_fqn,
+        "layer_catalog_0" : source_fqn.split(".")[0],
+        "layer_schema_0"  : source_fqn.split(".")[1],
+        "layer_table_0"   : source_fqn.split(".")[2],
+    })
+
+    for idx, lyr in enumerate(layers, start=1):
+        fqn = lyr["fqn"]
+        recon_metrics = json.dumps(
+            checks.get(
+                f"BRONZE_{lyr['layer_name']}", {}
+            ).get("AGGREGATE", {}).get("columns", [])
+        ) if lyr == layers[0] else json.dumps(
+            checks.get(
+                f"{layers[layers.index(lyr)-1]['layer_name']}_{lyr['layer_name']}",
+                {}
+            ).get("AGGREGATE", {}).get("columns", [])
+        )
+        layer_rows.append(f"""(
+            :layer_id_{idx}, :source_fqn, :layer_name_{idx},
+            :layer_fqn_{idx}, :layer_catalog_{idx}, :layer_schema_{idx},
+            :layer_table_{idx}, :expected_survival_rate_{idx},
+            :expected_latency_minutes_{idx}, :reconciliation_metrics_{idx},
+            true, current_timestamp(), 'layer_wizard'
+        )""")
+        layer_params.update({
+            f"layer_id_{idx}"                 : str(uuid.uuid4()),
+            f"layer_name_{idx}"               : lyr["layer_name"],
+            f"layer_fqn_{idx}"                : fqn,
+            f"layer_catalog_{idx}"            : lyr["catalog"],
+            f"layer_schema_{idx}"             : lyr["schema"],
+            f"layer_table_{idx}"              : lyr["table"],
+            f"expected_survival_rate_{idx}"   : float(lyr.get("survival_rate", 92)) / 100.0,
+            f"expected_latency_minutes_{idx}" : int(lyr.get("latency", 120)),
+            f"reconciliation_metrics_{idx}"   : recon_metrics,
+        })
+
     try:
-        columns, sql_rows, params, layer_ids = build_layer_rows(
-            source_fqn, source_meta, layers, checks, "row_filter" in table_columns(f"{PREFIX}uc2_layer_registry_b"))
-        execute_write(f"INSERT INTO {PREFIX}uc2_layer_registry_b ({', '.join(columns)}) VALUES {', '.join(sql_rows)}",
-                      params, conn=conn)
-        steps.append({"label": "Layers registered", "state": "done", "detail": f"{len(sql_rows)} layers"})
+        execute_write(
+            f"""
+            INSERT INTO {PREFIX}uc2_layer_registry_b (
+                layer_id, source_fully_qualified_name, layer_name,
+                layer_fully_qualified_name, layer_catalog, layer_schema,
+                layer_table, expected_survival_rate,
+                expected_latency_minutes, reconciliation_metrics, is_active,
+                registered_timestamp, registered_by
+            ) VALUES {", ".join(layer_rows)}
+        """,
+            layer_params,
+            conn=conn,
+        )
+        layer_count = len(layer_rows)
     except Exception as e:
-        layer_ok = False
-        steps.append({"label": "Layers registered", "state": "error", "detail": str(e)[:160]})
+        layer_err.append(str(e)[:150])
+
+    if layer_err:
+        all_ok = False
+    steps.append({
+        "label" : "Layers registered",
+        "state" : "done" if not layer_err else "error",
+        "detail": f"{layer_count} layers" +
+                  (f" | {len(layer_err)} errors" if layer_err else ""),
+    })
 
     # ── Register check configs ────────────────────────────────────────────
+    # Batched for the same round-trip reason as the layers insert above.
+    chk_count = 0
+    chk_err   = []
     chk_rows, chk_params = [], {"source_fqn": source_fqn}
+    i = 0
     for trans_key, trans_checks in checks.items():
-        from_layer, to_layer = trans_key.split("_")[:2]
+        parts = trans_key.split("_")
+        from_layer = parts[0]
+        to_layer   = parts[1]
         for chk_id, cfg in trans_checks.items():
             if not cfg.get("enabled", False):
                 continue
-            i = len(chk_rows)
             chk_rows.append(f"""(
-                :layer_check_config_id_{i}, :source_fqn, :from_layer_{i}, :to_layer_{i}, :check_type_{i},
-                :default_warning_threshold_{i}, :default_critical_threshold_{i}, :threshold_unit_{i},
+                :layer_check_config_id_{i}, :source_fqn,
+                :from_layer_{i}, :to_layer_{i}, :check_type_{i},
+                :default_warning_threshold_{i},
+                :default_critical_threshold_{i},
+                :threshold_unit_{i},
                 true, current_timestamp(), 'layer_wizard'
             )""")
-            check_ids.append(str(uuid.uuid4()))
             chk_params.update({
-                f"layer_check_config_id_{i}": check_ids[-1], f"from_layer_{i}": from_layer, f"to_layer_{i}": to_layer,
-                f"check_type_{i}": chk_id,
-                f"default_warning_threshold_{i}": float(cfg.get("warn", 0)),
-                f"default_critical_threshold_{i}": float(cfg.get("crit", 0)),
-                f"threshold_unit_{i}": next(c["unit"] for c in CHECK_TYPES if c["id"] == chk_id),
+                f"layer_check_config_id_{i}"      : str(uuid.uuid4()),
+                f"from_layer_{i}"                 : from_layer,
+                f"to_layer_{i}"                   : to_layer,
+                f"check_type_{i}"                 : chk_id,
+                f"default_warning_threshold_{i}"  : float(cfg.get("warn", 0)),
+                f"default_critical_threshold_{i}" : float(cfg.get("crit", 0)),
+                f"threshold_unit_{i}"             : next(
+                    c["unit"] for c in CHECK_TYPES if c["id"] == chk_id
+                ),
             })
+            i += 1
+
     if chk_rows:
         try:
             execute_write(
                 f"""
                 INSERT INTO {PREFIX}uc2_layer_check_config_b (
-                    layer_check_config_id, source_fully_qualified_name, from_layer, to_layer, check_type,
-                    default_warning_threshold, default_critical_threshold, threshold_unit, is_active,
+                    layer_check_config_id,
+                    source_fully_qualified_name,
+                    from_layer, to_layer, check_type,
+                    default_warning_threshold,
+                    default_critical_threshold,
+                    threshold_unit, is_active,
                     created_timestamp, created_by
                 ) VALUES {", ".join(chk_rows)}
-                """, chk_params, conn=conn)
-            steps.append({"label": "Check configs created", "state": "done", "detail": f"{len(chk_rows)} checks"})
+            """,
+                chk_params,
+                conn=conn,
+            )
+            chk_count = i
         except Exception as e:
-            check_ok = False
-            steps.append({"label": "Check configs created", "state": "error", "detail": str(e)[:160]})
+            chk_err.append(str(e)[:150])
 
-    # ── Register metric configs: row count, data presence, one row per chosen column ──
-    try:
-        has_choices = {"aggregation", "comparison"} <= table_columns(f"{PREFIX}uc2_reconciliation_metric_config_b")
-        columns, met_rows, met_params, metric_ids = build_metric_rows(source_fqn, checks, has_choices)
-        if met_rows:
+    if chk_err:
+        all_ok = False
+    steps.append({
+        "label" : "Check configs created",
+        "state" : "done" if not chk_err else "error",
+        "detail": f"{chk_count} checks" +
+                  (f" | {len(chk_err)} errors" if chk_err else ""),
+    })
+
+    # ── Register metric configs (AGGREGATE columns) ───────────────────────
+    # Batched across ROW_COUNT + FRESHNESS + all AGGREGATE columns for every
+    # transition into a single multi-row INSERT, same round-trip rationale
+    # as above.
+    met_count = 0
+    met_err   = []
+    met_rows, met_params = [], {"source_fqn": source_fqn}
+    i = 0
+    for trans_key, trans_checks in checks.items():
+        parts = trans_key.split("_")
+        from_layer = parts[0]
+        to_layer   = parts[1]
+
+        # ROW_COUNT metric
+        if trans_checks.get("ROW_COUNT", {}).get("enabled"):
+            rc = trans_checks["ROW_COUNT"]
+            met_rows.append(f"""(
+                :metric_config_id_{i}, :source_fqn,
+                :from_layer_{i}, :to_layer_{i}, 'ROW_COUNT',
+                'row_count_survival_rate', NULL, NULL,
+                :warning_threshold_{i}, :critical_threshold_{i},
+                'PERCENTAGE', true, 1,
+                current_timestamp(), 'layer_wizard'
+            )""")
+            met_params.update({
+                f"metric_config_id_{i}"   : str(uuid.uuid4()),
+                f"from_layer_{i}"         : from_layer,
+                f"to_layer_{i}"           : to_layer,
+                f"warning_threshold_{i}"  : float(rc.get("warn", 5)),
+                f"critical_threshold_{i}" : float(rc.get("crit", 10)),
+            })
+            i += 1
+
+        # FRESHNESS metric
+        if trans_checks.get("FRESHNESS", {}).get("enabled"):
+            fr = trans_checks["FRESHNESS"]
+            met_rows.append(f"""(
+                :metric_config_id_{i}, :source_fqn,
+                :from_layer_{i}, :to_layer_{i}, 'FRESHNESS',
+                :metric_name_{i}, NULL, NULL,
+                :warning_threshold_{i}, :critical_threshold_{i},
+                'MINUTES', true, 99,
+                current_timestamp(), 'layer_wizard'
+            )""")
+            met_params.update({
+                f"metric_config_id_{i}"   : str(uuid.uuid4()),
+                f"from_layer_{i}"         : from_layer,
+                f"to_layer_{i}"           : to_layer,
+                f"metric_name_{i}"        : f"{to_layer.lower()}_data_presence",
+                f"warning_threshold_{i}"  : float(fr.get("warn", 30)),
+                f"critical_threshold_{i}" : float(fr.get("crit", 60)),
+            })
+            i += 1
+
+        # AGGREGATE metrics (per column)
+        agg_cfg = trans_checks.get("AGGREGATE", {})
+        if agg_cfg.get("enabled"):
+            for order, col_cfg in enumerate(aggregate_column_rows(agg_cfg), start=2):
+                col = col_cfg["column"]
+                met_rows.append(f"""(
+                    :metric_config_id_{i}, :source_fqn,
+                    :from_layer_{i}, :to_layer_{i}, 'AGGREGATE',
+                    :metric_name_{i}, :source_column_{i}, :target_column_{i},
+                    :warning_threshold_{i}, :critical_threshold_{i},
+                    'PERCENTAGE', true, :display_order_{i},
+                    current_timestamp(), 'layer_wizard'
+                )""")
+                met_params.update({
+                    f"metric_config_id_{i}"   : str(uuid.uuid4()),
+                    f"from_layer_{i}"         : from_layer,
+                    f"to_layer_{i}"           : to_layer,
+                    f"metric_name_{i}"        : col,
+                    f"source_column_{i}"      : col,
+                    f"target_column_{i}"      : col,
+                    f"warning_threshold_{i}"  : float(col_cfg["warn"]),       # this column's own thresholds
+                    f"critical_threshold_{i}" : float(col_cfg["crit"]),
+                    f"display_order_{i}"      : order,
+                })
+                i += 1
+
+    if met_rows:
+        try:
             execute_write(
-                f"INSERT INTO {PREFIX}uc2_reconciliation_metric_config_b ({', '.join(columns)}) "
-                f"VALUES {', '.join(met_rows)}", met_params, conn=conn)
-        steps.append({"label": "Metric configs created", "state": "done", "detail": f"{len(met_rows)} metrics"})
-    except Exception as e:
-        metric_ok = False
-        steps.append({"label": "Metric configs created", "state": "error", "detail": str(e)[:160]})
+                f"""
+                INSERT INTO {PREFIX}uc2_reconciliation_metric_config_b (
+                    metric_config_id, source_fully_qualified_name,
+                    from_layer, to_layer, check_type, metric_name,
+                    source_column, target_column,
+                    warning_threshold, critical_threshold,
+                    threshold_unit, is_active, display_order,
+                    created_timestamp, created_by
+                ) VALUES {", ".join(met_rows)}
+            """,
+                met_params,
+                conn=conn,
+            )
+            met_count = i
+        except Exception as e:
+            met_err.append(str(e)[:150])
+
+    if met_err:
+        all_ok = False
+    steps.append({
+        "label" : "Metric configs created",
+        "state" : "done" if not met_err else "error",
+        "detail": f"{met_count} metrics" +
+                  (f" | {len(met_err)} errors" if met_err else ""),
+    })
 
     # ── Replace the previous configuration (only after every insert worked) ──
-    if layer_ok and check_ok and metric_ok:
+    if not (layer_err or chk_err or met_err):
         try:
-            for table_name, id_column, keep in (
-                ("uc2_layer_registry_b", "layer_id", layer_ids),
-                ("uc2_layer_check_config_b", "layer_check_config_id", check_ids),
-                ("uc2_reconciliation_metric_config_b", "metric_config_id", metric_ids),
+            for table_name, id_column, prefix, params in (
+                ("uc2_layer_registry_b", "layer_id", "layer_id_", layer_params),
+                ("uc2_layer_check_config_b", "layer_check_config_id", "layer_check_config_id_", chk_params),
+                ("uc2_reconciliation_metric_config_b", "metric_config_id", "metric_config_id_", met_params),
             ):
+                keep = [v for k, v in params.items() if k.startswith(prefix)]
                 execute_write(deactivate_previous_sql(table_name, id_column, keep), {"fqn": source_fqn}, conn=conn)
             steps.append({"label": "Replaced previous configuration", "state": "done",
                           "detail": "older layers, checks and metrics of this source are switched off"})
         except Exception as e:
             logger.error(f"deactivating the previous layer configuration failed for {source_fqn}: {e}")
+            all_ok = False
             steps.append({"label": "Replaced previous configuration", "state": "error",
                           "detail": f"the new configuration is saved but the old one is still active: {str(e)[:140]}"})
     else:
         steps.append({"label": "Replaced previous configuration", "state": "error",
                       "detail": "skipped because an insert failed; nothing was switched off"})
 
-    all_ok = all(st["state"] == "done" for st in steps)
-    conn.close()
-    return True, _result_body(steps, all_ok)
-
-
-def _result_body(steps: list, all_ok: bool):
+    # Build result modal
     step_items = []
-    for st in steps:
-        icon  = "✅" if st["state"] == "done" else "❌"
-        color = STEP_COMPLETE if st["state"] == "done" else "#ff6b6b"
+    for s in steps:
+        icon  = "✅" if s["state"] == "done" else "❌"
+        color = STEP_COMPLETE if s["state"] == "done" else "#ff6b6b"
         step_items.append(
             html.Div([
-                html.Span(icon, style={"marginRight": "10px", "fontSize": "18px"}),
-                html.Span(st["label"], style={"fontWeight": "600", "color": color, "marginRight": "12px"}),
-                html.Small(st["detail"], style=MUTED_STYLE),
-            ], style={"padding": "8px 0", "borderBottom": f"1px solid {BORDER_COLOR}"})
+                html.Span(icon, style={"marginRight": "10px",
+                                       "fontSize": "18px"}),
+                html.Span(s["label"],
+                          style={"fontWeight": "600", "color": color,
+                                 "marginRight": "12px"}),
+                html.Small(s["detail"], style=MUTED_STYLE),
+            ], style={"padding": "8px 0",
+                      "borderBottom": f"1px solid {BORDER_COLOR}"})
         )
-    return html.Div([
-        html.H5("✅ Layer onboarding complete!" if all_ok else "⚠️ Completed with errors",
-                style={"color": STEP_COMPLETE if all_ok else "#ffa500", "marginBottom": "16px"}),
+
+    summary_color = STEP_COMPLETE if all_ok else "#ffa500"
+    body = html.Div([
+        html.H5(
+            ("✅ Layer configuration updated!" if modify else "✅ Layer onboarding complete!") if all_ok
+            else "⚠️ Completed with errors",
+            style={"color": summary_color, "marginBottom": "16px"},
+        ),
         *step_items,
     ])
+
+    conn.close()
+
+    return True, body
 
 
 # ── Close modal ───────────────────────────────────────────────────────────────

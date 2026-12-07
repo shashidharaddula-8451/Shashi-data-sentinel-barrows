@@ -13,6 +13,7 @@ from db.queries import (
     get_all_layers,
     insert_layer,
     update_layer,
+    active_layer_exists,
     toggle_layer_active,
     TARGET_CATALOG,
     TARGET_SCHEMA
@@ -486,6 +487,12 @@ def save_layer(
             msg = f"Layer updated successfully."
 
         else:
+            # A layer can be registered once per source table: change the existing one with Edit
+            if active_layer_exists(source_fqn, layer_name):
+                return error_alert(
+                    f"{layer_name} is already registered for {source_fqn.split('.')[-1]}. "
+                    f"Edit the existing layer instead of adding it again."
+                ), []
             # INSERT new layer
             query = insert_layer(
                 layer_id                   = str(uuid.uuid4()),

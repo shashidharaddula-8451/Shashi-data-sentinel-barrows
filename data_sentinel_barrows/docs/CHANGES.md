@@ -10,6 +10,28 @@
 
 ---
 
+## 2026-12-07 — Agent 2 wizard: aggregate switch with per-column thresholds, no duplicate registration
+
+Files changed:
+  admin_ui/pages/layer_onboarding.py : wider wizard; source dropdown lists only tables registered in Agent 1;
+                      Survival % and Latency kept as before; Aggregate Reconciliation switch per transition
+                      opens the list of numeric columns present in BOTH layers, each with its own switch,
+                      Warn and Crit (off columns are greyed out); a table that is already configured shows
+                      "already configured" with Modify Configuration; Next (step 1) and Save are guarded;
+                      saving replaces the previous configuration by row id after all inserts succeeded.
+  admin_ui/pages/layer_registry.py : adding a layer that is already registered is refused.
+  admin_ui/db/queries.py : active_layer_exists (BRONZE and RAW count as one layer; raises if unreadable).
+  agent2/pipeline/01_reconciliation_agent.ipynb : each aggregate column is judged with its own warning and
+                      critical thresholds (newest row wins); a column without its own uses the check threshold.
+  admin_ui/tests/test_check_types.py, test_checks_have_logic.py : tests for the above.
+Not changed (reverted to the earlier logic on request): business date columns, aggregation choice, Data
+  Presence rename, latency removal, schema migration.
+Open items resolved: the same table could be registered twice.
+New open items: notebook reads layer BRONZE as RAW only through the new threshold loader; the existing
+  whole-table counts when no date column is set and the read of uc2_check_config_b remain as before.
+
+---
+
 ## 2026-11-28 — Rule-based column checks, all table checks implemented
 
 Files changed:
@@ -217,40 +239,6 @@ Files changed:
                       is not WAITING_FOR_DATA / NO_BASELINE) and "It replaces baseline <id> (<window>)". Times and
                       the 15-day threshold live in baseline_window_policy.py; tests check they equal JOB_CRONS and
                       01's MIN_BASELINE_DAYS. Dates now come from UTC, not the server's local date.
-  AGENT 2: RECONCILE EACH COLUMN ON ITS OWN, AND FIT THE WIZARD (layer_onboarding.py, 01_reconciliation_agent,
-                      db/queries.py, reconciliation.py, recon_config.py, ddl_scripts): found while checking the
-                      Barrows config saved on 4 Dec. (1) The wizard named the first layer BRONZE but the notebook
-                      only looked for RAW, so the Barrows config was skipped silently; BRONZE now counts as RAW.
-                      (2) The save never wrote the layer's business date column, and the notebook then counted or
-                      summed the WHOLE table; every layer now has a required business date column and an optional
-                      row filter (for example __END_AT IS NULL), and a layer without them is an ERROR row, never a
-                      whole-table count. For bronze_barrows_measurement the right scope is `date` + current
-                      versions, which matches silver on measurement_date row for row (1,961 rows and the same
-                      spotPlays and impressions totals on 2026-12-02); the arrival column gave 3,845 rows.
-                      (3) The column picker listed silver-only columns (media_screenCount, ...), so the bronze total
-                      came back empty; Step 2 now offers numeric columns that exist in BOTH layers (metadata and id
-                      columns excluded), one row each with its own aggregation (SUM, AVG, MIN, MAX, COUNT,
-                      COUNT_DISTINCT, NULL_COUNT; AVG by default for ratios and rates), comparison (PERCENT or
-                      ABSOLUTE) and warn/crit thresholds; the transition's aggregate threshold is only the default.
-                      (4) The notebook read thresholds from uc2_check_config_b, which does not exist, and silently
-                      used built-in defaults; it now reads uc2_layer_check_config_b per layer transition (silver to
-                      gold no longer uses the raw to silver limits), honours the wizard's on/off switches (no row for
-                      a check = switched off; no settings at all = built-in defaults, so older tables keep working),
-                      reads the metric list from uc2_reconciliation_metric_config_b and writes one result per metric
-                      with source_column, target_column, aggregation, comparison and metric_config_id. A missing
-                      column, a bad filter or a failed query is an ERROR row, not a dropped row. (5) Saving the
-                      wizard twice used to leave two active sets; it now switches off every older active layer,
-                      check and metric row of the source (by row id, after every insert worked). (6) Layout: Step 1
-                      is one card per layer (layer, catalog, schema and table in one row; date column, filter,
-                      expected survival and remove in the next), wizard width 960 -> 1240 px; the unused latency
-                      input is gone and "Data Freshness" is "Data Presence" (it only checks that rows exist).
-                      Results page: columns, aggregation and the stored deviation with its unit. Schema (additive,
-                      nullable, no data touched): layer registry row_filter; metric config aggregation and
-                      comparison; results metric_config_id, source_column, target_column, aggregation, comparison.
-                      The wizard adds them when it saves and the results table gets them on the first write
-                      (mergeSchema); the same additions are in ddl_scripts for anyone who wants them first. Not
-                      changed: the AI summary and alert notebooks (they read the results as before); Threshold
-                      Management only displays aggregation and comparison, they are set in the wizard.
 
 No table/DDL changes (uses existing custom_parameters column; per-value baseline rows).
 

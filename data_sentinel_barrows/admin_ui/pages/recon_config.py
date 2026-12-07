@@ -449,17 +449,6 @@ layout = dbc.Container([
 
 # ── Helper: Build Hierarchy Cards ──────────────────────────────────────────
 
-def _aggregation_label(aggregation, comparison, check_type) -> str:
-    """'SUM (percent)' for an aggregate metric; row count and data presence have no aggregation."""
-    if str(check_type or "").upper() != "AGGREGATE":
-        return "—"
-    def clean(v):
-        t = "" if v is None else str(v).strip()
-        return "" if t.lower() in ("none", "nan") else t
-    agg, cmp_ = clean(aggregation) or "SUM", clean(comparison) or "PERCENT"      # blank = the defaults
-    return f"{agg} ({cmp_.lower()})"
-
-
 def build_hierarchy(df, table_filter=None):
     """
     Builds the visual hierarchy from the joined query result.
@@ -619,11 +608,6 @@ def build_hierarchy(df, table_filter=None):
                                     tgt_col,
                                     style={"fontSize": "11px", "color": "#aaaaaa"}
                                 ),
-                                html.Td(
-                                    _aggregation_label(mrow.get("aggregation"), mrow.get("comparison"),
-                                                       mrow.get("check_type")),
-                                    style={"fontSize": "11px", "color": "#aaaaaa"}
-                                ),
                                 html.Td(warn_display, style={"fontSize": "12px"}),
                                 html.Td(crit_display, style={"fontSize": "12px"}),
                                 html.Td(
@@ -674,7 +658,6 @@ def build_hierarchy(df, table_filter=None):
                                 html.Th("Metric",         style={"fontSize": "11px", "color": "#aaaaaa", "fontWeight": "normal"}),
                                 html.Th("Source Column",  style={"fontSize": "11px", "color": "#aaaaaa", "fontWeight": "normal"}),
                                 html.Th("Target Column",  style={"fontSize": "11px", "color": "#aaaaaa", "fontWeight": "normal"}),
-                                html.Th("Aggregation",    style={"fontSize": "11px", "color": "#aaaaaa", "fontWeight": "normal"}),
                                 html.Th("Warn",           style={"fontSize": "11px", "color": "#aaaaaa", "fontWeight": "normal"}),
                                 html.Th("Critical",       style={"fontSize": "11px", "color": "#aaaaaa", "fontWeight": "normal"}),
                                 html.Th("Active",         style={"fontSize": "11px", "color": "#aaaaaa", "fontWeight": "normal", "textAlign": "center"}),
