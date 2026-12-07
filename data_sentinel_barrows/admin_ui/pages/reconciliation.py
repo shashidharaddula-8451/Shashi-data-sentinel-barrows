@@ -18,9 +18,7 @@ from components.alerts import (
     STATUS_EMOJI,
     STATUS_COLOR,
     fmt_number,
-    fmt_deviation,
     fmt_threshold,
-    compute_signed_deviation,
     ag_grid_props,
     AG_STATUS_CELL_STYLE_JS,
 )
@@ -28,6 +26,45 @@ from components.alerts import (
 logger = logging.getLogger(__name__)
 
 dash.register_page(__name__, path="/reconciliation", name="Reconciliation")
+
+
+def _clean(value) -> str:
+    text = "" if value is None else str(value).strip()
+    return "" if text.lower() in ("none", "nan", "nat") else text
+
+
+def _columns_text(source_column, target_column) -> str:
+    src, tgt = _clean(source_column), _clean(target_column)
+    if not src and not tgt:
+        return "—"
+    return src if (not tgt or src == tgt) else f"{src} → {tgt}"
+
+
+def _aggregation_text(aggregation, comparison) -> str:
+    agg, cmp_ = _clean(aggregation), _clean(comparison)
+    return f"{agg} ({cmp_.lower()})" if agg and cmp_ else (agg or "—")
+
+
+def _judged_deviation(stored, source, target, expected, comparison=None) -> str:
+    """
+    The deviation the agent judged the status on (stored deviation_percentage), with a sign for direction:
+    minus when the target is below what it should be (the expected value, else the source), plus when above.
+    Not recalculated here, so the screen always agrees with the status. ABSOLUTE comparisons show a plain
+    difference, everything else a percentage.
+    """
+    try:
+        dev = float(stored)
+    except (TypeError, ValueError):
+        return "—"
+    if dev != dev:                                            # NaN
+        return "—"
+    try:
+        reference = float(expected) if expected is not None and str(expected) not in ("nan", "None") else float(source)
+        dev = -abs(dev) if float(target) < reference else abs(dev)
+    except (TypeError, ValueError):
+        dev = abs(dev)
+    text = f"{dev:+.2f}" if dev else "0.00"
+    return text if _clean(comparison).upper() == "ABSOLUTE" else f"{text} %"
 
 layout = dbc.Container([
 
@@ -269,24 +306,19 @@ def load_recon_details(selected_rows):
             src_raw      = r.get("source_value")
             tgt_raw      = r.get("target_value")
             exp_raw      = r.get("expected_value")
-            dev_raw      = r.get("deviation_pct")
-
-            # For reconciliation checks deviation sign matters:
-            # RAW_TO_SILVER_ROW_COUNT: target < source = negative (drop)
-            # SILVER_TO_GOLD_AGGREGATE: target != source = could be either
-            signed_dev = compute_signed_deviation(tgt_raw, exp_raw, check_type)
-            if signed_dev is None:
-                signed_dev = compute_signed_deviation(tgt_raw, src_raw, check_type)
 
             table_rows.append({
                 "from_layer"     : str(r.get("from_layer", "")),
                 "to_layer"       : str(r.get("to_layer", "")),
                 "check_type"     : check_type,
                 "metric_name"    : str(r.get("metric_name", "")),
+                "columns"        : _columns_text(r.get("source_column"), r.get("target_column")),
+                "aggregation"    : _aggregation_text(r.get("aggregation"), r.get("comparison")),
                 "check_status"   : check_status,
                 "source_value"   : fmt_number(src_raw),
                 "target_value"   : fmt_number(tgt_raw),
-                "deviation_pct"  : fmt_deviation(signed_dev, check_type),
+                "deviation_pct"  : _judged_deviation(r.get("deviation_pct"), src_raw, tgt_raw, exp_raw,
+                                                     r.get("comparison")),
                 "warn_threshold" : fmt_threshold(r.get("threshold_warning")),
                 "crit_threshold" : fmt_threshold(r.get("threshold_critical")),
                 "agent1_status"  : str(r.get("agent1_overall_status", ""))
@@ -300,12 +332,14 @@ def load_recon_details(selected_rows):
                     {"field": "from_layer",      "headerName": "From", "minWidth": 150},
                     {"field": "to_layer",        "headerName": "To",   "minWidth": 150},
                     {"field": "check_type",      "headerName": "Check",   "flex": 1, "minWidth": 200},
-                    {"field": "metric_name",     "headerName": "Metric",  "flex": 1, "minWidth": 220},
+                    {"field": "metric_name",     "headerName": "Metric",  "flex": 1, "minWidth": 200},
+                    {"field": "columns",         "headerName": "Columns (source → target)", "minWidth": 220},
+                    {"field": "aggregation",     "headerName": "Aggregation", "minWidth": 150},
                     {"field": "check_status",    "headerName": "Status",  "minWidth": 150,
                      "cellStyle": {"function": AG_STATUS_CELL_STYLE_JS}},
-                    {"field": "source_value",    "headerName": "Source",  "width": 110},
-                    {"field": "target_value",    "headerName": "Target",  "width": 110},
-                    {"field": "deviation_pct",   "headerName": "Dev %",   "width": 110},
+                    {"field": "source_value",    "headerName": "Source",  "width": 120},
+                    {"field": "target_value",    "headerName": "Target",  "width": 120},
+                    {"field": "deviation_pct",   "headerName": "Deviation", "width": 120},
                     {"field": "warn_threshold",  "headerName": "Warn",    "width": 110},
                     {"field": "crit_threshold",  "headerName": "Crit",    "width": 110},
                     {"field": "agent1_status",   "headerName": "Validation Agent", "minWidth": 150,

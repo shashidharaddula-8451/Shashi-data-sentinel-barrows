@@ -344,3 +344,231 @@ def test_validation_keeps_the_newest_row_when_a_check_is_active_twice():
     # the caller keeps the first row per check, which is now the newest one
     assert "key not in unique_tv_lookup" in VALIDATION and "unique_tv_lookup[key] = tv" in VALIDATION
     assert "if key in seen_col_pairs:" in VALIDATION
+
+
+# ── Agent 2: per-metric reconciliation (notebook logic run against fake layers) ──
+
+def _agent2_notebook():
+    nb = json.loads((ADMIN_UI.parent / "agent2" / "pipeline" / "01_reconciliation_agent.ipynb").read_text())
+    return ["".join(c["source"]) for c in nb["cells"]]
+
+
+A2_CELLS = _agent2_notebook()
+A2_CHECKS = A2_CELLS[14]
+A2_HELPERS = A2_CELLS[11]
+A2_LOADERS = A2_CELLS[8]
+
+
+def _agent2():
+    """The notebook's loader, helper and check cells executed with plain-Python stand-ins for Spark."""
+    import datetime as dt
+    import logging
+    import re
+    import uuid
+    consts = A2_CELLS[5]
+    consts = consts[consts.index("STATUS_PASS"):consts.index("# ── Output Table Schemas")]
+    ns = {"json": json, "re": re, "uuid": uuid, "date": dt.date, "datetime": dt.datetime, "F": None,
+          "spark": None, "logger": logging.getLogger("a2"), "LAYER_REGISTRY": "t", "LAYER_CHECK_CONFIG": "t",
+          "METRIC_CONFIG": "t"}
+    exec(consts, ns)
+    for cell in (A2_LOADERS, A2_HELPERS, A2_CHECKS):
+        exec(cell, ns)
+    return ns
+
+
+def test_the_wizards_bronze_layer_is_the_notebooks_raw_layer():
+    ns = _agent2()
+    assert ns["canon_layer"]("BRONZE") == "RAW" and ns["canon_layer"](" silver ") == "SILVER"
+    assert 'layers.get("RAW"' in A2_CHECKS and "BRONZE" not in A2_CHECKS.replace("(BRONZE)", "")
+
+
+def test_thresholds_come_from_the_transition_and_a_missing_switch_means_off():
+    ns = _agent2()
+    pick = ns["pick_check_config"]
+    rows = [
+        {"check_type": "ROW_COUNT", "from_layer": "BRONZE", "to_layer": "SILVER",
+         "default_warning_threshold": 5, "default_critical_threshold": 10, "threshold_unit": "PERCENTAGE"},
+        {"check_type": "AGGREGATE", "from_layer": "SILVER", "to_layer": "GOLD",
+         "default_warning_threshold": 0.2, "default_critical_threshold": 1, "threshold_unit": "PERCENTAGE"},
+    ]
+    rc = pick(rows, "ROW_COUNT", "RAW", "SILVER")
+    assert (rc["enabled"], rc["warning"], rc["critical"]) == (True, 5.0, 10.0)        # BRONZE row found for RAW
+    sg = pick(rows, "AGGREGATE", "SILVER", "GOLD")
+    assert (sg["warning"], sg["critical"]) == (0.2, 1.0)                              # its own, not raw -> silver
+    off = pick(rows, "FRESHNESS", "RAW", "SILVER")
+    assert off["enabled"] is False and "not switched on" in off["source"]             # other settings exist, none for this
+    assert pick(rows, "ROW_COUNT", "SILVER", "GOLD")["enabled"] is False
+    legacy = pick([], "ROW_COUNT", "SILVER", "GOLD")                                  # no configuration at all
+    assert legacy["enabled"] is True and (legacy["warning"], legacy["critical"]) == (0.0, 5.0)
+    assert "built-in default" in legacy["source"]
+
+
+def test_metric_configs_are_per_column_newest_wins_and_blank_means_sum_and_percent():
+    ns = _agent2()
+    rows = [
+        {"metric_config_id": "old", "check_type": "AGGREGATE", "from_layer": "BRONZE", "to_layer": "SILVER",
+         "metric_name": "spotPlays", "source_column": "spotPlays", "target_column": "spotPlays",
+         "warning_threshold": 9, "critical_threshold": 9, "created_timestamp": "2026-12-02 10:00:00"},
+        {"metric_config_id": "new", "check_type": "AGGREGATE", "from_layer": "BRONZE", "to_layer": "SILVER",
+         "metric_name": "spotPlays", "source_column": "spotPlays", "target_column": "spotPlays",
+         "aggregation": "SUM", "comparison": "PERCENT", "warning_threshold": 0.1, "critical_threshold": 1,
+         "created_timestamp": "2026-12-04 10:00:00", "display_order": 2},
+        {"metric_config_id": "avg", "check_type": "AGGREGATE", "from_layer": "BRONZE", "to_layer": "SILVER",
+         "metric_name": "frequency", "source_column": "frequency", "target_column": "frequency",
+         "aggregation": "AVG", "comparison": "ABSOLUTE", "warning_threshold": 2, "critical_threshold": 5,
+         "display_order": 3},
+        {"metric_config_id": "rc", "check_type": "ROW_COUNT", "from_layer": "BRONZE", "to_layer": "SILVER",
+         "metric_name": "row_count_survival_rate"},
+        {"metric_config_id": "elsewhere", "check_type": "AGGREGATE", "from_layer": "SILVER", "to_layer": "GOLD",
+         "metric_name": "x"},
+    ]
+    metrics = ns["pick_metric_configs"](rows, "RAW", "SILVER")
+    assert [m["metric_config_id"] for m in metrics] == ["new", "avg"]                 # newest copy, in display order
+    assert (metrics[0]["warning"], metrics[0]["critical"]) == (0.1, 1)
+    assert (metrics[1]["aggregation"], metrics[1]["comparison"]) == ("AVG", "ABSOLUTE")
+    blank = ns["pick_metric_configs"]([{"check_type": "AGGREGATE", "from_layer": "RAW", "to_layer": "SILVER",
+                                        "metric_name": "impressions"}], "RAW", "SILVER")[0]
+    assert (blank["aggregation"], blank["comparison"], blank["source_column"], blank["target_column"]) == (
+        "SUM", "PERCENT", "impressions", "impressions")
+
+
+def test_deviation_and_status_rules():
+    ns = _agent2()
+    cmp_, status = ns["compare_values"], ns["status_for"]
+    assert cmp_(100.0, 95.0) == 5.0 and cmp_(100.0, 105.0) == 5.0                     # either direction
+    assert cmp_(0.0, 0.0) == 0.0 and cmp_(0.0, 7.0) == 100.0
+    assert cmp_(100.0, 97.5, "ABSOLUTE") == 2.5
+    assert cmp_(None, None) == 0.0 and cmp_(5.0, None) == 100.0
+    assert status(0.5, 2, 5) == "PASS" and status(2, 2, 5) == "WARNING" and status(5, 2, 5) == "CRITICAL"
+    assert status(0.5, None, None) == "PASS"
+
+
+def test_a_row_filter_is_a_plain_condition():
+    ns = _agent2()
+    ok = ns["validate_row_filter"]
+    assert ok("__END_AT IS NULL") == "__END_AT IS NULL"
+    assert ok("`status` = 'ACTIVE' AND amount > 0") == "`status` = 'ACTIVE' AND amount > 0"
+    assert ok("") == "" and ok(None) == ""
+    for bad in ("1 = 1; DROP TABLE x", "x IN (SELECT 1)", "a = 1 -- comment", "a = 1 UNION b",
+                "a = 1 /* x */", "DELETE FROM t", "a = 1 OR exists(select 1)", "a = ${x}"):
+        try:
+            ok(bad)
+        except ns["ScopeError"]:
+            continue
+        raise AssertionError(f"accepted {bad!r}")
+
+
+def _metric_run(ns, layers, metrics, values, thresholds=(2.0, 5.0)):
+    """_check_metrics with the Spark reads replaced by a dict of (layer, column, aggregation) -> value."""
+    class Frame:
+        def __init__(self, layer):
+            self.layer = layer
+    ns["load_check_thresholds"] = lambda *a, **k: {"enabled": True, "warning": thresholds[0],
+                                                   "critical": thresholds[1], "unit": "PERCENTAGE",
+                                                   "source": "layer check config"}
+    ns["load_metric_configs"] = lambda *a, **k: metrics
+
+    def scoped(layer, day):
+        if not layer.get("business_date_column"):
+            raise ns["ScopeError"](f"no business date configured for {layer['layer_name']}")
+        return Frame(layer["layer_name"])
+
+    def aggregate(frame, column, aggregation):
+        key = (frame.layer, column, aggregation)
+        if key not in values:
+            raise ns["ScopeError"](f"column {column} not found")
+        return values[key]
+
+    ns["scoped_df"], ns["aggregate_value"] = scoped, aggregate
+    import datetime as dt
+    return ns["_check_metrics"]("src", layers, "RAW", "SILVER", "RAW_TO_SILVER_AGGREGATE",
+                                dt.date(2026, 12, 2), {"available": False}, "run")
+
+
+LAYERS = {"RAW": {"layer_name": "BRONZE", "business_date_column": "date", "row_filter": "__END_AT IS NULL"},
+          "SILVER": {"layer_name": "SILVER", "business_date_column": "measurement_date"}}
+
+
+def _metric(name, agg="SUM", cmp="PERCENT", warn=None, crit=None, source=None, target=None):
+    return {"metric_config_id": f"id-{name}", "metric_name": name, "source_column": source or name,
+            "target_column": target or name, "aggregation": agg, "comparison": cmp, "warning": warn,
+            "critical": crit, "unit": None, "display_order": 0}
+
+
+def test_each_column_is_reconciled_on_its_own_with_its_own_thresholds():
+    ns = _agent2()
+    values = {("BRONZE", "spotPlays", "SUM"): 1921082.0, ("SILVER", "spotPlays", "SUM"): 1921082.0,
+              ("BRONZE", "impressions", "SUM"): 1537289.0, ("SILVER", "impressions", "SUM"): 1537289.0,
+              ("BRONZE", "reach", "SUM"): 1000.0, ("SILVER", "reach", "SUM"): 995.0,           # 0.5 % apart
+              ("BRONZE", "uptime", "AVG"): 98.0, ("SILVER", "uptime", "AVG"): 97.0}             # 1 point apart
+    results = _metric_run(ns, LAYERS, [
+        _metric("spotPlays"), _metric("impressions"),
+        _metric("reach", warn=2, crit=5),                  # 0.5 % is fine at 2 / 5 ...
+        _metric("reachStrict", source="reach", target="reach", warn=0.1, crit=1),   # ... and a warning at 0.1 / 1
+        _metric("uptime", agg="AVG", cmp="ABSOLUTE", warn=0.5, crit=2),
+    ], values)
+    by = {r["metric_name"]: r for r in results}
+    assert by["spotPlays"]["check_status"] == "PASS" and by["spotPlays"]["deviation_percentage"] == 0.0
+    assert by["impressions"]["check_status"] == "PASS"
+    assert by["reach"]["check_status"] == "PASS" and by["reachStrict"]["check_status"] == "WARNING"
+    assert by["reach"]["deviation_percentage"] == by["reachStrict"]["deviation_percentage"] == 0.5
+    assert by["uptime"]["check_status"] == "WARNING" and by["uptime"]["deviation_percentage"] == 1.0
+    one = by["spotPlays"]
+    assert (one["source_value"], one["target_value"]) == (1921082.0, 1921082.0)
+    assert (one["source_column"], one["target_column"], one["aggregation"], one["comparison"]) == (
+        "spotPlays", "spotPlays", "SUM", "PERCENT")
+    assert one["metric_config_id"] == "id-spotPlays" and one["from_layer"] == "RAW" and one["to_layer"] == "SILVER"
+    assert "thresholds_from" in json.loads(one["check_detail"])
+
+
+def test_a_metric_that_cannot_be_computed_is_an_error_row_not_a_missing_row():
+    ns = _agent2()
+    values = {("BRONZE", "spotPlays", "SUM"): 10.0, ("SILVER", "spotPlays", "SUM"): 10.0}
+    results = _metric_run(ns, LAYERS, [_metric("spotPlays"), _metric("media_screenCount")], values)
+    assert [r["check_status"] for r in results] == ["PASS", "ERROR"]
+    bad = results[1]
+    assert "media_screenCount" in json.loads(bad["check_detail"])["error"] and bad["deviation_percentage"] is None
+    assert bad["source_column"] == "media_screenCount"
+
+
+def test_a_layer_without_a_business_date_is_an_error_never_a_whole_table_count():
+    ns = _agent2()
+    layers = {"RAW": {"layer_name": "BRONZE", "business_date_column": None},
+              "SILVER": LAYERS["SILVER"]}
+    results = _metric_run(ns, layers, [_metric("spotPlays"), _metric("impressions")], {})
+    assert [r["check_status"] for r in results] == ["ERROR", "ERROR"]
+    assert all("no business date configured" in json.loads(r["check_detail"])["error"] for r in results)
+    scope = A2_HELPERS[A2_HELPERS.index("def scoped_df"):A2_HELPERS.index("def layer_row_count")]
+    assert "no business date configured" in scope and "df.count()" not in scope
+
+
+def _row_count_run(ns, raw_count, silver_count, cfg=None):
+    import datetime as dt
+    ns["load_check_thresholds"] = lambda *a, **k: cfg or {"enabled": True, "warning": 5.0, "critical": 15.0,
+                                                          "unit": "PERCENTAGE", "source": "layer check config"}
+    counts = {"BRONZE": raw_count, "SILVER": silver_count}
+    ns["layer_row_count"] = lambda layer, day: counts[layer["layer_name"]]
+    layers = {"RAW": {"layer_name": "BRONZE", "business_date_column": "date"},
+              "SILVER": {"layer_name": "SILVER", "business_date_column": "measurement_date",
+                         "expected_survival_rate": 0.92}}
+    return ns["check_raw_to_silver_row_count"]("src", layers, dt.date(2026, 12, 2), {"available": False}, "run")
+
+
+def test_row_count_uses_the_scoped_counts_and_flags_a_drop_only():
+    ns = _agent2()
+    same = _row_count_run(ns, 1961, 1961)                    # bronze `date` + current rows vs silver, 2026-12-02
+    assert same["check_status"] == "PASS" and (same["source_value"], same["target_value"]) == (1961.0, 1961.0)
+    wrong_scope = _row_count_run(ns, 3845, 1961)             # bronze by arrival day: 51 % survival, flagged
+    assert wrong_scope["check_status"] == "CRITICAL"
+    assert _row_count_run(ns, 1000, 800)["check_status"] == "WARNING"      # 80 % vs 92 % expected: 13 % below
+    assert _row_count_run(ns, 1000, 780)["check_status"] == "CRITICAL"     # 78 %: 15.2 % below, past the 15 % limit
+    no_raw = _row_count_run(ns, 0, 0)
+    assert no_raw["check_status"] == "ERROR" and "no raw rows" in json.loads(no_raw["check_detail"])["error"]
+    off = _row_count_run(ns, 10, 10, cfg={"enabled": False, "source": "not switched on for this transition"})
+    assert off is None                                        # switched off in the wizard: nothing recorded
+
+
+def test_the_reconciliation_results_table_gets_the_new_columns_when_written():
+    assert 'option("mergeSchema", "true")' in A2_CELLS[17]
+    for column in ("metric_config_id", "source_column", "target_column", "aggregation", "comparison"):
+        assert f'StructField("{column}"' in A2_CELLS[5]

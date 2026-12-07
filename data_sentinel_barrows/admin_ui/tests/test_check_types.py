@@ -1,4 +1,5 @@
 import importlib
+import json
 import pathlib
 from datetime import date
 import sys
@@ -1149,3 +1150,290 @@ def test_step4_and_review_never_break_when_the_extra_queries_fail(monkeypatch):
         assert "First check" in page and "Continues from" not in page and "It replaces baseline" not in page
     assert onboarding._last_validated_day("c.s.t") is None
     assert onboarding._active_baseline_summary("c.s.t") is None
+
+
+# ── Agent 2: Layer Recon Wizard, per-metric reconciliation, queries ──────────
+
+BRONZE_COLUMNS = [("id", "bigint"), ("date", "date"), ("updated", "timestamp"), ("__START_AT", "string"),
+                  ("__END_AT", "string"), ("averageDwellSeconds", "double"), ("frequency", "double"),
+                  ("impressions", "bigint"), ("reach", "bigint"), ("reachPercent", "double"), ("sov", "double"),
+                  ("spotPlays", "bigint"), ("uptime", "double"), ("placementId", "string"),
+                  ("store", "struct<a:int>")]
+SILVER_COLUMNS = [("measurement_date", "date"), ("placementId", "string"), ("averageDwellSeconds", "double"),
+                  ("frequency", "double"), ("impressions", "bigint"), ("reach", "bigint"),
+                  ("reachPercent", "double"), ("sov", "double"), ("spotPlays", "bigint"), ("uptime", "double"),
+                  ("media_screenCount", "int"), ("media_resolution_width", "int"),
+                  ("media_resolution_height", "int"), ("media_duration", "double"), ("_commit_version", "bigint")]
+
+
+@pytest.fixture
+def layer_page(monkeypatch):
+    try:
+        return importlib.import_module("pages.layer_onboarding")
+    except ImportError as exc:
+        pytest.skip(f"layer wizard not importable here: {exc}")
+
+
+def test_default_scope_is_the_day_a_row_belongs_to_and_only_current_versions(layer_page):
+    # bronze: `date` + current versions matches silver `measurement_date` row for row (not the arrival day)
+    assert layer_page.suggest_scope("bronze_barrows_measurement", BRONZE_COLUMNS) == ("date", "__END_AT IS NULL")
+    assert layer_page.suggest_scope("silver_barrows_measurement", SILVER_COLUMNS) == ("measurement_date", "")
+    only_arrival = [("id", "bigint"), ("__START_AT", "string"), ("__END_AT", "string")]
+    assert layer_page.suggest_scope("t", only_arrival) == ("__START_AT", "")        # arrival day keeps all versions
+
+
+def test_only_columns_in_both_layers_are_offered_and_metadata_and_ids_are_not(layer_page):
+    both, target_only = layer_page.metric_candidates(BRONZE_COLUMNS, SILVER_COLUMNS)
+    assert [c["source_column"] for c in both] == [
+        "averageDwellSeconds", "frequency", "impressions", "reach", "reachPercent", "sov", "spotPlays", "uptime"]
+    assert target_only == ["media_screenCount", "media_resolution_width", "media_resolution_height", "media_duration"]
+    assert "_commit_version" not in target_only and not any(c["source_column"] == "id" for c in both)
+    mixed = layer_page.metric_candidates([("Reach", "int"), ("store_id", "bigint"), ("storeId", "int")],
+                                         [("reach", "int"), ("store_id", "bigint"), ("storeId", "int")])[0]
+    assert mixed == [{"source_column": "Reach", "target_column": "reach", "dtype": "INT"}]      # matched in any case
+
+
+def test_ratios_default_to_avg_and_counts_to_sum(layer_page):
+    for name in ("spotPlays", "impressions", "reach", "media_screenCount"):
+        assert layer_page.default_aggregation(name) == "SUM", name
+    for name in ("frequency", "sov", "reachPercent", "averageDwellSeconds", "uptime", "hit_rate"):
+        assert layer_page.default_aggregation(name) == "AVG", name
+
+
+def test_the_wizard_accepts_only_plain_row_filters(layer_page):
+    assert layer_page.validate_row_filter("  __END_AT IS NULL ") == "__END_AT IS NULL"
+    assert layer_page.validate_row_filter("") == ""
+    for bad in ("1=1; DROP TABLE t", "x IN (SELECT 1)", "a=1 -- x", "a=1 UNION b"):
+        with pytest.raises(ValueError):
+            layer_page.validate_row_filter(bad)
+
+
+def test_step1_is_one_card_per_layer_with_its_own_date_column_and_filter(layer_page):
+    layers = [{"layer_name": "SILVER", "catalog": "comms_media_prd", "schema": "exposure_data_asset",
+               "table": "silver_barrows_measurement", "survival_rate": 92, "date_column": "measurement_date",
+               "row_filter": ""}]
+    page = layer_page.build_step1({"source_fqn": "c.s.bronze", "date_column": "date", "row_filter": "__END_AT IS NULL"},
+                                  layers)
+    text = _all_text(page)
+    for needle in ("lo-source-datecol", "lo-source-filter", "lo-layer-datecol", "lo-layer-filter",
+                   "comms_media_prd.exposure_data_asset.silver_barrows_measurement"):
+        assert needle in text, needle
+    assert "lo-layer-latency" not in text and "Latency" not in text            # nothing compared it: gone
+    # the table picker has its own row, wide enough for catalog, schema and table
+    assert '"md": 4' in text and layer_page.WIZARD_WIDTH["maxWidth"] == "1240px"
+
+
+def test_step2_lists_one_row_per_shared_column_with_aggregation_and_thresholds(layer_page, monkeypatch):
+    monkeypatch.setattr(layer_page, "_describe_columns",
+                        lambda fqn: BRONZE_COLUMNS if fqn.endswith("bronze_t") else SILVER_COLUMNS)
+    layers = [{"layer_name": "SILVER", "fqn": "c.s.silver_t"}]
+    text = _all_text(layer_page.build_step2(layers, {}, "c.s.bronze_t"))
+    for column in ("spotPlays", "impressions", "frequency", "uptime"):
+        assert f"BRONZE_SILVER||{column}||{column}" in text, column
+    for hidden in ("media_screenCount", "_commit_version"):
+        assert f"||{hidden}||" not in text
+    assert "Only in the target, so not offered: media_screenCount" in text
+    assert "Data Presence" in text and "does not measure how late" in text and "lo-agg-columns" not in text
+    # additive columns start switched on, ratios off
+    page = layer_page.build_step2(layers, {}, "c.s.bronze_t")
+    def switch(col):
+        return _find(page, {"type": "lo-metric-enabled", "index": f"BRONZE_SILVER||{col}||{col}"})["value"]
+    assert switch("spotPlays") is True and switch("frequency") is False
+
+
+def _step2_form(layer_page, rows, checks=None):
+    """Call next_step2 the way Dash would: rows = [(index, enabled, agg, cmp, warn, crit)]."""
+    check_ids = [{"index": f"BRONZE_SILVER__{c}"} for c in ("ROW_COUNT", "AGGREGATE", "FRESHNESS")]
+    enabled = (checks or {}).get("enabled", [True, True, True])
+    return layer_page.next_step2(
+        1, enabled, check_ids, [5, 2, None], [10, 5, None],
+        [r[1] for r in rows], [{"index": r[0]} for r in rows], [r[2] for r in rows], [r[3] for r in rows],
+        [r[4] for r in rows], [r[5] for r in rows], {})
+
+
+def test_step2_keeps_each_metric_with_its_own_choices(layer_page):
+    idx_a, idx_b = "BRONZE_SILVER||spotPlays||spotPlays", "BRONZE_SILVER||frequency||frequency"
+    step, checks, alert = _step2_form(layer_page, [(idx_a, True, "SUM", "PERCENT", 0.1, 1),
+                                                   (idx_b, False, "AVG", "ABSOLUTE", 2, 5)])
+    assert step == 3
+    metrics = checks["BRONZE_SILVER"]["AGGREGATE"]["metrics"]
+    assert metrics[0] == {"source_column": "spotPlays", "target_column": "spotPlays", "enabled": True,
+                          "aggregation": "SUM", "comparison": "PERCENT", "warn": 0.1, "crit": 1.0}
+    assert metrics[1]["enabled"] is False and metrics[1]["aggregation"] == "AVG"
+    assert checks["BRONZE_SILVER"]["FRESHNESS"]["warn"] == 0.0           # data presence has no threshold
+
+
+def test_step2_refuses_an_aggregate_check_with_no_column_or_warn_above_crit(layer_page):
+    idx = "BRONZE_SILVER||spotPlays||spotPlays"
+    out = _step2_form(layer_page, [(idx, False, "SUM", "PERCENT", 2, 5)])
+    assert out[0] is sys.modules["dash"].no_update and "no column is selected" in _all_text(out[2])
+    out = _step2_form(layer_page, [(idx, True, "SUM", "PERCENT", 9, 5)])
+    assert out[0] is sys.modules["dash"].no_update and "warning above its critical" in _all_text(out[2])
+    off = _step2_form(layer_page, [(idx, False, "SUM", "PERCENT", 2, 5)], {"enabled": [True, False, True]})
+    assert off[0] == 3                                                       # aggregate switched off: no column needed
+
+
+@pytest.fixture
+def layer_save(monkeypatch, layer_page):
+    env = types.SimpleNamespace(writes=[], fail_on=None, closed=False)
+    conn = types.SimpleNamespace(close=lambda: setattr(env, "closed", True))
+    monkeypatch.setattr(layer_page, "get_connection", lambda: conn)
+    monkeypatch.setattr(layer_page, "ensure_agent2_schema", lambda c=None: [])
+    monkeypatch.setattr(layer_page, "table_columns",
+                        lambda table: {"row_filter", "aggregation", "comparison"})
+
+    def write(sql, params=None, conn=None):
+        if env.fail_on and env.fail_on in sql:
+            raise RuntimeError("boom")
+        env.writes.append((sql, params or {}))
+        return True
+
+    monkeypatch.setattr(layer_page, "execute_write", write)
+    return env
+
+
+SAVE_SOURCE = {"source_fqn": "c.s.bronze_t", "date_column": "date", "row_filter": "__END_AT IS NULL"}
+SAVE_LAYERS = [{"layer_name": "SILVER", "catalog": "c", "schema": "s", "table": "silver_t", "fqn": "c.s.silver_t",
+                "survival_rate": 92, "latency": 120, "date_column": "measurement_date", "row_filter": ""}]
+SAVE_CHECKS = {"BRONZE_SILVER": {
+    "ROW_COUNT": {"enabled": True, "warn": 5, "crit": 10},
+    "AGGREGATE": {"enabled": True, "warn": 2, "crit": 5, "metrics": [
+        {"source_column": "spotPlays", "target_column": "spotPlays", "enabled": True,
+         "aggregation": "SUM", "comparison": "PERCENT", "warn": 0.1, "crit": 1.0},
+        {"source_column": "frequency", "target_column": "frequency", "enabled": False,
+         "aggregation": "AVG", "comparison": "PERCENT", "warn": 2, "crit": 5}]},
+    "FRESHNESS": {"enabled": True, "warn": 0, "crit": 0}}}
+
+
+def test_saving_writes_the_date_column_filter_and_one_metric_row_per_chosen_column(layer_page, layer_save):
+    started, body = layer_page.execute_onboarding(1, SAVE_SOURCE, SAVE_LAYERS, SAVE_CHECKS)
+    assert started and "Layer onboarding complete" in _all_text(body) and layer_save.closed
+    inserts = [w for w in layer_save.writes if w[0].lstrip().startswith("INSERT")]
+    layer_sql, layer_params = inserts[0]
+    assert "uc2_layer_registry_b" in layer_sql and "business_date_column" in layer_sql and "row_filter" in layer_sql
+    assert layer_params["business_date_column_0"] == "date" and layer_params["row_filter_0"] == "__END_AT IS NULL"
+    assert layer_params["business_date_column_1"] == "measurement_date" and layer_params["row_filter_1"] is None
+    assert layer_params["layer_name_0"] == "BRONZE" and json.loads(layer_params["recon_metrics_1"]) == ["spotPlays"]
+    metric_sql, metric_params = inserts[2]
+    assert "uc2_reconciliation_metric_config_b" in metric_sql and "aggregation" in metric_sql
+    assert sum(1 for k in metric_params if k.startswith("metric_config_id_")) == 3   # row count, presence, spotPlays
+    assert "spotPlays" in metric_params.values() and "frequency" not in metric_params.values()   # off = not saved
+    spot = next(i for i in range(3) if metric_params.get(f"source_column_{i}") == "spotPlays")
+    assert (metric_params[f"aggregation_{spot}"], metric_params[f"comparison_{spot}"]) == ("SUM", "PERCENT")
+    assert (metric_params[f"warning_threshold_{spot}"], metric_params[f"critical_threshold_{spot}"]) == (0.1, 1.0)
+
+
+def test_saving_again_replaces_the_old_configuration_after_the_inserts(layer_page, layer_save):
+    layer_page.execute_onboarding(1, SAVE_SOURCE, SAVE_LAYERS, SAVE_CHECKS)
+    kinds = ["INSERT" if w[0].lstrip().startswith("INSERT") else "UPDATE" for w in layer_save.writes]
+    assert kinds == ["INSERT", "INSERT", "INSERT", "UPDATE", "UPDATE", "UPDATE"]    # switched off only after all inserts
+    for sql, params in layer_save.writes[3:]:
+        assert "SET is_active = false" in sql and "source_fully_qualified_name = :fqn" in sql
+        assert "NOT IN (" in sql and params == {"fqn": "c.s.bronze_t"}
+    new_layer_ids = [v for k, v in layer_save.writes[0][1].items() if k.startswith("layer_id_")]
+    assert all(i in layer_save.writes[3][0] for i in new_layer_ids)                # the rows just written are kept
+
+
+def test_a_failed_insert_switches_nothing_off(layer_page, layer_save):
+    layer_save.fail_on = "uc2_reconciliation_metric_config_b"
+    _, body = layer_page.execute_onboarding(1, SAVE_SOURCE, SAVE_LAYERS, SAVE_CHECKS)
+    text = _all_text(body)
+    assert "Completed with errors" in text and "nothing was switched off" in text
+    assert not any(w[0].lstrip().startswith("UPDATE") for w in layer_save.writes)
+
+
+def test_deactivation_only_accepts_real_row_ids(layer_page):
+    good = "0b8b8c1e-2a4f-4b7a-9d1e-5f0a1b2c3d4e"
+    assert good in layer_page.deactivate_previous_sql("uc2_layer_registry_b", "layer_id", [good])
+    with pytest.raises(ValueError):
+        layer_page.deactivate_previous_sql("uc2_layer_registry_b", "layer_id", ["x'; DROP TABLE t; --"])
+
+
+class _DescribeRow:
+    def __init__(self, values):
+        self.iloc = values
+
+
+class _Describe:
+    def __init__(self, names):
+        self.rows = [[n, "string", ""] for n in names]
+        self.empty = not names
+
+    def iterrows(self):
+        return iter((i, _DescribeRow(r)) for i, r in enumerate(self.rows))
+
+
+@pytest.fixture
+def agent2_queries(monkeypatch):
+    queries = importlib.import_module("db.queries")
+    env = types.SimpleNamespace(tables={}, writes=[], module=queries)
+    queries._COLUMN_CACHE.clear()
+
+    def describe(sql, params=None, conn=None):
+        table = sql.split("DESCRIBE TABLE ")[1].strip()
+        if table not in env.tables:
+            raise RuntimeError("table not found")
+        return _Describe(env.tables[table])
+
+    monkeypatch.setattr(queries, "execute_query", describe)
+    monkeypatch.setattr(queries, "execute_write", lambda sql, params=None, conn=None: env.writes.append(sql))
+    return env
+
+
+def test_queries_adapt_to_a_table_that_has_not_been_migrated_yet(agent2_queries):
+    q = agent2_queries.module
+    agent2_queries.tables[q.METRIC_CONFIG] = ["metric_config_id", "metric_name"]
+    sql = q.get_all_metric_configs()
+    assert "CAST(NULL AS STRING) AS aggregation" in sql and "CAST(NULL AS STRING) AS comparison" in sql
+    query, params = q.insert_metric_config("id", "s", "BRONZE", "SILVER", "AGGREGATE", "m", "a", "a", 1, 2,
+                                           "PERCENTAGE", 1, "me", aggregation="AVG", comparison="ABSOLUTE")
+    assert "aggregation" not in query and "aggregation" not in params
+    q._COLUMN_CACHE.clear()
+    agent2_queries.tables[q.METRIC_CONFIG] = ["metric_config_id", "metric_name", "aggregation", "comparison"]
+    assert "CAST(NULL AS STRING) AS aggregation" not in q.get_all_metric_configs()
+    query, params = q.insert_metric_config("id", "s", "BRONZE", "SILVER", "AGGREGATE", "m", "a", "a", 1, 2,
+                                           "PERCENTAGE", 1, "me", aggregation="avg", comparison="nonsense")
+    assert "aggregation," in query and ":aggregation" in query
+    assert (params["aggregation"], params["comparison"]) == ("AVG", "PERCENT")           # cleaned, never free text
+
+
+def test_the_agent2_migration_adds_only_missing_columns_and_nothing_else(agent2_queries):
+    q = agent2_queries.module
+    agent2_queries.tables.update({q.LAYER_REGISTRY: ["layer_id"], q.METRIC_CONFIG: ["metric_config_id", "aggregation"],
+                                  q.RECON_RESULTS: ["result_id", "source_column"]})
+    ran = q.ensure_agent2_schema()
+    assert ran == agent2_queries.writes
+    assert len(ran) == 1 + 1 + 4 and all(s.startswith("ALTER TABLE") and "ADD COLUMNS (" in s for s in ran)
+    assert not any("DROP" in s or "UPDATE" in s for s in ran)
+    assert any("row_filter STRING" in s for s in ran)
+    assert not any("metric_config_b" in s and "aggregation" in s for s in ran)     # that column was already there
+    assert any("metric_config_b" in s and "comparison STRING" in s for s in ran)
+    q._COLUMN_CACHE.clear()
+    agent2_queries.tables.update({q.LAYER_REGISTRY: ["layer_id", "row_filter"],
+                                  q.METRIC_CONFIG: ["aggregation", "comparison"],
+                                  q.RECON_RESULTS: ["metric_config_id", "source_column", "target_column",
+                                                    "aggregation", "comparison"]})
+    assert q.ensure_agent2_schema() == []                                              # idempotent
+
+
+@pytest.fixture
+def recon_page(monkeypatch):
+    grid_stub = types.ModuleType("dash_ag_grid")
+    grid_stub.AgGrid = lambda **kw: {"args": (), "kwargs": kw}
+    monkeypatch.setitem(sys.modules, "dash_ag_grid", grid_stub)
+    try:
+        return importlib.import_module("pages.reconciliation")
+    except ImportError as exc:
+        pytest.skip(f"reconciliation page not importable here: {exc}")
+
+
+def test_reconciliation_results_show_the_columns_and_the_deviation_the_agent_judged(recon_page):
+    j = recon_page._judged_deviation
+    assert j(0.0, 1921082.0, 1921082.0, 1921082.0, "PERCENT") == "0.00 %"
+    assert j(5.0, 100.0, 95.0, 100.0, "PERCENT") == "-5.00 %"                  # target below
+    assert j(5.0, 100.0, 105.0, 100.0, "PERCENT") == "+5.00 %"
+    assert j(2.5, 100.0, 97.5, None, "ABSOLUTE") == "-2.50"                    # plain difference, no % sign
+    assert j(None, 1.0, 1.0, 1.0) == "—" and j(float("nan"), 1.0, 1.0, 1.0) == "—"   # an ERROR row has no deviation
+    assert recon_page._columns_text("spotPlays", "spotPlays") == "spotPlays"
+    assert recon_page._columns_text("a", "b") == "a → b" and recon_page._columns_text(None, None) == "—"
+    assert recon_page._aggregation_text("SUM", "PERCENT") == "SUM (percent)" and recon_page._aggregation_text(None, None) == "—"
