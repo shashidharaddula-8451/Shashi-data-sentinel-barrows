@@ -240,16 +240,10 @@ def job_body(kind: str, notify_email: str = "") -> dict:
                 "business_date": "{{job.parameters.business_date}}", "table_filter": "{{job.parameters.table_filter}}",
                 "triggered_by": "{{job.parameters.triggered_by}}", **common,
                 "job_run_id": "{{job.run_id}}"}, max_retries=1, **on_failure),
-            # an if/else condition task cannot have a timeout (the Jobs API rejects the job)
-            {"task_key": "cond_ai_summary", "depends_on": [{"task_key": "reconciliation"}], "run_if": "ALL_DONE",
-             "condition_task": {"left": "{{tasks.reconciliation.values.ai_pending_run_ids}}",
-                                "op": "EQUAL_TO", "right": "[]"}},
-            task("ai_summary", "02_ai_summarization", dict(common),
-                 depends=[{"task_key": "cond_ai_summary", "outcome": "false"}]),
-            # The alerts run whether or not the AI summary was needed: a run with a single CRITICAL (or an ERROR)
-            # does not meet the AI rule, so ai_summary is skipped, and "none failed" still lets the alerts go out.
-            task("alerts", "03_alert_dispatcher", dict(common),
-                 depends=[{"task_key": "cond_ai_summary"}, {"task_key": "ai_summary"}], run_if="NONE_FAILED"),
+            # No condition task: the AI summary notebook finds its own pending runs and ends at once when there are
+            # none. The alerts always run after it (also when it failed) so that a CRITICAL or ERROR is never silent.
+            task("ai_summary", "02_ai_summarization", dict(common), depends=[{"task_key": "reconciliation"}]),
+            task("alerts", "03_alert_dispatcher", dict(common), depends=[{"task_key": "ai_summary"}], run_if="ALL_DONE"),
         ]
     else:
         params = [("business_date", ""), ("table_filter", ""), ("baseline_version_id", ""),

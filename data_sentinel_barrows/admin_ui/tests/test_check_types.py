@@ -1345,21 +1345,18 @@ def test_the_reconciliation_job_is_created_once_daily_after_agent1_and_found_on_
     body = fake_jobs.created[-1]
     assert first["created"] and body["name"] == "DataSentinel Agent2 - Layer Reconciliation, AI Summary and Alerts"
     assert body["schedule"]["quartz_cron_expression"] == "0 0 7 * * ?" and body["schedule"]["timezone_id"] == "UTC"
-    assert [t["task_key"] for t in body["tasks"]] == ["reconciliation", "cond_ai_summary", "ai_summary", "alerts"]
+    assert [t["task_key"] for t in body["tasks"]] == ["reconciliation", "ai_summary", "alerts"]
     paths = [t.get("notebook_task", {}).get("notebook_path", "") for t in body["tasks"]]
     assert [p.rsplit("/", 2)[-2:] for p in paths if p] == [["pipeline", "01_reconciliation_agent"],
                                                            ["pipeline", "02_ai_summarization"],
                                                            ["pipeline", "03_alert_dispatcher"]]
     assert all("/agent2/pipeline/" in p for p in paths if p)
     assert {p["name"] for p in body["parameters"]} == {"business_date", "table_filter", "triggered_by", "catalog", "schema"}
-    cond = next(t for t in body["tasks"] if t["task_key"] == "cond_ai_summary")
-    assert "timeout_seconds" not in cond                                  # the Jobs API rejects a timed condition task
-    assert cond["condition_task"]["left"] == "{{tasks.reconciliation.values.ai_pending_run_ids}}"
+    assert all(t["task_key"] != "cond_ai_summary" for t in body["tasks"])        # no condition task: nothing to mis-declare
     ai = next(t for t in body["tasks"] if t["task_key"] == "ai_summary")
-    assert ai["depends_on"] == [{"task_key": "cond_ai_summary", "outcome": "false"}]
+    assert ai["depends_on"] == [{"task_key": "reconciliation"}]               # it ends at once when nothing is pending
     alerts = next(t for t in body["tasks"] if t["task_key"] == "alerts")
-    assert [d["task_key"] for d in alerts["depends_on"]] == ["cond_ai_summary", "ai_summary"]
-    assert alerts["run_if"] == "NONE_FAILED"                      # alerts still go out when the AI summary is skipped
+    assert alerts["depends_on"] == [{"task_key": "ai_summary"}] and alerts["run_if"] == "ALL_DONE"
     again = onboarding._ensure_shared_job("reconciliation")
     assert again["ok"] and not again["created"] and len(fake_jobs.created) == 1
 

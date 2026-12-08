@@ -30,13 +30,14 @@ Files changed:
                       Present" has no thresholds; Save is disabled while saving; after saving, the shared job is
                       found or created and "Run now for yesterday" is offered.
   admin_ui/db/connection.py : shared job "DataSentinel Agent2 - Layer Reconciliation, AI Summary and Alerts" (daily
-                      07:00 UTC; reconciliation -> cond_ai_summary -> ai_summary -> alerts), found by name or created,
+                      07:00 UTC; reconciliation -> ai_summary -> alerts), found by name or created,
                       never edited; start_job_run helper.
   admin_ui/pages/reconciliation.py, db/queries.py : "Run now for yesterday" button, Triggered by column, ERROR status
                       and its message, the stored deviation is shown (no longer recomputed).
   agent2/pipeline/03_alert_dispatcher.ipynb : ERROR runs and ERROR checks are alerted (an ERROR row has no values, so
                       it is described by its message). Job: the alerts task now also runs when the AI summary is
-                      skipped (run_if NONE_FAILED), so a single CRITICAL still alerts.
+                      skipped. Job: no condition task (the Jobs API rejected its dependency without an outcome); the
+                      AI summary ends at once when nothing is pending and the alerts run after it (ALL_DONE).
   admin_ui/tests/ : tests for all of the above.
 No table schema change. Not done: catch-up of missed days (a daily run covers yesterday), the Step 1 layout
   restyle, Campaign (its columns are renamed between layers, so it reports ERROR until decided).
