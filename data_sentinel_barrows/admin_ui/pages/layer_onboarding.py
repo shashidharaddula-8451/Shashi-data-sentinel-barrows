@@ -62,6 +62,9 @@ STEPS = [
 ]
 
 LAYER_NAMES = ["BRONZE", "SILVER", "GOLD"]
+REQUIRED_LAYERS = ["SILVER", "GOLD"]          # every registration compares BRONZE→SILVER and SILVER→GOLD
+DEFAULT_LAYER_CATALOG = "comms_media_prd"
+DEFAULT_LAYER_SCHEMA  = "exposure_data_asset"
 
 CHECK_TYPES = [
     {
@@ -443,6 +446,20 @@ def has_active_config(source_fqn: str) -> bool:
     return df is not None and not df.empty
 
 
+def layer_chain_problem(layers: list) -> str:
+    """Why the chosen layers cannot be saved, or "" - the whole chain Bronze → Silver → Gold is always compared."""
+    names = [str(l.get("layer_name") or "").upper() for l in layers]
+    missing = [n for n in REQUIRED_LAYERS if n not in names]
+    if missing:
+        return (f"Choose a table for the {' and '.join(n.title() for n in missing)} layer as well. "
+                f"Every registration compares Bronze → Silver and Silver → Gold, so both are needed "
+                f"before you can continue.")
+    duplicated = sorted({n for n in names if names.count(n) > 1})
+    if duplicated:
+        return f"{', '.join(duplicated)} is chosen more than once. Each layer can have only one table."
+    return ""
+
+
 def is_modifying(mode, source_fqn) -> bool:
     return bool((mode or {}).get("modify")) and (mode or {}).get("source") == source_fqn
 
@@ -492,8 +509,11 @@ def build_step1(prefill: dict = None, layers: list = None, mode: dict = None) ->
     # Build layer rows
     layer_rows = []
     if not layers:
-        layers = [{"layer_name": "SILVER", "catalog": "", "schema": "",
-                   "table": "", "survival_rate": 92, "latency": 120}]
+        layers = [
+            {"layer_name": name, "catalog": DEFAULT_LAYER_CATALOG, "schema": DEFAULT_LAYER_SCHEMA,
+             "table": "", "survival_rate": 92, "latency": 120 if name == "SILVER" else 60}
+            for name in REQUIRED_LAYERS
+        ]
 
     for idx, lyr in enumerate(layers):
         layer_rows.append(_build_layer_row(idx, lyr))
@@ -726,26 +746,28 @@ def build_step2(layers: list, checks_prefill: dict = None, source_fqn: str = "")
                         ),
                         html.Small(chk["description"], style=MUTED_STYLE),
                     ], md=6),
-                    dbc.Col([
-                        html.Label("Default warn" if is_aggregate else "Warn",
-                                   style={**LABEL_STYLE, "fontSize": "11px"}),
-                        dbc.Input(
-                            id={"type": "lo-check-warn",
-                                "index": f"{trans_key}__{chk['id']}"},
-                            type="number", min=0, value=warn,
-                            disabled=not enabled, style=INPUT_STYLE,
-                        ),
-                    ], md=2),
-                    dbc.Col([
-                        html.Label("Default crit" if is_aggregate else "Crit",
-                                   style={**LABEL_STYLE, "fontSize": "11px"}),
-                        dbc.Input(
-                            id={"type": "lo-check-crit",
-                                "index": f"{trans_key}__{chk['id']}"},
-                            type="number", min=0, value=crit,
-                            disabled=not enabled, style=INPUT_STYLE,
-                        ),
-                    ], md=2),
+                    *([] if is_aggregate else [
+                        dbc.Col([
+                            html.Label("Warn",
+                                       style={**LABEL_STYLE, "fontSize": "11px"}),
+                            dbc.Input(
+                                id={"type": "lo-check-warn",
+                                    "index": f"{trans_key}__{chk['id']}"},
+                                type="number", min=0, value=warn,
+                                disabled=not enabled, style=INPUT_STYLE,
+                            ),
+                        ], md=2),
+                        dbc.Col([
+                            html.Label("Crit",
+                                       style={**LABEL_STYLE, "fontSize": "11px"}),
+                            dbc.Input(
+                                id={"type": "lo-check-crit",
+                                    "index": f"{trans_key}__{chk['id']}"},
+                                type="number", min=0, value=crit,
+                                disabled=not enabled, style=INPUT_STYLE,
+                            ),
+                        ], md=2),
+                    ]),
                     dbc.Col([
                         html.Label("Unit", style={**LABEL_STYLE, "fontSize": "11px"}),
                         html.Div(
@@ -838,13 +860,13 @@ def build_step3(source_meta: dict, layers: list, checks: dict, mode: dict = None
             check_rows.append(
                 dbc.Row([
                     dbc.Col(html.Small(
-                        k if k != "AGGREGATE" else "AGGREGATE (default)",
+                        k,
                         style={"color": TEXT_PRIMARY, "fontWeight": "600"}), md=5),
                     dbc.Col(html.Small(
-                        f"{v.get('warn', '—')}",
+                        "per column" if k == "AGGREGATE" else f"{v.get('warn', '—')}",
                         style={"color": "#ffa500", "fontWeight": "600"}), md=3),
                     dbc.Col(html.Small(
-                        f"{v.get('crit', '—')}",
+                        "" if k == "AGGREGATE" else f"{v.get('crit', '—')}",
                         style={"color": "#ff6b6b", "fontWeight": "600"}), md=3),
                 ], className="mb-1")
             )
@@ -1040,7 +1062,7 @@ def add_layer(n, source_fqn, trigger, names, ids, catalogs, schemas,
             new_name = candidate
             break
     layers.append({
-        "layer_name": new_name, "catalog": "", "schema": "",
+        "layer_name": new_name, "catalog": DEFAULT_LAYER_CATALOG, "schema": DEFAULT_LAYER_SCHEMA,
         "table": "", "fqn": "", "survival_rate": 92, "latency": 60,
     })
     meta = {"source_fqn": source_fqn} if source_fqn else {}
@@ -1354,6 +1376,10 @@ def next_step1(n, source_fqn,
             "latency"      : latencies[i] if i < len(latencies) else 120,
         })
 
+    problem = layer_chain_problem(layers)
+    if problem:
+        return dash.no_update, dash.no_update, dash.no_update, warning_alert(problem)
+    layers.sort(key=lambda l: LAYER_NAMES.index(l["layer_name"]) if l["layer_name"] in LAYER_NAMES else 99)
     return 2, source_meta, layers, html.Div()
 
 
@@ -1389,6 +1415,8 @@ def _num(value, default=0.0):
     State({"type": "lo-check-enabled", "index": ALL}, "id"),
     State({"type": "lo-check-warn",    "index": ALL}, "value"),
     State({"type": "lo-check-crit",    "index": ALL}, "value"),
+    State({"type": "lo-check-warn",    "index": ALL}, "id"),
+    State({"type": "lo-check-crit",    "index": ALL}, "id"),
     State({"type": "lo-metric-enabled", "index": ALL}, "value"),
     State({"type": "lo-metric-enabled", "index": ALL}, "id"),
     State({"type": "lo-metric-warn",    "index": ALL}, "value"),
@@ -1396,19 +1424,24 @@ def _num(value, default=0.0):
     State("lo-checks",                 "data"),
     prevent_initial_call=True,
 )
-def next_step2(n, en_vals, en_ids, warn_vals, crit_vals,
+def next_step2(n, en_vals, en_ids, warn_vals, crit_vals, warn_ids, crit_ids,
                m_en, m_ids, m_warn, m_crit, existing_checks):
     if not n:
         raise dash.exceptions.PreventUpdate
 
+    # The Aggregate check has no overall Warn / Crit boxes (every column has its own), so the boxes are matched
+    # to their check by id, not by position.
+    warn_of = {c["index"]: v for v, c in zip(warn_vals or [], warn_ids or [])}
+    crit_of = {c["index"]: v for v, c in zip(crit_vals or [], crit_ids or [])}
     checks = {}
     for i, id_dict in enumerate(en_ids):
         key = id_dict["index"]          # e.g. "BRONZE_SILVER__ROW_COUNT"
         trans_key, chk_id = key.split("__")
         checks.setdefault(trans_key, {})[chk_id] = {
             "enabled": bool(en_vals[i]) if i < len(en_vals) else False,
-            "warn"   : _num(warn_vals[i] if i < len(warn_vals) else None),
-            "crit"   : _num(crit_vals[i] if i < len(crit_vals) else None),
+            # an aggregate has no overall thresholds (each column has its own): nothing is saved for them
+            "warn"   : None if chk_id == "AGGREGATE" else _num(warn_of.get(key)),
+            "crit"   : None if chk_id == "AGGREGATE" else _num(crit_of.get(key)),
         }
 
     # the column rows of each transition, matched by their index (never by list position)
@@ -1479,7 +1512,7 @@ def deactivate_previous_sql(table_name: str, id_column: str, keep_ids) -> str:
 
 def aggregate_column_rows(agg_cfg: dict) -> list:
     """[{column, warn, crit}] to save for an aggregate check: each switched-on column with its OWN thresholds."""
-    default_warn, default_crit = agg_cfg.get("warn", 2), agg_cfg.get("crit", 5)
+    default_warn, default_crit = agg_cfg.get("warn") or 2, agg_cfg.get("crit") or 5      # only for a pre-per-column save
     chosen = [m for m in agg_cfg.get("metrics", []) if m.get("enabled", True)]
     if not chosen:                                  # a configuration saved before per-column thresholds
         chosen = [{"column": c} for c in agg_cfg.get("columns", [])]
@@ -1631,8 +1664,8 @@ def execute_onboarding(n, source_meta, layers, checks, mode=None):
             chk_rows.append(f"""(
                 :layer_check_config_id_{i}, :source_fqn,
                 :from_layer_{i}, :to_layer_{i}, :check_type_{i},
-                :default_warning_threshold_{i},
-                :default_critical_threshold_{i},
+                {"NULL" if chk_id == "AGGREGATE" else f":default_warning_threshold_{i}"},
+                {"NULL" if chk_id == "AGGREGATE" else f":default_critical_threshold_{i}"},
                 :threshold_unit_{i},
                 true, current_timestamp(), 'layer_wizard'
             )""")
@@ -1641,12 +1674,15 @@ def execute_onboarding(n, source_meta, layers, checks, mode=None):
                 f"from_layer_{i}"                 : from_layer,
                 f"to_layer_{i}"                   : to_layer,
                 f"check_type_{i}"                 : chk_id,
-                f"default_warning_threshold_{i}"  : float(cfg.get("warn", 0)),
-                f"default_critical_threshold_{i}" : float(cfg.get("crit", 0)),
                 f"threshold_unit_{i}"             : next(
                     c["unit"] for c in CHECK_TYPES if c["id"] == chk_id
                 ),
             })
+            if chk_id != "AGGREGATE":      # an aggregate check keeps no overall thresholds: its columns carry their own
+                chk_params.update({
+                    f"default_warning_threshold_{i}"  : float(cfg.get("warn", 0)),
+                    f"default_critical_threshold_{i}" : float(cfg.get("crit", 0)),
+                })
             i += 1
 
     if chk_rows:

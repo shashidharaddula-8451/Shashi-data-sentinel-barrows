@@ -1195,22 +1195,51 @@ def test_the_overall_switch_opens_the_column_list_and_off_columns_are_locked(lay
 
 def test_next_on_step2_collects_per_column_thresholds_and_refuses_bad_input(layer_page):
     ids = [{"index": "BRONZE_SILVER__ROW_COUNT"}, {"index": "BRONZE_SILVER__AGGREGATE"}]
+    box_ids = [{"index": "BRONZE_SILVER__ROW_COUNT"}]          # the aggregate row has no overall Warn / Crit boxes
     mid = [{"index": "BRONZE_SILVER||spend"}, {"index": "BRONZE_SILVER||clicks"}]
-    step, checks, alert = layer_page.next_step2(1, [True, True], ids, [5, 2], [10, 5],
-                                                [True, False], mid, [1, 4], [3, 8], {})
+
+    def call(agg_on, m_en, m_warn, m_crit):
+        return layer_page.next_step2(1, [True, agg_on], ids, [5], [10], box_ids, box_ids,
+                                     m_en, mid, m_warn, m_crit, {})
+
+    step, checks, alert = call(True, [True, False], [1, 4], [3, 8])
     assert step == 3
+    assert checks["BRONZE_SILVER"]["ROW_COUNT"]["warn"] == 5.0 and checks["BRONZE_SILVER"]["ROW_COUNT"]["crit"] == 10.0
+    assert checks["BRONZE_SILVER"]["AGGREGATE"]["warn"] is None and checks["BRONZE_SILVER"]["AGGREGATE"]["crit"] is None
     agg = checks["BRONZE_SILVER"]["AGGREGATE"]
     assert agg["columns"] == ["spend"] and agg["metrics"][0] == {"column": "spend", "enabled": True, "warn": 1.0, "crit": 3.0}
     assert agg["metrics"][1]["enabled"] is False
-    # aggregate on but every column off
-    out = layer_page.next_step2(1, [True, True], ids, [5, 2], [10, 5], [False, False], mid, [1, 4], [3, 8], {})
+    out = call(True, [False, False], [1, 4], [3, 8])
     assert out[0] is layer_page.dash.no_update and "no column is selected" in _all_text(out[2])
-    # warning above critical for a switched-on column
-    out = layer_page.next_step2(1, [True, True], ids, [5, 2], [10, 5], [True, False], mid, [9, 4], [3, 8], {})
+    out = call(True, [True, False], [9, 4], [3, 8])
     assert "warning above its critical" in _all_text(out[2])
-    # aggregate off: nothing to complain about
-    step, checks, _ = layer_page.next_step2(1, [True, False], ids, [5, 2], [10, 5], [False, False], mid, [1, 4], [3, 8], {})
-    assert step == 3
+    assert call(False, [False, False], [1, 4], [3, 8])[0] == 3
+
+
+def test_the_aggregate_row_has_no_overall_thresholds_but_the_other_checks_do(layer_page):
+    state = {"BRONZE_SILVER": {c["id"]: {"enabled": True, "warn": c["warn"], "crit": c["crit"]}
+                               for c in layer_page.CHECK_TYPES}}
+    layers = [{"layer_name": "SILVER", "fqn": "c.s.sv"}]
+    page = layer_page.build_step2(layers, state, "c.s.t")
+    text = _all_text(page)
+    assert "Default warn" not in text and "Default crit" not in text
+
+
+def test_both_silver_and_gold_are_needed_before_leaving_step_1(layer_page, monkeypatch):
+    monkeypatch.setattr(layer_page, "has_active_config", lambda fqn: False)
+    problem = layer_page.layer_chain_problem
+    assert problem([{"layer_name": "SILVER"}, {"layer_name": "GOLD"}]) == ""
+    assert "Gold" in problem([{"layer_name": "SILVER"}]) and "Silver" in problem([{"layer_name": "GOLD"}])
+    assert "more than once" in problem([{"layer_name": "SILVER"}, {"layer_name": "SILVER"}, {"layer_name": "GOLD"}])
+    out = layer_page.next_step1(1, "c.s.t", ["SILVER"], [{"index": 0}], ["comms_media_prd"],
+                                ["exposure_data_asset"], ["silver_t"], [92], [120], {})
+    assert out[0] is layer_page.dash.no_update and "Gold" in _all_text(out[3])
+
+
+def test_step_1_starts_with_silver_and_gold_in_the_test_catalog_and_schema(layer_page):
+    text = _all_text(layer_page.build_step1({}, [], {}))
+    assert text.count("comms_media_prd") >= 2 and text.count("exposure_data_asset") >= 2
+    assert "SILVER" in text and "GOLD" in text
 
 
 def test_saved_configuration_is_rebuilt_for_modify_and_newest_row_wins(layer_page):
@@ -1277,3 +1306,24 @@ def test_layer_registry_refuses_a_second_registration_of_the_same_layer(monkeypa
     assert set(v for k, v in seen["p"].items() if k.startswith("layer_")) == {"BRONZE", "RAW"}
     monkeypatch.setattr(queries, "execute_query", lambda *a, **k: _Frame([]))
     assert queries.active_layer_exists("c.s.t", "SILVER") is False
+
+
+def test_an_aggregate_check_is_saved_without_overall_thresholds_but_other_checks_keep_theirs(layer_page, monkeypatch):
+    writes = []
+    monkeypatch.setattr(layer_page, "has_active_config", lambda fqn: False)
+    monkeypatch.setattr(layer_page, "get_connection", lambda: types.SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(layer_page, "execute_write", lambda sql, params=None, conn=None: writes.append((sql, params)) or True)
+    layers = [{"layer_name": "SILVER", "catalog": "c", "schema": "s", "table": "sv", "fqn": "c.s.sv",
+               "survival_rate": 92, "latency": 120}]
+    checks = {"BRONZE_SILVER": {
+        "ROW_COUNT": {"enabled": True, "warn": 5.0, "crit": 10.0},
+        "AGGREGATE": {"enabled": True, "warn": None, "crit": None, "columns": ["spend"],
+                      "metrics": [{"column": "spend", "enabled": True, "warn": 1.0, "crit": 3.0}]},
+        "FRESHNESS": {"enabled": False, "warn": 30.0, "crit": 60.0}}}
+    layer_page.execute_onboarding(1, {"source_fqn": "c.s.t"}, layers, checks, {})
+    sql, params = next((q, p) for q, p in writes if "INTO learning_dev.s819534.uc2_layer_check_config_b" in q
+                       or "uc2_layer_check_config_b" in q and q.lstrip().startswith("INSERT"))
+    assert sql.count("NULL") == 2 and "default_warning_threshold_1" not in params
+    assert params["default_warning_threshold_0"] == 5.0 and params["default_critical_threshold_0"] == 10.0
+    metric = next(p for q, p in writes if q.lstrip().startswith("INSERT") and "uc2_reconciliation_metric_config_b" in q)
+    assert 1.0 in metric.values() and 3.0 in metric.values()

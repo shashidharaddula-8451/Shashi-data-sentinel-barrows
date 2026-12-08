@@ -346,43 +346,109 @@ def test_validation_keeps_the_newest_row_when_a_check_is_active_twice():
     assert "if key in seen_col_pairs:" in VALIDATION
 
 
-# ── Agent 2: individual aggregate thresholds per column (the rest of the notebook is unchanged) ──
+# ── Agent 2: only what the wizard saved is judged (switched-on checks and columns, their own thresholds) ──
 
 def _agent2_cells():
     nb = json.loads((ADMIN_UI.parent / "agent2" / "pipeline" / "01_reconciliation_agent.ipynb").read_text())
     return ["".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"]
 
 
-def _metric_threshold_helpers():
-    cell = next(c for c in _agent2_cells() if "def pick_metric_thresholds" in c)
-    ns = {"re": __import__("re")}
-    start = cell.index("def pick_metric_thresholds")
-    end = cell.index("def load_metric_thresholds")
-    exec(cell[start:end], ns)
-    return ns["pick_metric_thresholds"]
+def _agent2():
+    """The notebook's loader and check cells run with plain-Python stand-ins for Spark."""
+    import datetime as dt
+    cells = _agent2_cells()
+    consts = next(c for c in cells if "STATUS_PASS" in c and "CHECK_LAYER_FRESHNESS" in c)
+    consts = consts[consts.index("STATUS_PASS"):consts.index("# ── Output Table Schemas")]
+    ns = {"json": json, "date": dt.date, "datetime": dt.datetime, "F": None, "spark": None,
+          "logger": __import__("logging").getLogger("a2"), "LAYER_CHECK_CONFIG": "t", "METRIC_CONFIG": "t",
+          "LAYER_REGISTRY": "t"}
+    exec(consts, ns)
+    exec(next(c for c in cells if "def pick_metric_columns" in c).replace('print("Configuration loaders ready.")', ""), ns)
+    exec(next(c for c in cells if "def check_raw_to_silver_row_count" in c), ns)
+    return ns
 
 
-def test_each_aggregate_column_uses_its_own_thresholds_newest_row_wins_and_bronze_is_raw():
-    pick = _metric_threshold_helpers()
+def _row(check, frm, to, warn=None, crit=None, column=None, stamp="2026-12-08", **extra):
+    return dict({"check_type": check, "from_layer": frm, "to_layer": to, "source_column": column,
+                 "default_warning_threshold": warn, "default_critical_threshold": crit,
+                 "warning_threshold": warn, "critical_threshold": crit, "threshold_unit": "PERCENTAGE",
+                 "created_timestamp": stamp}, **extra)
+
+
+def test_a_check_is_judged_only_when_the_wizard_switched_it_on_for_that_transition():
+    pick = _agent2()["pick_check_config"]
+    rows = [_row("ROW_COUNT", "BRONZE", "SILVER", 5, 10), _row("ROW_COUNT", "SILVER", "GOLD", 1, 2)]
+    assert pick(rows, "ROW_COUNT", "RAW", "SILVER") == {"warning": 5.0, "critical": 10.0, "unit": "PERCENTAGE"}
+    assert pick(rows, "ROW_COUNT", "SILVER", "GOLD")["critical"] == 2.0           # its own, not Bronze -> Silver's
+    assert pick(rows, "FRESHNESS", "RAW", "SILVER") is None                       # not switched on: no default
+    assert pick([], "ROW_COUNT", "RAW", "SILVER") is None
+    newer = rows + [_row("ROW_COUNT", "BRONZE", "SILVER", 7, 12, stamp="2026-12-09")]
+    assert pick(newer, "ROW_COUNT", "RAW", "SILVER")["warning"] == 7.0            # newest row wins
+    assert pick([_row("AGGREGATE", "BRONZE", "SILVER")], "AGGREGATE", "RAW", "SILVER") == {
+        "warning": None, "critical": None, "unit": "PERCENTAGE"}                  # on, with no overall thresholds
+
+
+def test_only_switched_on_columns_with_their_own_thresholds_are_reconciled():
+    pick = _agent2()["pick_metric_columns"]
     rows = [
-        {"check_type": "AGGREGATE", "from_layer": "BRONZE", "to_layer": "SILVER", "source_column": "spend",
-         "warning_threshold": 1, "critical_threshold": 3, "created_timestamp": "2026-12-04"},
-        {"check_type": "AGGREGATE", "from_layer": "BRONZE", "to_layer": "SILVER", "source_column": "spend",
-         "warning_threshold": 9, "critical_threshold": 9, "created_timestamp": "2026-12-01"},
-        {"check_type": "AGGREGATE", "from_layer": "BRONZE", "to_layer": "SILVER", "source_column": "Clicks",
-         "warning_threshold": 4, "critical_threshold": 8, "created_timestamp": "2026-12-04"},
-        {"check_type": "AGGREGATE", "from_layer": "SILVER", "to_layer": "GOLD", "source_column": "spend",
-         "warning_threshold": 7, "critical_threshold": 7, "created_timestamp": "2026-12-04"},
-        {"check_type": "ROW_COUNT", "from_layer": "BRONZE", "to_layer": "SILVER", "source_column": None,
-         "warning_threshold": 5, "critical_threshold": 10},
+        _row("AGGREGATE", "BRONZE", "SILVER", 1, 3, "spend", display_order=3),
+        _row("AGGREGATE", "BRONZE", "SILVER", 9, 9, "spend", stamp="2026-12-01", display_order=3),
+        _row("AGGREGATE", "BRONZE", "SILVER", 4, 8, "Clicks", display_order=2),
+        _row("AGGREGATE", "BRONZE", "SILVER", None, None, "views", display_order=4),      # empty: never judged
+        _row("AGGREGATE", "SILVER", "GOLD", 7, 7, "spend"),
+        _row("ROW_COUNT", "BRONZE", "SILVER", 5, 10),
     ]
-    found = pick(rows, "RAW", "SILVER")
-    assert found == {"spend": (1.0, 3.0), "clicks": (4.0, 8.0)}
-    assert pick(rows, "SILVER", "GOLD") == {"spend": (7.0, 7.0)}
-    assert pick([], "RAW", "SILVER") == {}
+    assert pick(rows, "RAW", "SILVER") == [{"column": "Clicks", "warning": 4.0, "critical": 8.0},
+                                           {"column": "spend", "warning": 1.0, "critical": 3.0}]
+    assert pick(rows, "SILVER", "GOLD") == [{"column": "spend", "warning": 7.0, "critical": 7.0}]
+    assert pick([], "RAW", "SILVER") == []
 
 
-def test_both_aggregate_checks_fall_back_to_the_check_threshold_for_a_column_without_its_own():
-    cell = next(c for c in _agent2_cells() if "column_thresholds.get" in c)
-    assert cell.count("column_thresholds.get(") >= 2          # source-vs-layer and layer-vs-layer aggregates
-    assert "warn_threshold, crit_threshold" in cell
+def test_the_notebook_never_uses_a_built_in_threshold_or_a_hard_coded_column_list():
+    code = "\n".join(_agent2_cells())
+    for gone in ("DEFAULT_THRESHOLDS", "uc2_check_config_b", "metric_map", "store_transactions",
+                 "column_thresholds", "reconciliation_metrics\", \"[]\""):
+        assert gone not in code, gone
+    assert code.count("configured_thresholds(") >= 5 and code.count("aggregate_columns(") >= 3
+
+
+def test_aggregate_checks_run_only_the_switched_on_columns_with_each_columns_own_thresholds():
+    ns = _agent2()
+    layers = {"RAW": {"layer_fully_qualified_name": "c.s.b"}, "SILVER": {"layer_fully_qualified_name": "c.s.sv"},
+              "GOLD": {"layer_fully_qualified_name": "c.s.g"}}
+    seen = []
+    ns["build_result"] = lambda **k: seen.append(k) or k
+    totals = {("c.s.b", "spend"): 100.0, ("c.s.sv", "spend"): 98.0, ("c.s.g", "spend"): 90.0,
+              ("c.s.b", "clicks"): 100.0, ("c.s.sv", "clicks"): 100.0}
+    ns["get_aggregate"] = lambda table, date_col, day, column: totals.get((table, column))
+    config = {("RAW", "SILVER"): [{"column": "spend", "warning": 1.0, "critical": 3.0}],
+              ("SILVER", "GOLD"): [{"column": "spend", "warning": 5.0, "critical": 20.0}]}
+    ns["load_check_thresholds"] = lambda fqn, check, frm, to: {"warning": None, "critical": None, "unit": "PERCENTAGE"}
+    ns["load_metric_columns"] = lambda fqn, frm, to: config[(frm, to)]
+    rs = ns["check_raw_to_silver_aggregate"]("c.s.t", layers, None, {}, "r")
+    assert [(r["metric_name"], r["check_status"], r["threshold_warning"], r["threshold_critical"]) for r in rs] == [
+        ("spend", "WARNING", 1.0, 3.0)]                                   # 2% is a warning for THIS column only
+    gs = ns["check_silver_to_gold_aggregate"]("c.s.t", layers, None, {}, "r")
+    assert [(r["metric_name"], r["check_status"], r["threshold_critical"]) for r in gs] == [
+        ("spend_vs_spend", "WARNING", 20.0)]                              # 8.2% against 5 / 20, not a built-in value
+
+
+def test_a_switched_off_check_or_a_column_less_aggregate_produces_nothing():
+    ns = _agent2()
+    layers = {"RAW": {"layer_fully_qualified_name": "c.s.b"}, "SILVER": {"layer_fully_qualified_name": "c.s.sv"},
+              "GOLD": {"layer_fully_qualified_name": "c.s.g"}}
+    ns["build_result"] = lambda **k: k
+    ns["load_check_thresholds"] = lambda *a: None                          # nothing switched on
+    assert ns["check_raw_to_silver_row_count"]("c.s.t", layers, None, {}, "r") is None
+    assert ns["check_silver_to_gold_row_count"]("c.s.t", layers, None, {}, "r") is None
+    assert ns["check_raw_to_silver_aggregate"]("c.s.t", layers, None, {}, "r") == []
+    assert ns["check_layer_freshness"]("c.s.t", layers, None, {}, "r") == []
+    ns["load_check_thresholds"] = lambda *a: {"warning": None, "critical": None, "unit": "PERCENTAGE"}
+    ns["load_metric_columns"] = lambda *a: []                              # on, but every column off
+    assert ns["check_silver_to_gold_aggregate"]("c.s.t", layers, None, {}, "r") == []
+    assert ns["check_raw_to_silver_row_count"]("c.s.t", layers, None, {}, "r") is None   # empty thresholds
+
+
+def test_the_wizards_bronze_layer_is_the_notebooks_raw_layer():
+    ns = _agent2()
+    assert ns["canon_layer"]("BRONZE") == "RAW" and ns["canon_layer"](" silver ") == "SILVER"

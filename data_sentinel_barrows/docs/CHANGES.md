@@ -10,6 +10,28 @@
 
 ---
 
+## 2026-12-08 — Agent 2 wizard: Silver and Gold always required, no overall aggregate thresholds
+
+Files changed:
+  admin_ui/pages/layer_onboarding.py : step 1 starts with SILVER and GOLD rows, catalog comms_media_prd and
+                      schema exposure_data_asset pre-filled; Next is refused (warning) until both layers have a
+                      table, and a layer chosen twice is refused, so Bronze→Silver and Silver→Gold are always
+                      compared; the Aggregate Reconciliation row no longer has overall Warn/Crit boxes (each
+                      column has its own); step 2 reads Warn/Crit by box id; the review shows "per column".
+                      The saved aggregate check row keeps the 2 / 5 fallback only for a column without its own.
+  agent2/pipeline/01_reconciliation_agent.ipynb : the agent now judges only what the wizard saved. Thresholds
+                      are read per check AND per layer transition from uc2_layer_check_config_b (it used to read
+                      a table that does not exist and silently fell back to built-in numbers, so thresholds
+                      typed in the wizard were ignored); a check that is not switched on for a transition is
+                      skipped; Aggregate Reconciliation runs only the columns switched on in the metric config,
+                      each with its own warning/critical (the Silver->Gold column list was hard-coded to two
+                      other tables, so nothing was compared); a BRONZE layer row is the RAW layer; the newest
+                      row wins; no built-in default thresholds remain.
+  admin_ui/pages/layer_onboarding.py : the aggregate check row is saved with NULL overall thresholds.
+  admin_ui/tests/test_check_types.py, test_checks_have_logic.py : tests for the above.
+
+---
+
 ## 2026-12-07 — Agent 2 wizard: aggregate switch with per-column thresholds, no duplicate registration
 
 Files changed:
