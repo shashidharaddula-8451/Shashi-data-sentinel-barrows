@@ -5,7 +5,9 @@ from dash import dcc, html, Input, Output, State, callback, ctx
 import dash_bootstrap_components as dbc
 import dash_ag_grid as dag
 import logging
-from db.connection import execute_query
+import json
+from db.connection import execute_query, start_job_run
+from flask import request as flask_request
 from db.queries import (
     get_reconciliation_run_summary,
     get_reconciliation_results_for_run
@@ -41,6 +43,15 @@ layout = dbc.Container([
 
     html.Div(id="recon-alert"),
 
+    # ── Run now: the same shared job that runs every day at 07:00 UTC ──────
+    dbc.Card([
+        dbc.CardBody(dbc.Row([
+            dbc.Col(dbc.Button("▶ Run now for yesterday", id="recon-run-now-btn", color="primary",
+                               n_clicks=0), md="auto"),
+            dbc.Col(html.Div(id="recon-run-now-status", className="text-muted"), className="align-self-center"),
+        ]))
+    ], className="mb-4"),
+
     # ── Filters ────────────────────────────────────────────────────────────
     dbc.Card([
         dbc.CardBody([
@@ -51,6 +62,7 @@ layout = dbc.Container([
                         id="recon-status-filter",
                         options=[
                             {"label": "All",        "value": "ALL"},
+                            {"label": "⚠️ Error",   "value": "ERROR"},
                             {"label": "🔴 Critical","value": "CRITICAL"},
                             {"label": "🟡 Warning", "value": "WARNING"},
                             {"label": "🟢 Pass",    "value": "PASS"}
@@ -100,6 +112,7 @@ layout = dbc.Container([
                         {"field": "total_checks_warned",   "headerName": "Warned",   "width": 90},
                         {"field": "total_checks_critical", "headerName": "Critical", "width": 95},
                         {"field": "ai_enrichment_status",  "headerName": "AI",    "minWidth": 150},
+                        {"field": "triggered_by",          "headerName": "Triggered by", "minWidth": 140},
                         {"field": "alert_fired",           "headerName": "Alert",    "width": 90},
                     ],
                     page_size=12,
@@ -202,6 +215,7 @@ def load_recon_runs(n_clicks, status_filter, table_filter):
                 "total_checks_warned"        : safe_int(row.get("total_checks_warned")),
                 "total_checks_critical"      : safe_int(row.get("total_checks_critical")),
                 "ai_enrichment_status"       : str(row.get("ai_enrichment_status", "")),
+                "triggered_by"               : str(row.get("triggered_by", "") or ""),
                 "alert_fired"                : str(row.get("alert_fired", "NO")),
                 "agent1_validation_run_id"   : str(row.get("agent1_validation_run_id", "") or "")
             })
@@ -211,6 +225,28 @@ def load_recon_runs(n_clicks, status_filter, table_filter):
     except Exception as e:
         logger.error(f"Failed to load recon runs: {str(e)}")
         return [], []
+
+
+@callback(
+    Output("recon-run-now-status", "children"),
+    Input("recon-run-now-btn", "n_clicks"),
+    prevent_initial_call=True,
+)
+def run_reconciliation_now(n_clicks):
+    """Starts the shared Agent 2 job for yesterday (UTC) for every registered table."""
+    if not n_clicks:
+        raise dash.exceptions.PreventUpdate
+    try:
+        email = flask_request.headers.get("X-Forwarded-Email")
+    except Exception:
+        email = None
+    run = start_job_run("reconciliation", {"business_date": "", "table_filter": "",
+                                           "triggered_by": f"UI:{email}" if email else "UI:unknown"},
+                        notify_email=email or "")
+    if not run["ok"]:
+        return error_alert(run["message"])
+    link = html.A("Open the run", href=run["run_url"], target="_blank") if run["run_url"] else ""
+    return html.Span([f"Started (run {run['run_id']}). Results appear here when it finishes. ", link])
 
 
 @callback(
@@ -271,12 +307,13 @@ def load_recon_details(selected_rows):
             exp_raw      = r.get("expected_value")
             dev_raw      = r.get("deviation_pct")
 
-            # For reconciliation checks deviation sign matters:
-            # RAW_TO_SILVER_ROW_COUNT: target < source = negative (drop)
-            # SILVER_TO_GOLD_AGGREGATE: target != source = could be either
-            signed_dev = compute_signed_deviation(tgt_raw, exp_raw, check_type)
-            if signed_dev is None:
-                signed_dev = compute_signed_deviation(tgt_raw, src_raw, check_type)
+            # The deviation the agent judged is shown as stored; it is never recomputed here.
+            signed_dev = safe_float(dev_raw)
+            message = ""
+            try:
+                message = str(json.loads(r.get("check_detail") or "{}").get("error") or "")
+            except (TypeError, ValueError):
+                message = ""
 
             table_rows.append({
                 "from_layer"     : str(r.get("from_layer", "")),
@@ -289,7 +326,8 @@ def load_recon_details(selected_rows):
                 "deviation_pct"  : fmt_deviation(signed_dev, check_type),
                 "warn_threshold" : fmt_threshold(r.get("threshold_warning")),
                 "crit_threshold" : fmt_threshold(r.get("threshold_critical")),
-                "agent1_status"  : str(r.get("agent1_overall_status", ""))
+                "agent1_status"  : str(r.get("agent1_overall_status", "")),
+                "message"        : message,
             })
 
         detail_table = dag.AgGrid(
@@ -310,6 +348,7 @@ def load_recon_details(selected_rows):
                     {"field": "crit_threshold",  "headerName": "Crit",    "width": 110},
                     {"field": "agent1_status",   "headerName": "Validation Agent", "minWidth": 150,
                      "cellStyle": {"function": AG_STATUS_CELL_STYLE_JS}},
+                    {"field": "message",         "headerName": "Error", "flex": 2, "minWidth": 260},
                 ],
                 page_size=20,
                 status_col="check_status",

@@ -718,6 +718,7 @@ def get_reconciliation_run_summary():
             total_checks_warned,
             total_checks_critical,
             ai_enrichment_status,
+            triggered_by,
             CASE
                 WHEN alert_sent = true THEN 'YES'
                 ELSE 'NO'
@@ -754,6 +755,7 @@ def get_reconciliation_results_for_run(reconciliation_run_id: str):
         WHERE reconciliation_run_id = :reconciliation_run_id
         ORDER BY
             CASE check_status
+                WHEN 'ERROR'    THEN 0
                 WHEN 'CRITICAL' THEN 1
                 WHEN 'WARNING'  THEN 2
                 WHEN 'PASS'     THEN 3

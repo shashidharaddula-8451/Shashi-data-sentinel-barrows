@@ -7,6 +7,7 @@ import importlib.util
 import json
 import pathlib
 import sys
+import types
 
 ADMIN_UI = pathlib.Path(__file__).resolve().parents[1]
 PIPELINE = ADMIN_UI.parent / "agent1" / "pipeline"
@@ -353,17 +354,45 @@ def _agent2_cells():
     return ["".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"]
 
 
-def _agent2():
-    """The notebook's loader and check cells run with plain-Python stand-ins for Spark."""
+class _Expr:
+    """Just enough of a Spark column to see which filters the notebook builds."""
+    def __init__(self, text): self.text = text
+    def cast(self, kind): return _Expr(f"CAST({self.text} AS {kind.upper()})")
+    def __eq__(self, other): return _Expr(f"{self.text} = {getattr(other, 'text', other)}")
+    def isNull(self): return _Expr(f"{self.text} IS NULL")
+
+
+class _FakeF:
+    col = staticmethod(lambda name: _Expr(name.strip("`")))
+    lit = staticmethod(lambda value: _Expr(f"'{value}'"))
+
+
+class _FakeFrame:
+    def __init__(self, columns, rows=0, filters=None):
+        self.columns, self._rows, self.filters = columns, rows, filters or []
+
+    def filter(self, expr):
+        return _FakeFrame(self.columns, self._rows, self.filters + [expr.text])
+
+    def count(self):
+        return self._rows
+
+
+def _agent2(tables=None):
+    """The notebook's loader, helper and check cells run with plain-Python stand-ins for Spark."""
     import datetime as dt
     cells = _agent2_cells()
     consts = next(c for c in cells if "STATUS_PASS" in c and "CHECK_LAYER_FRESHNESS" in c)
     consts = consts[consts.index("STATUS_PASS"):consts.index("# ── Output Table Schemas")]
-    ns = {"json": json, "date": dt.date, "datetime": dt.datetime, "F": None, "spark": None,
-          "logger": __import__("logging").getLogger("a2"), "LAYER_CHECK_CONFIG": "t", "METRIC_CONFIG": "t",
-          "LAYER_REGISTRY": "t"}
+    fake_spark = types.SimpleNamespace(table=lambda name: tables[name])
+    ns = {"json": json, "date": dt.date, "datetime": dt.datetime, "F": _FakeF, "spark": fake_spark,
+          "uuid": __import__("uuid"), "logger": __import__("logging").getLogger("a2"),
+          "LAYER_CHECK_CONFIG": "t", "METRIC_CONFIG": "t", "LAYER_REGISTRY": "t"}
     exec(consts, ns)
     exec(next(c for c in cells if "def pick_metric_columns" in c).replace('print("Configuration loaders ready.")', ""), ns)
+    helpers = next(c for c in cells if "def scoped_table" in c)
+    exec(helpers[:helpers.index("def build_result")], ns)
+    exec(helpers[helpers.index("def build_result"):].replace('print("Row count and aggregate helpers ready.")', ""), ns)
     exec(next(c for c in cells if "def check_raw_to_silver_row_count" in c), ns)
     return ns
 
@@ -406,49 +435,144 @@ def test_only_switched_on_columns_with_their_own_thresholds_are_reconciled():
 
 def test_the_notebook_never_uses_a_built_in_threshold_or_a_hard_coded_column_list():
     code = "\n".join(_agent2_cells())
-    for gone in ("DEFAULT_THRESHOLDS", "uc2_check_config_b", "metric_map", "store_transactions",
-                 "column_thresholds", "reconciliation_metrics\", \"[]\""):
+    for gone in ("DEFAULT_THRESHOLDS", "uc2_check_config_b", "metric_map", "store_transactions", "column_thresholds",
+                 "transaction_id", "event_id", '"MANUAL"'):
         assert gone not in code, gone
-    assert code.count("configured_thresholds(") >= 5 and code.count("aggregate_columns(") >= 3
+    assert code.count("configured_thresholds(") >= 3 and code.count("aggregate_columns(") >= 2
 
 
-def test_aggregate_checks_run_only_the_switched_on_columns_with_each_columns_own_thresholds():
-    ns = _agent2()
-    layers = {"RAW": {"layer_fully_qualified_name": "c.s.b"}, "SILVER": {"layer_fully_qualified_name": "c.s.sv"},
-              "GOLD": {"layer_fully_qualified_name": "c.s.g"}}
-    seen = []
-    ns["build_result"] = lambda **k: seen.append(k) or k
-    totals = {("c.s.b", "spend"): 100.0, ("c.s.sv", "spend"): 98.0, ("c.s.g", "spend"): 90.0,
-              ("c.s.b", "clicks"): 100.0, ("c.s.sv", "clicks"): 100.0}
-    ns["get_aggregate"] = lambda table, date_col, day, column: totals.get((table, column))
-    config = {("RAW", "SILVER"): [{"column": "spend", "warning": 1.0, "critical": 3.0}],
-              ("SILVER", "GOLD"): [{"column": "spend", "warning": 5.0, "critical": 20.0}]}
-    ns["load_check_thresholds"] = lambda fqn, check, frm, to: {"warning": None, "critical": None, "unit": "PERCENTAGE"}
-    ns["load_metric_columns"] = lambda fqn, frm, to: config[(frm, to)]
-    rs = ns["check_raw_to_silver_aggregate"]("c.s.t", layers, None, {}, "r")
-    assert [(r["metric_name"], r["check_status"], r["threshold_warning"], r["threshold_critical"]) for r in rs] == [
-        ("spend", "WARNING", 1.0, 3.0)]                                   # 2% is a warning for THIS column only
-    gs = ns["check_silver_to_gold_aggregate"]("c.s.t", layers, None, {}, "r")
-    assert [(r["metric_name"], r["check_status"], r["threshold_critical"]) for r in gs] == [
-        ("spend_vs_spend", "WARNING", 20.0)]                              # 8.2% against 5 / 20, not a built-in value
+def test_every_layer_is_read_for_one_business_day_and_current_rows_only():
+    tables = {
+        "c.s.bronze": _FakeFrame(["date", "__START_AT", "__END_AT", "spotPlays"], 7),
+        "c.s.silver": _FakeFrame(["measurement_date", "spotPlays"], 5),
+        "c.s.nodate": _FakeFrame(["x"], 3),
+    }
+    ns = _agent2(tables)
+    day = __import__("datetime").date(2026, 12, 6)
+    frame, text = ns["scoped_table"]("c.s.bronze", "date", day)
+    assert frame.filters == ["CAST(date AS DATE) = CAST('2026-12-06' AS DATE)", "__END_AT IS NULL"]
+    assert text == "CAST(date AS DATE) = '2026-12-06' AND __END_AT IS NULL"          # history table: current rows
+    frame, text = ns["scoped_table"]("c.s.silver", "measurement_date", day)
+    assert len(frame.filters) == 1 and "__END_AT" not in text                         # no history columns, no extra filter
+    assert ns["get_row_count"]("c.s.silver", "measurement_date", day) == 5
+    for table, column in (("c.s.silver", None), ("c.s.silver", ""), ("c.s.nodate", "measurement_date")):
+        try:
+            ns["get_row_count"](table, column, day)
+        except ns["ReconError"]:
+            continue
+        raise AssertionError("a layer without a usable business date was counted")        # never the whole table
+    try:
+        ns["get_aggregate"]("c.s.silver", "measurement_date", day, "reach")
+    except ns["ReconError"] as e:
+        assert "reach" in str(e)
+    else:
+        raise AssertionError("a missing column was accepted")
 
 
-def test_a_switched_off_check_or_a_column_less_aggregate_produces_nothing():
-    ns = _agent2()
-    layers = {"RAW": {"layer_fully_qualified_name": "c.s.b"}, "SILVER": {"layer_fully_qualified_name": "c.s.sv"},
-              "GOLD": {"layer_fully_qualified_name": "c.s.g"}}
-    ns["build_result"] = lambda **k: k
-    ns["load_check_thresholds"] = lambda *a: None                          # nothing switched on
+def _layers():
+    return {"RAW": {"layer_name": "BRONZE", "layer_fully_qualified_name": "c.s.b", "business_date_column": "date"},
+            "SILVER": {"layer_name": "SILVER", "layer_fully_qualified_name": "c.s.sv",
+                       "business_date_column": "d", "expected_survival_rate": 1.0},
+            "GOLD": {"layer_name": "GOLD", "layer_fully_qualified_name": "c.s.g", "business_date_column": "d"}}
+
+
+def _wired(ns, counts=None, totals=None, on=("ROW_COUNT", "AGGREGATE", "FRESHNESS"), columns=None):
+    counts, totals = counts or {}, totals or {}
+    ns["build_result"] = ns["build_result"]
+    ns["day_filter_text"] = lambda *a: "f"
+
+    def count(table, col, day):
+        if table not in counts:
+            raise ns["ReconError"](f"table {table} cannot be read")
+        return counts[table]
+
+    def agg(table, col, day, column):
+        if (table, column) not in totals:
+            raise ns["ReconError"](f"column {column} not found in {table}")
+        return totals[(table, column)]
+
+    ns["get_row_count"], ns["get_aggregate"] = count, agg
+    ns["load_check_thresholds"] = lambda fqn, check, frm, to: (
+        {"warning": 5.0, "critical": 10.0, "unit": "P"} if check in on else None)
+    ns["load_metric_columns"] = lambda fqn, frm, to: (columns or {}).get((frm, to), [])
+    return ns
+
+
+def test_row_counts_compare_the_two_days_and_use_the_registered_layer_names():
+    ns = _wired(_agent2(), counts={"c.s.b": 2014, "c.s.sv": 2014, "c.s.g": 2014})
+    a = ns["check_raw_to_silver_row_count"]("c.s.t", _layers(), None, {}, "r")
+    b = ns["check_silver_to_gold_row_count"]("c.s.t", _layers(), None, {}, "r")
+    assert (a["check_status"], a["from_layer"], a["to_layer"], a["source_value"], a["target_value"]) == (
+        "PASS", "BRONZE", "SILVER", 2014.0, 2014.0)
+    assert (b["check_status"], b["expected_value"], b["source_value"], b["target_value"]) == ("PASS", 2014.0, 2014.0, 2014.0)
+    ns = _wired(_agent2(), counts={"c.s.b": 2014, "c.s.sv": 2014, "c.s.g": 1000})
+    assert ns["check_silver_to_gold_row_count"]("c.s.t", _layers(), None, {}, "r")["check_status"] == "CRITICAL"
+
+
+def test_a_check_that_cannot_be_judged_is_an_error_row_never_nothing():
+    layers = _layers()
+    ns = _wired(_agent2(), counts={"c.s.b": 0, "c.s.sv": 0})                    # gold unreadable, bronze empty
+    empty = ns["check_raw_to_silver_row_count"]("c.s.t", layers, None, {}, "r")
+    assert empty["check_status"] == "ERROR" and "no rows" in empty["check_detail"]
+    gold = ns["check_silver_to_gold_row_count"]("c.s.t", layers, None, {}, "r")
+    assert gold["check_status"] == "ERROR" and "cannot be read" in gold["check_detail"]
+    missing = dict(layers, GOLD={})
+    assert "layer not registered" in ns["check_silver_to_gold_row_count"]("c.s.t", missing, None, {}, "r")["check_detail"]
+    nodate = dict(layers, SILVER=dict(layers["SILVER"], business_date_column=None))
+    ns = _wired(_agent2())
+    ns["get_row_count"] = lambda t, c, d: (_ for _ in ()).throw(ns["ReconError"]("no business date configured for " + t))
+    assert "no business date" in ns["check_raw_to_silver_row_count"]("c.s.t", nodate, None, {}, "r")["check_detail"]
+    ns = _wired(_agent2())
+    ns["load_check_thresholds"] = lambda *a: {"warning": None, "critical": None, "unit": None}
+    assert ns["check_raw_to_silver_row_count"]("c.s.t", layers, None, {}, "r")["check_status"] == "ERROR"
+
+
+def test_aggregate_columns_use_their_own_thresholds_and_a_missing_column_is_an_error_row():
+    cols = {("RAW", "SILVER"): [{"column": "spotPlays", "warning": 1.0, "critical": 3.0},
+                                {"column": "reach", "warning": 1.0, "critical": 3.0}],
+            ("SILVER", "GOLD"): [{"column": "spotPlays", "warning": 5.0, "critical": 20.0}]}
+    totals = {("c.s.b", "spotPlays"): 1959883.0, ("c.s.sv", "spotPlays"): 1959883.0, ("c.s.g", "spotPlays"): 1800000.0,
+              ("c.s.b", "reach"): 100.0}                                          # reach is missing in silver
+    ns = _wired(_agent2(), totals=totals, columns=cols)
+    rs = ns["check_raw_to_silver_aggregate"]("c.s.t", _layers(), None, {}, "r")
+    assert [(r["metric_name"], r["check_status"]) for r in rs] == [("spotPlays", "PASS"), ("reach", "ERROR")]
+    assert (rs[0]["threshold_warning"], rs[0]["threshold_critical"]) == (1.0, 3.0)
+    gs = ns["check_silver_to_gold_aggregate"]("c.s.t", _layers(), None, {}, "r")
+    assert [(r["metric_name"], r["check_status"], r["threshold_critical"]) for r in gs] == [("spotPlays", "WARNING", 20.0)]
+
+
+def test_a_switched_off_check_produces_nothing_but_a_failing_one_is_reported():
+    layers = _layers()
+    ns = _wired(_agent2(), on=())
     assert ns["check_raw_to_silver_row_count"]("c.s.t", layers, None, {}, "r") is None
     assert ns["check_silver_to_gold_row_count"]("c.s.t", layers, None, {}, "r") is None
     assert ns["check_raw_to_silver_aggregate"]("c.s.t", layers, None, {}, "r") == []
     assert ns["check_layer_freshness"]("c.s.t", layers, None, {}, "r") == []
-    ns["load_check_thresholds"] = lambda *a: {"warning": None, "critical": None, "unit": "PERCENTAGE"}
-    ns["load_metric_columns"] = lambda *a: []                              # on, but every column off
-    assert ns["check_silver_to_gold_aggregate"]("c.s.t", layers, None, {}, "r") == []
-    assert ns["check_raw_to_silver_row_count"]("c.s.t", layers, None, {}, "r") is None   # empty thresholds
+
+
+def test_data_present_passes_with_rows_fails_without_and_has_no_minute_thresholds():
+    ns = _wired(_agent2(), counts={"c.s.sv": 12, "c.s.g": 0})
+    rs = ns["check_layer_freshness"]("c.s.t", _layers(), None, {}, "r")
+    assert [(r["metric_name"], r["check_status"]) for r in rs] == [("silver_data_presence", "PASS"),
+                                                                    ("gold_data_presence", "CRITICAL")]
+    assert all(r["threshold_warning"] is None and r["threshold_critical"] is None for r in rs)
+
+
+def test_reruns_merge_instead_of_appending_and_the_run_is_not_hard_coded_manual():
+    cells = "\n".join(_agent2_cells())
+    assert "MERGE INTO" in cells and cells.count("write.mode(\"append\")") == 0
+    assert "TRIGGERED_BY" in cells and "ai_pending_run_ids" in cells and "STATUS_ERROR" in cells
+    assert 'dbutils.widgets.text("job_run_id"' in cells and 'dbutils.widgets.text("triggered_by"' in cells
 
 
 def test_the_wizards_bronze_layer_is_the_notebooks_raw_layer():
     ns = _agent2()
     assert ns["canon_layer"]("BRONZE") == "RAW" and ns["canon_layer"](" silver ") == "SILVER"
+
+
+def test_the_agent2_alert_dispatcher_alerts_on_errors_and_can_describe_them():
+    nb = json.loads((ADMIN_UI.parent / "agent2" / "pipeline" / "03_alert_dispatcher.ipynb").read_text())
+    code = "\n".join("".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code")
+    assert 'ALERT_ON_STATUSES = {"CRITICAL", "WARNING", "ERROR"}' in code
+    assert 'isin(["WARNING", "CRITICAL", "ERROR"])' in code
+    assert 'detail = f"NOT CHECKED: {reason}"' in code             # an ERROR row has no values to format

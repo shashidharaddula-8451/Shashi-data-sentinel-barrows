@@ -1232,8 +1232,35 @@ def test_both_silver_and_gold_are_needed_before_leaving_step_1(layer_page, monke
     assert "Gold" in problem([{"layer_name": "SILVER"}]) and "Silver" in problem([{"layer_name": "GOLD"}])
     assert "more than once" in problem([{"layer_name": "SILVER"}, {"layer_name": "SILVER"}, {"layer_name": "GOLD"}])
     out = layer_page.next_step1(1, "c.s.t", ["SILVER"], [{"index": 0}], ["comms_media_prd"],
-                                ["exposure_data_asset"], ["silver_t"], [92], [120], {})
+                                ["exposure_data_asset"], ["silver_t"], [92], [120], ["measurement_date"], "date", {})
     assert out[0] is layer_page.dash.no_update and "Gold" in _all_text(out[3])
+    both = layer_page.next_step1(1, "c.s.t", ["SILVER", "GOLD"], [{"index": 0}, {"index": 1}],
+                                 ["comms_media_prd"] * 2, ["exposure_data_asset"] * 2, ["silver_t", "gold_t"],
+                                 [92, 92], [120, 60], ["measurement_date", "measurement_date"], "date", {})
+    assert both[0] == 2 and both[1]["date_column"] == "date" and both[2][0]["date_column"] == "measurement_date"
+
+
+def test_every_layer_and_the_source_need_a_business_date_column_before_step_2(layer_page, monkeypatch):
+    monkeypatch.setattr(layer_page, "has_active_config", lambda fqn: False)
+    args = dict(names=["SILVER", "GOLD"], ids=[{"index": 0}, {"index": 1}], cats=["c"] * 2, schs=["s"] * 2,
+                tabs=["sv", "g"])
+
+    def go(datecols, source):
+        return layer_page.next_step1(1, "c.s.t", args["names"], args["ids"], args["cats"], args["schs"],
+                                     args["tabs"], [92, 92], [120, 60], datecols, source, {})
+
+    assert "source table" in _all_text(go(["d", "d"], "")[3])
+    assert "Layer 2" in _all_text(go(["d", None], "date")[3]) and go(["d", None], "date")[0] is layer_page.dash.no_update
+    assert go(["d", "d"], "date")[0] == 2
+
+
+def test_date_column_dropdown_offers_date_like_columns_and_keeps_or_guesses_the_choice(layer_page):
+    cols = [("id", "bigint"), ("measurement_date", "date"), ("note", "string"), ("reach", "int"), ("created", "timestamp")]
+    options, value = layer_page.date_column_choices(cols)
+    assert [o["value"] for o in options] == ["measurement_date", "note", "created"] and value == "measurement_date"
+    assert layer_page.date_column_choices(cols, current="created")[1] == "created"           # a kept choice wins
+    assert layer_page.date_column_choices(cols, preferred="note")[1] == "note"                 # the source's own column
+    assert layer_page.date_column_choices([("a", "string"), ("b", "string")])[1] is None       # no guess: the user picks
 
 
 def test_step_1_starts_with_silver_and_gold_in_the_test_catalog_and_schema(layer_page):
@@ -1294,7 +1321,8 @@ def test_deactivation_sql_keeps_only_the_new_rows_and_rejects_odd_ids(layer_page
 def test_saving_a_new_registration_is_refused_when_the_table_is_already_configured(layer_page, monkeypatch):
     monkeypatch.setattr(layer_page, "has_active_config", lambda fqn: True)
     monkeypatch.setattr(layer_page, "get_connection", lambda: pytest.fail("must not open a connection"))
-    done, body = layer_page.execute_onboarding(1, {"source_fqn": "c.s.t"}, [], {}, {})
+    done, body = layer_page.execute_onboarding(1, {"source_fqn": "c.s.t", "date_column": "date"},
+                                               [{"date_column": "d"}], {}, {})
     assert done is True and "already has a layer reconciliation configuration" in _all_text(body)
 
 
@@ -1314,16 +1342,69 @@ def test_an_aggregate_check_is_saved_without_overall_thresholds_but_other_checks
     monkeypatch.setattr(layer_page, "get_connection", lambda: types.SimpleNamespace(close=lambda: None))
     monkeypatch.setattr(layer_page, "execute_write", lambda sql, params=None, conn=None: writes.append((sql, params)) or True)
     layers = [{"layer_name": "SILVER", "catalog": "c", "schema": "s", "table": "sv", "fqn": "c.s.sv",
-               "survival_rate": 92, "latency": 120}]
+               "survival_rate": 92, "latency": 120, "date_column": "measurement_date"}]
     checks = {"BRONZE_SILVER": {
         "ROW_COUNT": {"enabled": True, "warn": 5.0, "crit": 10.0},
         "AGGREGATE": {"enabled": True, "warn": None, "crit": None, "columns": ["spend"],
                       "metrics": [{"column": "spend", "enabled": True, "warn": 1.0, "crit": 3.0}]},
-        "FRESHNESS": {"enabled": False, "warn": 30.0, "crit": 60.0}}}
-    layer_page.execute_onboarding(1, {"source_fqn": "c.s.t"}, layers, checks, {})
+        "FRESHNESS": {"enabled": True, "warn": None, "crit": None}}}
+    layer_page.execute_onboarding(1, {"source_fqn": "c.s.t", "date_column": "date"}, layers, checks, {})
+    layer_insert = next((q, p) for q, p in writes if q.lstrip().startswith("INSERT") and "uc2_layer_registry_b" in q)
+    assert "business_date_column" in layer_insert[0]
+    assert set(layer_insert[1].values()) >= {"date", "measurement_date"}               # source and layer date columns
     sql, params = next((q, p) for q, p in writes if "INTO learning_dev.s819534.uc2_layer_check_config_b" in q
                        or "uc2_layer_check_config_b" in q and q.lstrip().startswith("INSERT"))
-    assert sql.count("NULL") == 2 and "default_warning_threshold_1" not in params
+    assert sql.count("NULL") == 4 and "default_warning_threshold_1" not in params      # aggregate and data present
     assert params["default_warning_threshold_0"] == 5.0 and params["default_critical_threshold_0"] == 10.0
+    assert [k for k in params if k.startswith("default_warning_threshold_")] == ["default_warning_threshold_0"]
     metric = next(p for q, p in writes if q.lstrip().startswith("INSERT") and "uc2_reconciliation_metric_config_b" in q)
     assert 1.0 in metric.values() and 3.0 in metric.values()
+
+
+# ── Agent 2: one shared job, found or created by name; run now; results page ──
+
+def test_the_reconciliation_job_is_created_once_daily_after_agent1_and_found_on_the_second_call(fake_jobs):
+    first = onboarding._ensure_shared_job("reconciliation")
+    body = fake_jobs.created[-1]
+    assert first["created"] and body["name"] == "DataSentinel Agent2 - Layer Reconciliation, AI Summary and Alerts"
+    assert body["schedule"]["quartz_cron_expression"] == "0 0 7 * * ?" and body["schedule"]["timezone_id"] == "UTC"
+    assert [t["task_key"] for t in body["tasks"]] == ["reconciliation", "cond_ai_summary", "ai_summary", "alerts"]
+    paths = [t.get("notebook_task", {}).get("notebook_path", "") for t in body["tasks"]]
+    assert [p.rsplit("/", 2)[-2:] for p in paths if p] == [["pipeline", "01_reconciliation_agent"],
+                                                           ["pipeline", "02_ai_summarization"],
+                                                           ["pipeline", "03_alert_dispatcher"]]
+    assert all("/agent2/pipeline/" in p for p in paths if p)
+    assert {p["name"] for p in body["parameters"]} == {"business_date", "table_filter", "triggered_by", "catalog", "schema"}
+    cond = next(t for t in body["tasks"] if t["task_key"] == "cond_ai_summary")
+    assert "timeout_seconds" not in cond                                  # the Jobs API rejects a timed condition task
+    assert cond["condition_task"]["left"] == "{{tasks.reconciliation.values.ai_pending_run_ids}}"
+    ai = next(t for t in body["tasks"] if t["task_key"] == "ai_summary")
+    assert ai["depends_on"] == [{"task_key": "cond_ai_summary", "outcome": "false"}]
+    alerts = next(t for t in body["tasks"] if t["task_key"] == "alerts")
+    assert [d["task_key"] for d in alerts["depends_on"]] == ["cond_ai_summary", "ai_summary"]
+    assert alerts["run_if"] == "NONE_FAILED"                      # alerts still go out when the AI summary is skipped
+    again = onboarding._ensure_shared_job("reconciliation")
+    assert again["ok"] and not again["created"] and len(fake_jobs.created) == 1
+
+
+def test_run_now_passes_the_table_the_user_and_leaves_the_day_to_the_job(fake_jobs, monkeypatch):
+    from db import connection
+    monkeypatch.setattr(connection, "DATABRICKS_HOST", "adb.example.net")
+    out = connection.start_job_run("reconciliation", {"business_date": "", "table_filter": "c.s.t",
+                                                      "triggered_by": "UI:me@x.com"}, w=fake_jobs)
+    assert out["ok"] and out["run_id"] == 777 and out["run_url"].endswith(f"/jobs/{out['job_id']}/runs/777")
+    assert fake_jobs.runs[-1][1] == {"business_date": "", "table_filter": "c.s.t", "triggered_by": "UI:me@x.com"}
+    fake_jobs.missing_notebooks = {f"{onboarding.AGENT1_NOTEBOOK_ROOT}/agent2/pipeline/01_reconciliation_agent"}
+    fake_jobs.jobs = {}
+    failed = connection.start_job_run("reconciliation", {}, w=fake_jobs)
+    assert not failed["ok"] and "01_reconciliation_agent" in failed["message"]
+
+
+def test_results_page_shows_the_stored_deviation_the_error_text_and_who_triggered_the_run():
+    src = (ADMIN_UI_ROOT / "pages" / "reconciliation.py").read_text()
+    assert "compute_signed_deviation(" not in src                      # the stored deviation is shown, never recomputed
+    assert 'signed_dev = safe_float(dev_raw)' in src
+    assert '"message"' in src and 'json.loads(r.get("check_detail")' in src      # an ERROR row says why
+    assert '"triggered_by"' in src and "recon-run-now-btn" in src and "start_job_run(" in src
+    queries = (ADMIN_UI_ROOT / "db" / "queries.py").read_text()
+    assert "triggered_by," in queries and "WHEN 'ERROR'    THEN 0" in queries

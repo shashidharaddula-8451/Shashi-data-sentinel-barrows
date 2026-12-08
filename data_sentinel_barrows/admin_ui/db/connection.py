@@ -168,7 +168,7 @@ def execute_many(queries: list) -> bool:
 
 
 # ── Shared Agent 1 jobs ──────────────────────────────────────────────────
-# Used by the onboarding wizard, the Validation Results page and the idle watchdog:
+# Used by the onboarding wizards, the Validation / Reconciliation Results pages and the idle watchdog:
 #   baseline    refreshes the baseline of every active table on the 1st of each month (previous month)
 #   validation  validation -> AI summary -> Teams alerts, daily, for every active table
 # No job id is configured anywhere: a job is found by name (or by the id in DS_AGENT1_*_JOB_ID while
@@ -180,19 +180,24 @@ NOTEBOOK_ROOT = os.environ.get(
     "/Workspace/Users/s819534@8451.com/Shashi-data-sentinel-barrows-dev/data_sentinel_barrows",
 ).rstrip("/")
 JOB_NAMES = {
-    "baseline"  : "DataSentinel Agent1 - Baseline Computation",
-    "validation": "DataSentinel Agent1 - Validation, AI Summary and Alerts",
+    "baseline"      : "DataSentinel Agent1 - Baseline Computation",
+    "validation"    : "DataSentinel Agent1 - Validation, AI Summary and Alerts",
+    "reconciliation": "DataSentinel Agent2 - Layer Reconciliation, AI Summary and Alerts",
 }
 # The baseline is the whole previous calendar month, so the job runs once a month, on the 1st, after the
 # daily load of the last day has landed (about 05:30 UTC). Running on the 15th would only repeat it.
 # It starts at 06:00, half an hour before the daily validation (06:30), so on the 1st the validation
 # already finds the new baseline.
-JOB_CRONS = {"baseline": "0 0 6 1 * ?", "validation": "0 30 6 * * ?"}
+# The Agent 2 reconciliation runs at 07:00, after Agent 1's 06:30 validation, so Agent 1's result for the
+# same day already exists when the reconciliation reads it for context.
+JOB_CRONS = {"baseline": "0 0 6 1 * ?", "validation": "0 30 6 * * ?", "reconciliation": "0 0 7 * * ?"}
 JOB_SCHEDULE_TEXT = {
-    "baseline"  : "the 1st of every month at 06:00 UTC",
-    "validation": "every day at 06:30 UTC",
+    "baseline"      : "the 1st of every month at 06:00 UTC",
+    "validation"    : "every day at 06:30 UTC",
+    "reconciliation": "every day at 07:00 UTC",
 }
-_ENV = {"baseline": "DS_AGENT1_BASELINE_JOB_ID", "validation": "DS_AGENT1_VALIDATION_JOB_ID"}
+_ENV = {"baseline": "DS_AGENT1_BASELINE_JOB_ID", "validation": "DS_AGENT1_VALIDATION_JOB_ID",
+        "reconciliation": "DS_AGENT2_RECON_JOB_ID"}
 _CACHE_SECONDS = 300
 _cache = {}                         # kind -> (time, job id)
 
@@ -204,7 +209,7 @@ def workspace_client():
 
 def job_body(kind: str, notify_email: str = "") -> dict:
     """Jobs API create body (same tasks and parameters as agent1/infrastructure/01_create_workflow)."""
-    pipe = f"{NOTEBOOK_ROOT}/agent1/pipeline"
+    pipe = f"{NOTEBOOK_ROOT}/{'agent2' if kind == 'reconciliation' else 'agent1'}/pipeline"
     catalog = os.environ.get("TARGET_CATALOG", "learning_dev")
     schema = os.environ.get("TARGET_SCHEMA", "s819534")
     common = {"catalog": "{{job.parameters.catalog}}", "schema": "{{job.parameters.schema}}"}
@@ -227,6 +232,25 @@ def job_body(kind: str, notify_email: str = "") -> dict:
             "run_mode": "{{job.parameters.run_mode}}", "table_filter": "{{job.parameters.table_filter}}",
             "as_of_date": "{{job.parameters.as_of_date}}",
             **common, "job_run_id": "{{job.run_id}}"}, max_retries=1, **on_failure)]
+    elif kind == "reconciliation":
+        params = [("business_date", ""), ("table_filter", ""), ("triggered_by", "SCHEDULED"),
+                  ("catalog", catalog), ("schema", schema)]
+        tasks = [
+            task("reconciliation", "01_reconciliation_agent", {
+                "business_date": "{{job.parameters.business_date}}", "table_filter": "{{job.parameters.table_filter}}",
+                "triggered_by": "{{job.parameters.triggered_by}}", **common,
+                "job_run_id": "{{job.run_id}}"}, max_retries=1, **on_failure),
+            # an if/else condition task cannot have a timeout (the Jobs API rejects the job)
+            {"task_key": "cond_ai_summary", "depends_on": [{"task_key": "reconciliation"}], "run_if": "ALL_DONE",
+             "condition_task": {"left": "{{tasks.reconciliation.values.ai_pending_run_ids}}",
+                                "op": "EQUAL_TO", "right": "[]"}},
+            task("ai_summary", "02_ai_summarization", dict(common),
+                 depends=[{"task_key": "cond_ai_summary", "outcome": "false"}]),
+            # The alerts run whether or not the AI summary was needed: a run with a single CRITICAL (or an ERROR)
+            # does not meet the AI rule, so ai_summary is skipped, and "none failed" still lets the alerts go out.
+            task("alerts", "03_alert_dispatcher", dict(common),
+                 depends=[{"task_key": "cond_ai_summary"}, {"task_key": "ai_summary"}], run_if="NONE_FAILED"),
+        ]
     else:
         params = [("business_date", ""), ("table_filter", ""), ("baseline_version_id", ""),
                   ("run_validation", "true"), ("triggered_by", "SCHEDULED"),
@@ -330,3 +354,35 @@ def cached_job_id(kind: str):
     if job_id:
         _cache[kind] = (time.time(), job_id)
     return job_id
+
+
+def job_run_url(job_id, run_id) -> str:
+    if not DATABRICKS_HOST:
+        return ""
+    host = DATABRICKS_HOST if DATABRICKS_HOST.startswith("http") else f"https://{DATABRICKS_HOST}"
+    return f"{host.rstrip('/')}/jobs/{job_id}/runs/{run_id}"
+
+
+def start_job_run(kind: str, job_parameters: dict, notify_email: str = "", w=None) -> dict:
+    """
+    Starts the shared job of `kind` (created first when it does not exist). Never raises.
+    Returns {ok, job_id, run_id, run_url, created, message}.
+    """
+    out = {"ok": False, "job_id": None, "run_id": None, "run_url": "", "created": False, "message": ""}
+    try:
+        w = w or workspace_client()
+        shared = ensure_job(kind, notify_email, w=w)
+        out.update(job_id=shared["job_id"], created=shared["created"], message=shared["message"])
+        if not shared["ok"]:
+            return out
+        started = w.jobs.run_now(job_id=int(shared["job_id"]), job_parameters=job_parameters)
+        run_id = getattr(started, "run_id", None) or getattr(getattr(started, "response", None), "run_id", None)
+        if run_id is None:
+            out["message"] = "The job was found but did not return a run id."
+            return out
+        out.update(ok=True, run_id=int(run_id), run_url=job_run_url(shared["job_id"], run_id),
+                   message=out["message"] or f"Started {JOB_NAMES[kind]}.")
+    except Exception as e:
+        logger.error(f"could not start the {kind} job: {e}")
+        out["message"] = f"The {kind} job could not be started: {str(e)[:250]}"
+    return out

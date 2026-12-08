@@ -10,6 +10,36 @@
 
 ---
 
+## 2026-12-08 — Agent 2 end to end: one day per check, errors reported, one shared job
+
+Files changed:
+  agent2/pipeline/01_reconciliation_agent.ipynb : every layer is read for ONE business day (its business date
+                      column from the wizard; a layer that keeps history - __START_AT and __END_AT - is also reduced
+                      to its current rows) and the whole table is never counted; no date column, missing table or
+                      missing column gives an ERROR row, never a skip; Silver -> Gold expected rows = silver rows
+                      of the day (the transaction_id / event_id logic is gone); the freshness check is "Data
+                      present" (rows for the day, no minute thresholds; stored names unchanged); results show the
+                      registered layer names (BRONZE) and the filter used; widgets business_date (blank =
+                      yesterday UTC), table_filter, triggered_by, job_run_id; a re-run of a day is a MERGE (no
+                      duplicates, no DELETE); sets the task value ai_pending_run_ids for the job.
+  admin_ui/pages/layer_onboarding.py : business date column for the source and for each layer (saved in the existing
+                      uc2_layer_registry_b.business_date_column; Next and Save are blocked without them); "Data
+                      Present" has no thresholds; Save is disabled while saving; after saving, the shared job is
+                      found or created and "Run now for yesterday" is offered.
+  admin_ui/db/connection.py : shared job "DataSentinel Agent2 - Layer Reconciliation, AI Summary and Alerts" (daily
+                      07:00 UTC; reconciliation -> cond_ai_summary -> ai_summary -> alerts), found by name or created,
+                      never edited; start_job_run helper.
+  admin_ui/pages/reconciliation.py, db/queries.py : "Run now for yesterday" button, Triggered by column, ERROR status
+                      and its message, the stored deviation is shown (no longer recomputed).
+  agent2/pipeline/03_alert_dispatcher.ipynb : ERROR runs and ERROR checks are alerted (an ERROR row has no values, so
+                      it is described by its message). Job: the alerts task now also runs when the AI summary is
+                      skipped (run_if NONE_FAILED), so a single CRITICAL still alerts.
+  admin_ui/tests/ : tests for all of the above.
+No table schema change. Not done: catch-up of missed days (a daily run covers yesterday), the Step 1 layout
+  restyle, Campaign (its columns are renamed between layers, so it reports ERROR until decided).
+
+---
+
 ## 2026-12-08 — Agent 2 wizard: Silver and Gold always required, no overall aggregate thresholds
 
 Files changed:
