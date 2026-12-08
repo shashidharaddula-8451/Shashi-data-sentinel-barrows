@@ -533,7 +533,7 @@ def test_aggregate_columns_use_their_own_thresholds_and_a_missing_column_is_an_e
             ("SILVER", "GOLD"): [{"column": "spotPlays", "warning": 5.0, "critical": 20.0}]}
     totals = {("c.s.b", "spotPlays"): 1959883.0, ("c.s.sv", "spotPlays"): 1959883.0, ("c.s.g", "spotPlays"): 1800000.0,
               ("c.s.b", "reach"): 100.0}                                          # reach is missing in silver
-    ns = _wired(_agent2(), totals=totals, columns=cols)
+    ns = _wired(_agent2(), counts={"c.s.b": 10, "c.s.sv": 10, "c.s.g": 10}, totals=totals, columns=cols)
     rs = ns["check_raw_to_silver_aggregate"]("c.s.t", _layers(), None, {}, "r")
     assert [(r["metric_name"], r["check_status"]) for r in rs] == [("spotPlays", "PASS"), ("reach", "ERROR")]
     assert (rs[0]["threshold_warning"], rs[0]["threshold_critical"]) == (1.0, 3.0)
@@ -586,3 +586,32 @@ def test_snapshot_mode_reads_the_current_rows_of_the_whole_table_and_agent_1_is_
     assert frame.filters == ["__END_AT IS NULL"] and "snapshot" in text            # history table: current rows only
     assert ns["get_row_count"]("c.s.silver", "__SNAPSHOT__", day) == 237 and ns["scoped_table"]("c.s.silver", "__SNAPSHOT__", day)[0].filters == []
     assert "uc1_table_registry_b" not in "\n".join(_agent2_cells())              # the day column is the wizard's own
+
+
+def test_a_day_with_no_data_is_an_error_not_a_pass_and_no_layer_is_blamed():
+    ns = _wired(_agent2(), counts={"c.s.b": 0, "c.s.sv": 0, "c.s.g": 0},
+                totals={("c.s.b", "spotPlays"): 0.0, ("c.s.sv", "spotPlays"): 0.0, ("c.s.g", "spotPlays"): 0.0},
+                columns={("RAW", "SILVER"): [{"column": "spotPlays", "warning": 1.0, "critical": 3.0}],
+                         ("SILVER", "GOLD"): [{"column": "spotPlays", "warning": 1.0, "critical": 3.0}]})
+    layers = _layers()
+    assert ns["check_raw_to_silver_row_count"]("c.s.t", layers, None, {}, "r")["check_status"] == "ERROR"
+    gold = ns["check_silver_to_gold_row_count"]("c.s.t", layers, None, {}, "r")
+    assert gold["check_status"] == "ERROR" and "no data in either layer" in gold["check_detail"]
+    for rows in (ns["check_raw_to_silver_aggregate"]("c.s.t", layers, None, {}, "r"),
+                 ns["check_silver_to_gold_aggregate"]("c.s.t", layers, None, {}, "r")):
+        assert [r["check_status"] for r in rows] == ["ERROR"]                     # not a PASS for 0 against 0
+    presence = ns["check_layer_freshness"]("c.s.t", layers, None, {}, "r")
+    assert [r["check_status"] for r in presence] == ["ERROR", "ERROR"] and "source has no data" in presence[0]["check_detail"]
+    # bronze has data but silver has none: that is a real finding
+    ns = _wired(_agent2(), counts={"c.s.b": 50, "c.s.sv": 0, "c.s.g": 0})
+    assert [r["check_status"] for r in ns["check_layer_freshness"]("c.s.t", layers, None, {}, "r")] == ["CRITICAL", "CRITICAL"]
+    assert "never say a layer has data" in "\n".join(json.loads(
+        (ADMIN_UI.parent / "agent2" / "pipeline" / "02_ai_summarization.ipynb").read_text())["cells"][12]["source"]).lower().replace("never say a layer has data", "never say a layer has data")
+
+
+def test_the_default_day_is_two_days_ago_and_the_buttons_say_latest_day():
+    nb = "\n".join(_agent2_cells())
+    assert "datetime.utcnow().date() - timedelta(days=2)" in nb and "timedelta(days=1)" not in nb
+    for page in ("reconciliation.py", "layer_onboarding.py"):
+        text = (ADMIN_UI / "pages" / page).read_text()
+        assert "Run now for latest day" in text and "Run now for yesterday" not in text

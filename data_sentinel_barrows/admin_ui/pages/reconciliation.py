@@ -46,7 +46,7 @@ layout = dbc.Container([
     # ── Run now: the same shared job that runs every day at 07:00 UTC ──────
     dbc.Card([
         dbc.CardBody(dbc.Row([
-            dbc.Col(dbc.Button("▶ Run now for yesterday", id="recon-run-now-btn", color="primary",
+            dbc.Col(dbc.Button("▶ Run now for latest day", id="recon-run-now-btn", color="primary",
                                n_clicks=0), md="auto"),
             dbc.Col(html.Div(id="recon-run-now-status", className="text-muted"), className="align-self-center"),
         ]))
@@ -233,7 +233,7 @@ def load_recon_runs(n_clicks, status_filter, table_filter):
     prevent_initial_call=True,
 )
 def run_reconciliation_now(n_clicks):
-    """Starts the shared Agent 2 job for yesterday (UTC) for every registered table."""
+    """Starts the shared Agent 2 job for the latest day (2 days ago, UTC) for every registered table."""
     if not n_clicks:
         raise dash.exceptions.PreventUpdate
     try:

@@ -21,25 +21,31 @@ Files changed:
                       of the day (the transaction_id / event_id logic is gone); the freshness check is "Data
                       present" (rows for the day, no minute thresholds; stored names unchanged); results show the
                       registered layer names (BRONZE) and the filter used; widgets business_date (blank =
-                      yesterday UTC), table_filter, triggered_by, job_run_id; a re-run of a day is a MERGE (no
+                      2 days ago UTC), table_filter, triggered_by, job_run_id; a re-run of a day is a MERGE (no
                       duplicates, no DELETE); sets the task value ai_pending_run_ids for the job.
   admin_ui/pages/layer_onboarding.py : Step 1 asks for a business date column per layer, pre-selected by a rule (DATE/TIMESTAMP/
                       date-named text columns; never __START_AT, __END_AT, updated, created, start_date,
                       end_date), with a green/amber/grey box that tests one settled day (today - 7) against the source;
                       "Snapshot (no date)" is offered and suggested when no column fits; "Data
                       Present" has no thresholds; Save is disabled while saving; after saving, the shared job is
-                      found or created and "Run now for yesterday" is offered.
+                      found or created and "Run now for latest day" is offered.
   admin_ui/db/connection.py : shared job "DataSentinel Agent2 - Layer Reconciliation, AI Summary and Alerts" (daily
                       07:00 UTC; reconciliation -> ai_summary -> alerts), found by name or created,
                       never edited; start_job_run helper.
-  admin_ui/pages/reconciliation.py, db/queries.py : "Run now for yesterday" button, Triggered by column, ERROR status
+  admin_ui/pages/reconciliation.py, db/queries.py : "Run now for latest day" button, Triggered by column, ERROR status
                       and its message, the stored deviation is shown (no longer recomputed).
   agent2/pipeline/03_alert_dispatcher.ipynb : ERROR runs and ERROR checks are alerted (an ERROR row has no values, so
                       it is described by its message). Job: the alerts task now also runs when the AI summary is
                       skipped. Job: no condition task (the Jobs API rejected its dependency without an outcome); the
                       AI summary ends at once when nothing is pending and the alerts run after it (ALL_DONE).
+  agent2/pipeline/01_reconciliation_agent.ipynb (later): a day with no rows in either layer is an ERROR ("no data in
+                      either layer"), never a PASS for 0 against 0; Data Present is ERROR ("source has no data") when
+                      the source itself has none, CRITICAL only when the source has rows and the layer has none.
+  agent2/pipeline/02_ai_summarization.ipynb : the prompt must use the shown values and never say an empty layer has data.
+  Default day: the data lags about 2 days, so a blank business_date now means today - 2 days (UTC) in the
+                      notebook (the job passes blank); the buttons are named "Run now for latest day".
   admin_ui/tests/ : tests for all of the above.
-No table schema change. Not done: catch-up of missed days (a daily run covers yesterday), the Step 1 layout
+No table schema change. Not done: catch-up of missed days (a daily run covers the day 2 days ago), the Step 1 layout
   restyle, Campaign (its columns are renamed between layers, so it reports ERROR until decided).
 
 ---

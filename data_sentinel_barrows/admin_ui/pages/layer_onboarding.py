@@ -1746,7 +1746,7 @@ def aggregate_column_rows(agg_cfg: dict) -> list:
     prevent_initial_call=True,
 )
 def run_reconciliation_now(n, source_meta):
-    """Runs the shared Agent 2 job for yesterday (UTC) for the table that was just registered."""
+    """Runs the shared Agent 2 job for the latest day (2 days ago, UTC) for the table that was just registered."""
     fqn = (source_meta or {}).get("source_fqn", "")
     if not n or not fqn:
         raise dash.exceptions.PreventUpdate
@@ -2127,7 +2127,7 @@ def execute_onboarding(n, source_meta, layers, checks, mode=None):
         ),
         *step_items,
         *([html.Div([
-            dbc.Button("▶ Run now for yesterday", id="lo-run-now", color="primary", size="sm", n_clicks=0),
+            dbc.Button("▶ Run now for latest day", id="lo-run-now", color="primary", size="sm", n_clicks=0),
             html.Div(id="lo-run-now-status", style={"marginTop": "8px"}),
         ], style={"marginTop": "16px"})] if job_ready else []),
     ])
