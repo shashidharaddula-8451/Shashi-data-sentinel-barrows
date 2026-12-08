@@ -1240,29 +1240,6 @@ def test_both_silver_and_gold_are_needed_before_leaving_step_1(layer_page, monke
     assert both[0] == 2 and both[1]["date_column"] == "date" and both[2][0]["date_column"] == "measurement_date"
 
 
-def test_every_layer_and_the_source_need_a_business_date_column_before_step_2(layer_page, monkeypatch):
-    monkeypatch.setattr(layer_page, "has_active_config", lambda fqn: False)
-    args = dict(names=["SILVER", "GOLD"], ids=[{"index": 0}, {"index": 1}], cats=["c"] * 2, schs=["s"] * 2,
-                tabs=["sv", "g"])
-
-    def go(datecols, source):
-        return layer_page.next_step1(1, "c.s.t", args["names"], args["ids"], args["cats"], args["schs"],
-                                     args["tabs"], [92, 92], [120, 60], datecols, source, {})
-
-    assert "source table" in _all_text(go(["d", "d"], "")[3])
-    assert "Layer 2" in _all_text(go(["d", None], "date")[3]) and go(["d", None], "date")[0] is layer_page.dash.no_update
-    assert go(["d", "d"], "date")[0] == 2
-
-
-def test_date_column_dropdown_offers_date_like_columns_and_keeps_or_guesses_the_choice(layer_page):
-    cols = [("id", "bigint"), ("measurement_date", "date"), ("note", "string"), ("reach", "int"), ("created", "timestamp")]
-    options, value = layer_page.date_column_choices(cols)
-    assert [o["value"] for o in options] == ["measurement_date", "note", "created"] and value == "measurement_date"
-    assert layer_page.date_column_choices(cols, current="created")[1] == "created"           # a kept choice wins
-    assert layer_page.date_column_choices(cols, preferred="note")[1] == "note"                 # the source's own column
-    assert layer_page.date_column_choices([("a", "string"), ("b", "string")])[1] is None       # no guess: the user picks
-
-
 def test_step_1_starts_with_silver_and_gold_in_the_test_catalog_and_schema(layer_page):
     text = _all_text(layer_page.build_step1({}, [], {}))
     assert text.count("comms_media_prd") >= 2 and text.count("exposure_data_asset") >= 2
@@ -1408,3 +1385,43 @@ def test_results_page_shows_the_stored_deviation_the_error_text_and_who_triggere
     assert '"triggered_by"' in src and "recon-run-now-btn" in src and "start_job_run(" in src
     queries = (ADMIN_UI_ROOT / "db" / "queries.py").read_text()
     assert "triggered_by," in queries and "WHEN 'ERROR'    THEN 0" in queries
+
+
+def test_day_column_suggestion_never_offers_load_times_and_falls_back_to_snapshot(layer_page):
+    measurement_bronze = [("id", "bigint"), ("date", "string"), ("__START_AT", "string"), ("__END_AT", "string"),
+                          ("spotPlays", "bigint")]
+    measurement_silver = [("measurement_date", "date"), ("updated", "timestamp"), ("start_date", "date"), ("reach", "bigint")]
+    placement = [("id", "bigint"), ("start_date", "date"), ("end_date", "date"), ("__START_AT", "string"), ("__END_AT", "string")]
+    assert layer_page.suggest_day_column(measurement_bronze) == "date"
+    assert layer_page.suggest_day_column(measurement_silver, prefer="date") == "measurement_date"
+    assert layer_page.suggest_day_column(placement) is None                      # flight dates and load times: no day
+    options, selected = layer_page.day_column_options(placement, None)
+    assert selected == layer_page.SNAPSHOT and [o["value"] for o in options] == [layer_page.SNAPSHOT]
+    options, selected = layer_page.day_column_options(measurement_bronze, "date")
+    assert "★ suggested" in options[0]["label"] and selected == "date" and "__START_AT" not in [o["value"] for o in options]
+    assert layer_page.day_column_options(measurement_bronze, "date", current="id")[1] == "id"   # a kept choice wins
+
+
+def test_day_column_suggestion_for_the_real_barrows_tables(layer_page):
+    def cols(*names):
+        return [(n, "timestamp" if n in ("updated", "media_updated", "_commit_timestamp", "created") else
+                 "date" if n in ("measurement_date", "start_date", "end_date") else "string") for n in names]
+
+    def chain(source, *layers):
+        picked = [layer_page.suggest_day_column(source)]
+        for layer in layers:
+            prefer = picked[0] if picked[0] else None
+            picked.append(layer_page.suggest_day_column(layer, prefer) if picked[0] else None)
+        return [p or layer_page.SNAPSHOT for p in picked]
+
+    meas = chain(cols("date", "updated", "__START_AT", "__END_AT"),
+                 cols("measurement_date", "media_updated", "updated", "_commit_timestamp"),
+                 cols("measurement_date", "media_updated", "updated"))
+    assert meas == ["date", "measurement_date", "measurement_date"]
+    offered = [o["value"] for o in layer_page.day_column_options(cols("measurement_date", "media_updated", "updated", "_commit_timestamp"), "measurement_date")[0]]
+    assert offered == ["measurement_date", layer_page.SNAPSHOT]
+    for _ in ("placement", "campaign"):
+        assert chain(cols("updated", "__START_AT", "__END_AT"),
+                     cols("start_date", "end_date", "created", "updated", "_commit_timestamp"),
+                     cols("start_date", "end_date", "created", "updated")) == [layer_page.SNAPSHOT] * 3
+    assert layer_page.day_column_options(cols("start_date", "updated"), None, current=None)[1] == layer_page.SNAPSHOT

@@ -96,6 +96,11 @@ CHECK_TYPES = [
         "unit"       : "NONE",
     },
 ]
+SNAPSHOT = "__SNAPSHOT__"      # saved in business_date_column: no day column, compare the current rows of the table
+# Load times and record dates are never the day a row belongs to (Agent 1 uses __START_AT for arrival checks only).
+NOT_A_BUSINESS_DAY = {"__start_at", "__end_at", "_commit_timestamp", "updated", "created", "start_date", "end_date",
+                      "updated_at", "created_at", "update_date", "create_date", "ingested_at", "load_timestamp"}
+_NEVER_BY_ENDING = ("updated", "_at")       # media_updated, loaded_at ...: write times, not the day a row belongs to
 NO_OVERALL_THRESHOLDS = ("AGGREGATE", "FRESHNESS")      # each aggregate column has its own; data-present has none
 
 
@@ -293,6 +298,100 @@ def _describe_columns(fqn: str) -> list:
     return columns
 
 
+_DAY_NAME = re.compile(r"^date$|^date_|_date$", re.I)       # "date" as a word: measurement_date yes, media_updated no
+SETTLED_DAYS_AGO = 7            # the day used to test a candidate: old enough to be complete
+
+
+def day_column_candidates(columns: list) -> list:
+    """[(name, type)] that can hold the business day: DATE / TIMESTAMP columns and text columns with 'date' in
+    the name. Load times and record dates (see NOT_A_BUSINESS_DAY) are never offered."""
+    found = []
+    for name, dtype in columns or []:
+        low = str(name).lower()
+        if low in NOT_A_BUSINESS_DAY or low.endswith(_NEVER_BY_ENDING):
+            continue
+        base = _base_type(dtype)
+        if base in ("DATE", "TIMESTAMP", "TIMESTAMP_NTZ") or (base == "STRING" and _DAY_NAME.search(str(name))):
+            found.append((name, dtype))
+    return found
+
+
+def suggest_day_column(columns: list, prefer: str = None):
+    """The candidate to pre-select, or None (the table has no business day: snapshot). A column named like the
+    one chosen for the previous layer wins; then a DATE type, then a name with 'date', then a timestamp."""
+    def rank(item):
+        name, dtype = item
+        base = _base_type(dtype)
+        return (0 if prefer and name.lower() == prefer.lower() else 1,
+                0 if base == "DATE" else 1,
+                0 if _DAY_NAME.search(name) else 1,
+                0 if base.startswith("TIMESTAMP") else 1, name)
+    candidates = sorted(day_column_candidates(columns), key=rank)
+    return candidates[0][0] if candidates else None
+
+
+def day_column_options(columns: list, recommended: str = None, current: str = None) -> tuple:
+    """(dropdown options, selected value). A kept choice wins; otherwise the suggestion; otherwise snapshot."""
+    options = [{"label": f"{n} ({_base_type(d)})" + ("  ★ suggested" if n == recommended else ""), "value": n}
+               for n, d in day_column_candidates(columns)]
+    options.append({"label": "Snapshot (no date)", "value": SNAPSHOT})
+    values = {o["value"] for o in options}
+    if current and current not in values:
+        options.insert(0, {"label": f"{current}  (current setting)", "value": current})
+        values.add(current)
+    selected = current if current in values else (recommended or SNAPSHOT)
+    return options, selected
+
+
+def _quote(fqn: str) -> str:
+    return ".".join("`" + part.replace("`", "``") + "`" for part in fqn.split("."))
+
+
+def day_row_count(fqn: str, column: str, columns: list, day) -> int:
+    """Rows of one day of a layer table (history tables: current rows only), by the same rule the notebook uses."""
+    names = {str(n).lower(): n for n, _ in columns}
+    if column.lower() not in names:
+        raise ValueError(f"{column} is not a column of {fqn}")
+    sql = f"SELECT count(*) AS n FROM {_quote(validate_identifier(fqn))} WHERE CAST(`{names[column.lower()]}` AS DATE) = '{day}'"
+    if "__start_at" in names and "__end_at" in names:
+        sql += f" AND `{names['__end_at']}` IS NULL"
+    df = execute_query(sql)
+    return int(df.iloc[0]["n"]) if df is not None and len(df) else 0
+
+
+def day_column_box(fqn: str, column: str, source_fqn: str = "", source_column: str = ""):
+    """Why this column? Green: the same day lines up with the source. Amber: it does not. Grey: no business day."""
+    if not column or not fqn:
+        return html.Div()
+    if column == SNAPSHOT:
+        return dbc.Alert([html.Strong("Snapshot: no business day column"),
+                          html.Div("This table is a list (for example placements), not daily events. Every run compares "
+                                   "the current rows of the whole table (history tables: __END_AT IS NULL).",
+                                   style={"fontSize": "13px"})], color="secondary", className="mt-2 mb-0")
+    day = date.today() - timedelta(days=SETTLED_DAYS_AGO)
+    try:
+        columns = _describe_columns(fqn)
+        mine = day_row_count(fqn, column, columns, day)
+        if not source_fqn or not source_column or source_column == SNAPSHOT or source_fqn == fqn:
+            return dbc.Alert([html.Strong(f"{column} splits the data into days"),
+                              html.Div(f"On {day} this table has {mine:,} rows.", style={"fontSize": "13px"})],
+                             color="success" if mine else "warning", className="mt-2 mb-0")
+        theirs = day_row_count(source_fqn, source_column, _describe_columns(source_fqn), day)
+    except Exception as e:
+        logger.warning(f"day_column_box({fqn}, {column}): {e}")
+        return warning_alert(f"Could not test '{column}': {str(e)[:160]}")
+    gap = abs(mine - theirs) / theirs * 100 if theirs else (0 if not mine else 100)
+    if mine and gap <= 5:
+        return dbc.Alert([html.Strong(f"✓ {column} splits the data into days"),
+                          html.Div(f"On {day} this layer has {mine:,} rows and the source ({source_column}) has {theirs:,}, "
+                                   f"so the same day lines up across layers.", style={"fontSize": "13px"})],
+                         color="success", className="mt-2 mb-0")
+    return dbc.Alert([html.Strong(f"⚠ {column} may not be the right column"),
+                      html.Div(f"On {day} this layer has {mine:,} rows and the source ({source_column}) has {theirs:,}: "
+                               f"they differ by {gap:.0f}%. Check that this is the right column.",
+                               style={"fontSize": "13px"})], color="warning", className="mt-2 mb-0")
+
+
 def _is_metric_column(name: str, dtype: str) -> bool:
     low = str(name).lower()
     if _base_type(dtype) not in _NUMERIC_TYPES or low in _METADATA_COLUMNS:
@@ -321,29 +420,6 @@ def metric_candidates(from_columns: list, to_columns: list) -> tuple:
 
 def _metric_index(trans_key: str, column: str) -> str:
     return f"{trans_key}||{column}"
-
-
-_DATE_TYPES = {"DATE", "TIMESTAMP", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ", "STRING"}
-_DATE_NAME_PRIORITY = ["business_date", "measurement_date", "event_date", "date", "report_date", "load_date"]
-
-
-def date_column_choices(columns: list, current=None, preferred=None) -> tuple:
-    """
-    (dropdown options, value) for a layer's business date column: its date / timestamp / string columns.
-    The current choice is kept, else the preferred one (the source's date column from Agent 1) when this table
-    has it, else the most date-like name (business_date, measurement_date, date ...).
-    """
-    names = [n for n, t in columns if _base_type(t) in _DATE_TYPES]
-    options = [{"label": n, "value": n} for n in names]
-    lower = {n.lower(): n for n in names}
-    for wanted in (current, preferred):
-        if wanted and str(wanted).lower() in lower:
-            return options, lower[str(wanted).lower()]
-    for guess in _DATE_NAME_PRIORITY:
-        if guess in lower:
-            return options, lower[guess]
-    dated = [n for n, t in columns if _base_type(t) in ("DATE", "TIMESTAMP", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ")]
-    return options, (dated[0] if len(dated) == 1 else None)
 
 
 def _seed_options(val):
@@ -389,7 +465,6 @@ def build_existing_state(layer_rows: list, check_rows: list, metric_rows: list):
     first = by_layer.get("BRONZE") or next(iter(by_layer.values()))
     source_fqn = first.get("source_fully_qualified_name")
 
-    source_date = _val(first, "business_date_column", "") or ""
     layers = []
     for name in LAYER_NAMES:
         r = by_layer.get(name)
@@ -401,7 +476,7 @@ def build_existing_state(layer_rows: list, check_rows: list, metric_rows: list):
             "table": _val(r, "layer_table", ""), "fqn": _val(r, "layer_fully_qualified_name", ""),
             "survival_rate": round(float(survival) * 100, 2) if survival is not None else 92,
             "latency": int(_val(r, "expected_latency_minutes", 120) or 0),
-            "date_column": _val(r, "business_date_column", "") or "",
+            "date_column": _val(r, "business_date_column"),
         })
 
     def transition(r):
@@ -450,7 +525,8 @@ def build_existing_state(layer_rows: list, check_rows: list, metric_rows: list):
         "registered_by": _val(first, "registered_by", "—"),
         "registered": str(_val(first, "registered_timestamp", "—"))[:19],
     }
-    return {"source_meta": {"source_fqn": source_fqn, "date_column": source_date},
+    return {"source_meta": {"source_fqn": source_fqn,
+                            "date_column": _val(by_layer.get("BRONZE") or {}, "business_date_column")},
             "layers": layers, "checks": checks, "summary": summary}
 
 
@@ -592,13 +668,14 @@ def build_step1(prefill: dict = None, layers: list = None, mode: dict = None) ->
                     dcc.Dropdown(
                         id="lo-source-datecol",
                         options=_seed_options(p.get("date_column")),
-                        placeholder="Pick the column that holds the day of each row…",
-                        value=p.get("date_column") or None,
+                        placeholder="Select the source table first…",
+                        value=p.get("date_column"),
                         clearable=False,
                         className="ob-dropdown",
                     ),
-                    html.Small("Every check compares ONE day, so each layer needs the column that tells which "
-                               "day a row belongs to.", style=MUTED_STYLE),
+                    html.Small("The column that says which day a row belongs to. A suggestion is pre-selected "
+                               "after the table is chosen.", style=MUTED_STYLE),
+                    dcc.Loading(type="circle", children=html.Div(id="lo-source-date-box", style={"minHeight": "8px"})),
                 ], md=6),
             ], className="mb-3"),
         ], style=CARD_STYLE),
@@ -681,17 +758,6 @@ def _build_layer_row(idx, lyr=None):
         ], className="mb-2 g-2"),
         dbc.Row([
             dbc.Col([
-                html.Label("Business date column", style=LABEL_STYLE),
-                dcc.Dropdown(
-                    id={"type": "lo-layer-datecol", "index": idx},
-                    options=_seed_options(lyr.get("date_column") or None),
-                    placeholder="Date column…",
-                    value=lyr.get("date_column") or None,
-                    clearable=False,
-                    className="ob-dropdown",
-                ),
-            ], md=3),
-            dbc.Col([
                 html.Label("Survival %", style=LABEL_STYLE),
                 dbc.Input(
                     id={"type": "lo-layer-survival", "index": idx},
@@ -720,7 +786,22 @@ def _build_layer_row(idx, lyr=None):
             dbc.Col(html.Small(fqn or "Choose catalog, schema and table",
                                style={**MUTED_STYLE, "wordBreak": "break-all"}),
                     md=6, className="d-flex align-items-end"),
-        ], className="mb-1 g-2 align-items-end"),
+        ], className="mb-2 g-2 align-items-end"),
+        dbc.Row([
+            dbc.Col([
+                html.Label("Business date column", style=LABEL_STYLE),
+                dcc.Dropdown(
+                    id={"type": "lo-layer-datecol", "index": idx},
+                    options=_seed_options(lyr.get("date_column")),
+                    placeholder="Choose the table first…",
+                    value=lyr.get("date_column"),
+                    clearable=False,
+                    className="ob-dropdown",
+                ),
+                dcc.Loading(type="circle", children=html.Div(id={"type": "lo-layer-date-box", "index": idx},
+                                                            style={"minHeight": "8px"})),
+            ], md=6),
+        ], className="mb-1 g-2"),
     ], style={"padding": "16px", "marginBottom": "12px", "border": f"1px solid {BORDER_COLOR}",
               "borderRadius": "8px", "backgroundColor": CARD_BG})
 
@@ -1062,7 +1143,7 @@ def _collect_layers_from_form(names, ids, catalogs, schemas, tables,
             ])) or "",
             "survival_rate": survivals[i] if i < len(survivals) else 92,
             "latency"      : latencies[i] if i < len(latencies) else 120,
-            "date_column"  : (datecols[i] if datecols and i < len(datecols) else None) or "",
+            "date_column"  : (datecols[i] if datecols and i < len(datecols) else None) or None,
         })
     return layers
 
@@ -1107,7 +1188,7 @@ def render_step(step, _trigger, source_meta, layers, checks, mode):
     State({"type": "lo-layer-survival", "index": ALL}, "value"),
     State({"type": "lo-layer-latency",  "index": ALL}, "value"),
     State({"type": "lo-layer-datecol",  "index": ALL}, "value"),
-    State("lo-source-datecol",                          "value"),
+    State("lo-source-datecol",                         "value"),
     prevent_initial_call=True,
 )
 def add_layer(n, source_fqn, trigger, names, ids, catalogs, schemas,
@@ -1126,9 +1207,9 @@ def add_layer(n, source_fqn, trigger, names, ids, catalogs, schemas,
             break
     layers.append({
         "layer_name": new_name, "catalog": DEFAULT_LAYER_CATALOG, "schema": DEFAULT_LAYER_SCHEMA,
-        "table": "", "fqn": "", "survival_rate": 92, "latency": 60, "date_column": "",
+        "table": "", "fqn": "", "survival_rate": 92, "latency": 60, "date_column": None,
     })
-    meta = {"source_fqn": source_fqn, "date_column": source_datecol or ""} if source_fqn else {}
+    meta = {"source_fqn": source_fqn, "date_column": source_datecol} if source_fqn else {}
     return layers, meta, (trigger or 0) + 1
 
 
@@ -1147,7 +1228,7 @@ def add_layer(n, source_fqn, trigger, names, ids, catalogs, schemas,
     State({"type": "lo-layer-survival", "index": ALL}, "value"),
     State({"type": "lo-layer-latency",  "index": ALL}, "value"),
     State({"type": "lo-layer-datecol",  "index": ALL}, "value"),
-    State("lo-source-datecol",                          "value"),
+    State("lo-source-datecol",                         "value"),
     prevent_initial_call=True,
 )
 def remove_layer(clicks, source_fqn, trigger, names, ids, catalogs,
@@ -1163,7 +1244,7 @@ def remove_layer(clicks, source_fqn, trigger, names, ids, catalogs,
         rm_idx = triggered_id["index"]
         if 0 <= rm_idx < len(layers) and len(layers) > 1:
             layers.pop(rm_idx)
-    meta = {"source_fqn": source_fqn, "date_column": source_datecol or ""} if source_fqn else {}
+    meta = {"source_fqn": source_fqn, "date_column": source_datecol} if source_fqn else {}
     return layers, meta, (trigger or 0) + 1
 
 
@@ -1261,22 +1342,7 @@ def load_layer_tables(schema, _, catalog):
         return []
 
 
-# ── Business date column of each layer ───────────────────────────────────────
-
-@callback(
-    Output({"type": "lo-layer-datecol", "index": MATCH}, "options"),
-    Output({"type": "lo-layer-datecol", "index": MATCH}, "value"),
-    Input({"type": "lo-layer-table",    "index": MATCH}, "value"),
-    State({"type": "lo-layer-catalog",  "index": MATCH}, "value"),
-    State({"type": "lo-layer-schema",   "index": MATCH}, "value"),
-    State({"type": "lo-layer-datecol",  "index": MATCH}, "value"),
-    State("lo-source-datecol",                          "value"),
-)
-def load_layer_date_columns(table, catalog, schema, current, source_datecol):
-    if not (table and catalog and schema):
-        return _seed_options(current), current
-    return date_column_choices(_describe_columns(f"{catalog}.{schema}.{table}"), current, source_datecol)
-
+# ── Already configured: show it, block a second registration, offer Modify ───
 
 @callback(
     Output("lo-source-datecol", "options"),
@@ -1285,21 +1351,59 @@ def load_layer_date_columns(table, catalog, schema, current, source_datecol):
     State("lo-source-datecol",  "value"),
 )
 def load_source_date_columns(source_fqn, current):
+    """One DESCRIBE TABLE; offers the date-like columns, pre-selects the suggestion (or Snapshot)."""
     if not source_fqn:
-        return _seed_options(current), current
-    preferred = None
-    try:
-        df = execute_query(f"SELECT business_date_column FROM {PREFIX}uc1_table_registry_b "
-                           f"WHERE fully_qualified_name = :fqn AND is_active = true "
-                           f"ORDER BY registered_timestamp DESC LIMIT 1", {"fqn": source_fqn})
-        if df is not None and not df.empty:
-            preferred = df.iloc[0, 0]
-    except Exception as e:
-        logger.warning(f"load_source_date_columns({source_fqn}): Agent 1 date column not read: {e}")
-    return date_column_choices(_describe_columns(source_fqn), current, preferred)
+        return [], None
+    columns = _describe_columns(source_fqn)
+    options, selected = day_column_options(columns, suggest_day_column(columns), current)
+    return options, selected
 
 
-# ── Already configured: show it, block a second registration, offer Modify ───
+@callback(
+    Output("lo-source-date-box", "children"),
+    Input("lo-source-datecol",   "value"),
+    State("lo-source-table",     "value"),
+    prevent_initial_call=True,
+)
+def show_source_date_box(column, source_fqn):
+    return day_column_box(source_fqn, column)
+
+
+@callback(
+    Output({"type": "lo-layer-datecol", "index": MATCH}, "options"),
+    Output({"type": "lo-layer-datecol", "index": MATCH}, "value"),
+    Input({"type": "lo-layer-table",    "index": MATCH}, "value"),
+    State({"type": "lo-layer-catalog",  "index": MATCH}, "value"),
+    State({"type": "lo-layer-schema",   "index": MATCH}, "value"),
+    State({"type": "lo-layer-datecol",  "index": MATCH}, "value"),
+    State("lo-source-datecol",                           "value"),
+)
+def load_layer_date_columns(table, catalog, schema, current, source_column):
+    """The layer's own date-like columns; a column named like the source's one is preferred."""
+    if not (table and catalog and schema):
+        return [], None
+    columns = _describe_columns(f"{catalog}.{schema}.{table}")
+    prefer = source_column if source_column and source_column != SNAPSHOT else None
+    suggestion = None if source_column == SNAPSHOT else suggest_day_column(columns, prefer)   # a list source: layers too
+    options, selected = day_column_options(columns, suggestion, current)
+    return options, selected
+
+
+@callback(
+    Output({"type": "lo-layer-date-box", "index": MATCH}, "children"),
+    Input({"type": "lo-layer-datecol",   "index": MATCH}, "value"),
+    State({"type": "lo-layer-catalog",   "index": MATCH}, "value"),
+    State({"type": "lo-layer-schema",    "index": MATCH}, "value"),
+    State({"type": "lo-layer-table",     "index": MATCH}, "value"),
+    State("lo-source-table",                              "value"),
+    State("lo-source-datecol",                            "value"),
+    prevent_initial_call=True,
+)
+def show_layer_date_box(column, catalog, schema, table, source_fqn, source_column):
+    if not (catalog and schema and table):
+        return html.Div()
+    return day_column_box(f"{catalog}.{schema}.{table}", column, source_fqn, source_column)
+
 
 @callback(
     Output("lo-existing-box",    "children"),
@@ -1435,7 +1539,7 @@ callback(
     State({"type": "lo-layer-survival", "index": ALL}, "value"),
     State({"type": "lo-layer-latency",  "index": ALL}, "value"),
     State({"type": "lo-layer-datecol",  "index": ALL}, "value"),
-    State("lo-source-datecol",                          "value"),
+    State("lo-source-datecol",                           "value"),
     State("lo-mode",                                     "data"),
     prevent_initial_call=True,
 )
@@ -1462,8 +1566,8 @@ def next_step1(n, source_fqn,
 
     if not source_datecol:
         return (dash.no_update, dash.no_update, dash.no_update,
-                error_alert("Pick the business date column of the source table. Every check compares one day, "
-                            "so every layer needs a date column."))
+                error_alert("Please choose the business date column of the source table "
+                            "(or Snapshot (no date) if it has none)."))
     source_meta = {"source_fqn": source_fqn, "date_column": source_datecol}
     layers = []
     for i in range(len(ids)):
@@ -1483,11 +1587,12 @@ def next_step1(n, source_fqn,
             "fqn"          : f"{cat}.{sch}.{tbl}",
             "survival_rate": survivals[i] if i < len(survivals) else 92,
             "latency"      : latencies[i] if i < len(latencies) else 120,
-            "date_column"  : (datecols[i] if datecols and i < len(datecols) else None) or "",
+            "date_column"  : (datecols[i] if datecols and i < len(datecols) else None) or None,
         })
         if not layers[-1]["date_column"]:
             return (dash.no_update, dash.no_update, dash.no_update,
-                    error_alert(f"Layer {i+1}: pick the business date column. Every check compares one day."))
+                    error_alert(f"Layer {i+1}: please choose the business date column "
+                                f"(or Snapshot (no date) if the table has none)."))
 
     problem = layer_chain_problem(layers)
     if problem:
@@ -1677,11 +1782,6 @@ def execute_onboarding(n, source_meta, layers, checks, mode=None):
 
     source_fqn = source_meta.get("source_fqn", "")
     modify = is_modifying(mode, source_fqn)
-    if not source_meta.get("date_column") or not all(l.get("date_column") for l in layers):
-        return True, html.Div([
-            html.H5("⚠️ Not saved", style={"color": "#ffa500", "marginBottom": "16px"}),
-            html.Small("Every layer, and the source table, needs a business date column. Go back to step 1.",
-                       style=MUTED_STYLE)])
     steps = []
     all_ok = True
 
@@ -1716,6 +1816,7 @@ def execute_onboarding(n, source_meta, layers, checks, mode=None):
     # instead of one INSERT per row — same rationale as onboarding.py's
     # column/check batching: cuts N warehouse round-trips (~1-1.5s each)
     # down to 1.
+    # The business date column chosen in Step 1 (or SNAPSHOT) is saved on each layer row; the notebook reads it.
     layer_count = 0
     layer_err   = []
     layer_rows, layer_params = [], {"source_fqn": source_fqn}
@@ -1732,7 +1833,7 @@ def execute_onboarding(n, source_meta, layers, checks, mode=None):
         "layer_catalog_0" : source_fqn.split(".")[0],
         "layer_schema_0"  : source_fqn.split(".")[1],
         "layer_table_0"   : source_fqn.split(".")[2],
-        "layer_date_0"    : source_meta.get("date_column") or None,
+        "layer_date_0"    : (source_meta or {}).get("date_column"),
     })
 
     for idx, lyr in enumerate(layers, start=1):
@@ -1764,7 +1865,7 @@ def execute_onboarding(n, source_meta, layers, checks, mode=None):
             f"expected_survival_rate_{idx}"   : float(lyr.get("survival_rate", 92)) / 100.0,
             f"expected_latency_minutes_{idx}" : int(lyr.get("latency", 120)),
             f"reconciliation_metrics_{idx}"   : recon_metrics,
-            f"layer_date_{idx}"               : lyr.get("date_column") or None,
+            f"layer_date_{idx}"               : lyr.get("date_column"),
         })
 
     try:

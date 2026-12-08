@@ -387,7 +387,7 @@ def _agent2(tables=None):
     fake_spark = types.SimpleNamespace(table=lambda name: tables[name])
     ns = {"json": json, "date": dt.date, "datetime": dt.datetime, "F": _FakeF, "spark": fake_spark,
           "uuid": __import__("uuid"), "logger": __import__("logging").getLogger("a2"),
-          "LAYER_CHECK_CONFIG": "t", "METRIC_CONFIG": "t", "LAYER_REGISTRY": "t"}
+          "LAYER_CHECK_CONFIG": "t", "METRIC_CONFIG": "t", "LAYER_REGISTRY": "t", "SNAPSHOT": "__SNAPSHOT__"}
     exec(consts, ns)
     exec(next(c for c in cells if "def pick_metric_columns" in c).replace('print("Configuration loaders ready.")', ""), ns)
     helpers = next(c for c in cells if "def scoped_table" in c)
@@ -576,3 +576,13 @@ def test_the_agent2_alert_dispatcher_alerts_on_errors_and_can_describe_them():
     assert 'ALERT_ON_STATUSES = {"CRITICAL", "WARNING", "ERROR"}' in code
     assert 'isin(["WARNING", "CRITICAL", "ERROR"])' in code
     assert 'detail = f"NOT CHECKED: {reason}"' in code             # an ERROR row has no values to format
+
+
+def test_snapshot_mode_reads_the_current_rows_of_the_whole_table_and_agent_1_is_not_consulted():
+    tables = {"c.s.bronze": _FakeFrame(["__START_AT", "__END_AT", "id"], 237), "c.s.silver": _FakeFrame(["id"], 237)}
+    ns = _agent2(tables)
+    day = __import__("datetime").date(2026, 12, 6)
+    frame, text = ns["scoped_table"]("c.s.bronze", "__SNAPSHOT__", day)
+    assert frame.filters == ["__END_AT IS NULL"] and "snapshot" in text            # history table: current rows only
+    assert ns["get_row_count"]("c.s.silver", "__SNAPSHOT__", day) == 237 and ns["scoped_table"]("c.s.silver", "__SNAPSHOT__", day)[0].filters == []
+    assert "uc1_table_registry_b" not in "\n".join(_agent2_cells())              # the day column is the wizard's own

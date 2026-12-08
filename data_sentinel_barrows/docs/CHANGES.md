@@ -14,7 +14,8 @@
 
 Files changed:
   agent2/pipeline/01_reconciliation_agent.ipynb : every layer is read for ONE business day (its business date
-                      column from the wizard; a layer that keeps history - __START_AT and __END_AT - is also reduced
+                      column saved by the wizard on the layer row; "Snapshot" (__SNAPSHOT__) reads the whole table, history tables
+                      current rows only; a layer that keeps history - __START_AT and __END_AT - is also reduced
                       to its current rows) and the whole table is never counted; no date column, missing table or
                       missing column gives an ERROR row, never a skip; Silver -> Gold expected rows = silver rows
                       of the day (the transaction_id / event_id logic is gone); the freshness check is "Data
@@ -22,8 +23,10 @@ Files changed:
                       registered layer names (BRONZE) and the filter used; widgets business_date (blank =
                       yesterday UTC), table_filter, triggered_by, job_run_id; a re-run of a day is a MERGE (no
                       duplicates, no DELETE); sets the task value ai_pending_run_ids for the job.
-  admin_ui/pages/layer_onboarding.py : business date column for the source and for each layer (saved in the existing
-                      uc2_layer_registry_b.business_date_column; Next and Save are blocked without them); "Data
+  admin_ui/pages/layer_onboarding.py : Step 1 asks for a business date column per layer, pre-selected by a rule (DATE/TIMESTAMP/
+                      date-named text columns; never __START_AT, __END_AT, updated, created, start_date,
+                      end_date), with a green/amber/grey box that tests one settled day (today - 7) against the source;
+                      "Snapshot (no date)" is offered and suggested when no column fits; "Data
                       Present" has no thresholds; Save is disabled while saving; after saving, the shared job is
                       found or created and "Run now for yesterday" is offered.
   admin_ui/db/connection.py : shared job "DataSentinel Agent2 - Layer Reconciliation, AI Summary and Alerts" (daily
