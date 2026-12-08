@@ -612,6 +612,14 @@ def test_a_day_with_no_data_is_an_error_not_a_pass_and_no_layer_is_blamed():
 def test_the_default_day_is_two_days_ago_and_the_buttons_say_latest_day():
     nb = "\n".join(_agent2_cells())
     assert "datetime.utcnow().date() - timedelta(days=2)" in nb and "timedelta(days=1)" not in nb
-    for page in ("reconciliation.py", "layer_onboarding.py"):
-        text = (ADMIN_UI / "pages" / page).read_text()
-        assert "Run now for latest day" in text and "Run now for yesterday" not in text
+    assert "Run now for latest day" in (ADMIN_UI / "pages" / "layer_onboarding.py").read_text()
+    results = (ADMIN_UI / "pages" / "reconciliation.py").read_text()
+    assert "recon-run-date" in results and "Run now for yesterday" not in results      # a date can be picked; blank = latest day
+    assert 'str(picked_date or "")[:10]' in results
+
+
+def test_agent1_alert_notebook_defines_the_emoji_table_it_uses():
+    nb = json.loads((ADMIN_UI.parent / "agent1" / "pipeline" / "04_teams_alert_dispatcher.ipynb").read_text())
+    code = "\n".join("".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code")
+    assert "STATUS_EMOJI.get(" in code and "\nSTATUS_EMOJI = {" in code           # used and defined (it was not)
+    assert code.index("\nSTATUS_EMOJI = {") < code.index("def load_runs_to_alert")  # defined before the first use

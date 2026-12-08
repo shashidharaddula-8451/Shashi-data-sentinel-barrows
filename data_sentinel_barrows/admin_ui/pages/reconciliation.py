@@ -46,7 +46,10 @@ layout = dbc.Container([
     # ── Run now: the same shared job that runs every day at 07:00 UTC ──────
     dbc.Card([
         dbc.CardBody(dbc.Row([
-            dbc.Col(dbc.Button("▶ Run now for latest day", id="recon-run-now-btn", color="primary",
+            dbc.Col(dcc.DatePickerSingle(
+                id="recon-run-date", placeholder="Latest day", display_format="YYYY-MM-DD",
+                clearable=True), md="auto"),
+            dbc.Col(dbc.Button("▶ Run now", id="recon-run-now-btn", color="primary",
                                n_clicks=0), md="auto"),
             dbc.Col(html.Div(id="recon-run-now-status", className="text-muted"), className="align-self-center"),
         ]))
@@ -230,23 +233,26 @@ def load_recon_runs(n_clicks, status_filter, table_filter):
 @callback(
     Output("recon-run-now-status", "children"),
     Input("recon-run-now-btn", "n_clicks"),
+    State("recon-run-date", "date"),
     prevent_initial_call=True,
 )
-def run_reconciliation_now(n_clicks):
-    """Starts the shared Agent 2 job for the latest day (2 days ago, UTC) for every registered table."""
+def run_reconciliation_now(n_clicks, picked_date=None):
+    """Starts the shared Agent 2 job for every registered table: for the picked day, or (blank) the latest day,
+    2 days ago UTC. Agent 1 results are not needed for a day; they are only extra context when they exist."""
     if not n_clicks:
         raise dash.exceptions.PreventUpdate
     try:
         email = flask_request.headers.get("X-Forwarded-Email")
     except Exception:
         email = None
-    run = start_job_run("reconciliation", {"business_date": "", "table_filter": "",
+    run = start_job_run("reconciliation", {"business_date": str(picked_date or "")[:10], "table_filter": "",
                                            "triggered_by": f"UI:{email}" if email else "UI:unknown"},
                         notify_email=email or "")
     if not run["ok"]:
         return error_alert(run["message"])
     link = html.A("Open the run", href=run["run_url"], target="_blank") if run["run_url"] else ""
-    return html.Span([f"Started (run {run['run_id']}). Results appear here when it finishes. ", link])
+    day = str(picked_date or "")[:10] or "the latest day"
+    return html.Span([f"Started (run {run['run_id']}) for {day}. Results appear here when it finishes. ", link])
 
 
 @callback(
