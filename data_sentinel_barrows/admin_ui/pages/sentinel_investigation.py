@@ -11,6 +11,7 @@ from db.connection import execute_query
 from config.settings import TARGET_CATALOG, TARGET_SCHEMA
 import dash_ag_grid as dag
 from components.alerts import ag_grid_props, AG_STATUS_CELL_STYLE_JS
+from common.check_catalog import LABELS as CHECK_LABELS, canonical_check_name
 
 logger = logging.getLogger(__name__)
 
@@ -24,17 +25,17 @@ CATALOG = TARGET_CATALOG
 SCHEMA  = TARGET_SCHEMA
 
 STATUS_COLOR = {
-    "CRITICAL": "#ff6b6b",
-    "WARNING" : "#ffa500",
-    "PASS"    : "#00c851",
-    "ERROR"   : "#888888",
+    "CRITICAL": "#be123c",
+    "WARNING" : "#b45309",
+    "PASS"    : "#047857",
+    "ERROR"   : "#6b7280",
 }
 
 STATUS_BG = {
-    "CRITICAL": "#3d0000",
-    "WARNING" : "#3d2000",
-    "PASS"    : "#002800",
-    "ERROR"   : "#1a1a1a",
+    "CRITICAL": "#fef2f2",
+    "WARNING" : "#fffbeb",
+    "PASS"    : "#ecfdf5",
+    "ERROR"   : "#f3f4f7",
 }
 
 STATUS_EMOJI = {
@@ -54,10 +55,15 @@ UNSIGNED_CHECKS = {
     "CATEGORICAL_DOMAIN",
     "SCHEMA_CONFORMANCE",
     "MALFORMED_RECORDS",
-    "DUPLICATE_INGESTION",
+    "DUPLICATE_CHECK",
     "NUMERIC_RANGE",
     "CROSS_COLUMN_CONSISTENCY",
 }
+
+
+def _check_type_label(check_type: str) -> str:
+    check_name = canonical_check_name(check_type)
+    return CHECK_LABELS.get(check_name, check_name.replace("_", " ").title())
 
 # ── Layout ─────────────────────────────────────────────────────────────────
 
@@ -81,8 +87,8 @@ layout = dbc.Container([
                         clearable   = False,
                         placeholder = "Select a date...",
                         style={
-                            "backgroundColor": "#2b2b2b",
-                            "color"          : "#ffffff",
+                            "backgroundColor": "#ffffff",
+                            "color"          : "#111827",
                         }
                     ),
                 ], md=5),
@@ -109,7 +115,7 @@ layout = dbc.Container([
             ])
         ])
     ], className="mt-4 mb-4",
-    style={"backgroundColor": "#2b2b2b", "border": "1px solid #444"}),
+    style={"backgroundColor": "#ffffff", "border": "1px solid #e5e7eb"}),
 
     html.Div(id="si-alert"),
 
@@ -200,7 +206,8 @@ def _signed_deviation(
     if stored_dev is None:
         return None
 
-    if check_type.upper() in UNSIGNED_CHECKS:
+    check_name = canonical_check_name(check_type)
+    if check_name in UNSIGNED_CHECKS:
         return abs(stored_dev)
 
     if observed is not None and baseline is not None and baseline != 0:
@@ -215,7 +222,7 @@ def _signed_deviation(
 def _fmt_deviation(dev: float, check_type: str) -> str:
     if dev is None:
         return "—"
-    if check_type.upper() in UNSIGNED_CHECKS:
+    if canonical_check_name(check_type) in UNSIGNED_CHECKS:
         return f"{abs(dev):+.2f}%"
     if dev > 0:
         return f"+{dev:.2f}%"
@@ -223,8 +230,8 @@ def _fmt_deviation(dev: float, check_type: str) -> str:
 
 
 def _status_pill(status: str) -> html.Span:
-    color = STATUS_COLOR.get(status, "#888888")
-    bg    = STATUS_BG.get(status, "#1a1a1a")
+    color = STATUS_COLOR.get(status, "#6b7280")
+    bg    = STATUS_BG.get(status, "#f3f4f7")
     emoji = STATUS_EMOJI.get(status, "⚪")
     return html.Span(
         f"{emoji} {status}",
@@ -250,8 +257,8 @@ def _agent_header(
     warned    : int,
     alert_sent: str,
 ) -> html.Div:
-    status_color = STATUS_COLOR.get(status, "#888888")
-    status_bg    = STATUS_BG.get(status, "#1a1a1a")
+    status_color = STATUS_COLOR.get(status, "#6b7280")
+    status_bg    = STATUS_BG.get(status, "#f3f4f7")
 
     return html.Div([
         dbc.Row([
@@ -260,7 +267,7 @@ def _agent_header(
                     html.Span(
                         f"{icon}  {agent_name}",
                         style={
-                            "color"    : "#ffffff",
+                            "color"    : "#111827",
                             "fontSize" : "15px",
                             "fontWeight": "700",
                         }
@@ -268,7 +275,7 @@ def _agent_header(
                     html.Span(
                         f"  ·  {table_name}",
                         style={
-                            "color"     : "#64748b",
+                            "color"     : "#6b7280",
                             "fontSize"  : "13px",
                             "fontFamily": "monospace",
                         }
@@ -282,7 +289,7 @@ def _agent_header(
                         f"  {checks_run} checks  "
                         f"🔴{critical}  🟡{warned}",
                         style={
-                            "color"     : "#475569",
+                            "color"     : "#4b5563",
                             "fontSize"  : "12px",
                             "marginLeft": "8px",
                         }
@@ -290,7 +297,7 @@ def _agent_header(
                     html.Span(
                         "  📣 Alerted" if alert_sent == "YES" else "",
                         style={
-                            "color"   : "#00c851",
+                            "color"   : "#047857",
                             "fontSize": "12px",
                         }
                     ),
@@ -313,7 +320,7 @@ def _ai_block(ai_text: str) -> html.Div:
         html.Span(
             "🤖 AI Explanation",
             style={
-                "color"       : "#4a9edd",
+                "color"       : "#2563eb",
                 "fontSize"    : "12px",
                 "fontWeight"  : "700",
                 "display"     : "block",
@@ -323,15 +330,15 @@ def _ai_block(ai_text: str) -> html.Div:
         html.P(
             _clean_ai_text(ai_text),
             style={
-                "color"       : "#94a3b8",
+                "color"       : "#6b7280",
                 "fontSize"    : "13px",
                 "lineHeight"  : "1.6",
                 "marginBottom": "0",
             }
         ),
     ], style={
-        "backgroundColor": "#070d14",
-        "borderLeft"     : "3px solid #1e3a5f",
+        "backgroundColor": "#fcfcfd",
+        "borderLeft"     : "3px solid #cfd8ea",
         "padding"        : "12px 16px",
         "marginTop"      : "12px",
     })
@@ -341,14 +348,14 @@ def _table_header(headers: list) -> html.Thead:
     return html.Thead(
         html.Tr([
             html.Th(h, style={
-                "color"          : "#334155",
+                "color"          : "#374151",
                 "fontSize"       : "11px",
                 "fontWeight"     : "600",
                 "textTransform"  : "uppercase",
                 "letterSpacing"  : "0.5px",
                 "padding"        : "8px 12px",
-                "borderBottom"   : "1px solid #0f2035",
-                "backgroundColor": "#070d14",
+                "borderBottom"   : "1px solid #e5e7eb",
+                "backgroundColor": "#fcfcfd",
             })
             for h in headers
         ])
@@ -363,8 +370,8 @@ def _results_wrapper(table_element, ai_text: str = None) -> html.Div:
         ),
         _ai_block(ai_text) if ai_text else html.Div(),
     ], style={
-        "backgroundColor": "#0a1520",
-        "border"         : "1px solid #0f2035",
+        "backgroundColor": "#fafbfc",
+        "border"         : "1px solid #e5e7eb",
         "borderTop"      : "none",
         "borderRadius"   : "0 0 8px 8px",
         "padding"        : "12px",
@@ -376,8 +383,8 @@ def _no_results_wrapper(message: str = "No results found.") -> html.Div:
     return html.Div(
         html.P(message, className="text-muted small mb-0"),
         style={
-            "backgroundColor": "#0a1520",
-            "border"         : "1px solid #0f2035",
+            "backgroundColor": "#fafbfc",
+            "border"         : "1px solid #e5e7eb",
             "borderTop"      : "none",
             "borderRadius"   : "0 0 8px 8px",
             "padding"        : "16px",
@@ -434,6 +441,7 @@ def _load_a1(business_date: str) -> dict:
                     ROUND(ai_confidence_score, 2)   AS ai_confidence
                 FROM {CATALOG}.{SCHEMA}.uc1_validation_results_b
                 WHERE validation_run_id = :run_id
+                  AND fully_qualified_name = :fqn
                 ORDER BY
                     CASE check_status
                         WHEN 'CRITICAL' THEN 1
@@ -441,7 +449,7 @@ def _load_a1(business_date: str) -> dict:
                         ELSE 3
                     END,
                     check_type
-            """, {"run_id": run_id})
+            """, {"run_id": run_id, "fqn": run["fully_qualified_name"]})
 
             all_tables.append({
                 "run"    : run.to_dict(),
@@ -598,16 +606,16 @@ def _build_a1_section(a1: dict) -> html.Div:
             html.Div([
                 html.Span(
                     "🔍 Validation Agent — Raw Ingestion Validation",
-                    style={"color": "#ffffff", "fontWeight": "700",
+                    style={"color": "#111827", "fontWeight": "700",
                            "fontSize": "15px"}
                 ),
                 html.Span(
                     "  No data for this date",
-                    style={"color": "#475569", "fontSize": "13px"}
+                    style={"color": "#4b5563", "fontSize": "13px"}
                 ),
             ], style={
                 "padding"        : "16px",
-                "backgroundColor": "#0a1520",
+                "backgroundColor": "#fafbfc",
                 "borderRadius"   : "8px",
                 "marginBottom"   : "12px",
             })
@@ -637,7 +645,7 @@ def _build_a1_section(a1: dict) -> html.Div:
             grid_rows = []
             for _, r in results.iterrows():
                 check_status = str(r.get("check_status", ""))
-                check_type   = str(r.get("check_type", ""))
+                check_type   = canonical_check_name(r.get("check_type"))
                 obs          = _safe_float(r.get("observed_value"))
                 base_val     = _safe_float(r.get("baseline_value"))
                 stored_dev   = _safe_float(r.get("deviation_pct"))
@@ -646,7 +654,7 @@ def _build_a1_section(a1: dict) -> html.Div:
 
                 grid_rows.append({
                     "check_status": check_status,
-                    "check_type"  : check_type,
+                    "check_type"  : _check_type_label(check_type),
                     "column_name" : col_name,
                     "observed"    : f"{obs:.4f}" if obs is not None else "—",
                     "baseline"    : f"{base_val:.4f}" if base_val is not None else "—",
@@ -697,16 +705,16 @@ def _build_a2_section(a2: dict) -> html.Div:
             html.Div([
                 html.Span(
                     "🔄 Reconciliation Agent — Reconciliation",
-                    style={"color": "#ffffff", "fontWeight": "700",
+                    style={"color": "#111827", "fontWeight": "700",
                            "fontSize": "15px"}
                 ),
                 html.Span(
                     "  No data for this date",
-                    style={"color": "#475569", "fontSize": "13px"}
+                    style={"color": "#4b5563", "fontSize": "13px"}
                 ),
             ], style={
                 "padding"        : "16px",
-                "backgroundColor": "#0a1520",
+                "backgroundColor": "#fafbfc",
                 "borderRadius"   : "8px",
                 "marginBottom"   : "12px",
             })
@@ -745,7 +753,7 @@ def _build_a2_section(a2: dict) -> html.Div:
                 grid_rows.append({
                     "check_status": check_status,
                     "layers"      : f"{from_layer} → {to_layer}",
-                    "check_type"  : str(r.get("check_type", "")),
+                    "check_type"  : _check_type_label(r.get("check_type")),
                     "metric_name" : str(r.get("metric_name", "")),
                     "source_value": f"{src_val:,.2f}" if src_val is not None else "—",
                     "target_value": f"{tgt_val:,.2f}" if tgt_val is not None else "—",
@@ -797,16 +805,16 @@ def _build_a4_section(a4: dict) -> html.Div:
             html.Div([
                 html.Span(
                     "📊 KPI Assurance Agent — KPI Validation",
-                    style={"color": "#ffffff", "fontWeight": "700",
+                    style={"color": "#111827", "fontWeight": "700",
                            "fontSize": "15px"}
                 ),
                 html.Span(
                     "  No data for this date",
-                    style={"color": "#475569", "fontSize": "13px"}
+                    style={"color": "#4b5563", "fontSize": "13px"}
                 ),
             ], style={
                 "padding"        : "16px",
-                "backgroundColor": "#0a1520",
+                "backgroundColor": "#fafbfc",
                 "borderRadius"   : "8px",
                 "marginBottom"   : "12px",
             })
@@ -836,7 +844,7 @@ def _build_a4_section(a4: dict) -> html.Div:
             grid_rows = []
             for _, r in results.iterrows():
                 check_status = str(r.get("check_status", ""))
-                check_type   = str(r.get("check_type", ""))
+                check_type   = canonical_check_name(r.get("check_type"))
                 obs          = _safe_float(r.get("observed_value"))
                 exp          = _safe_float(r.get("expected_value"))
                 dev          = _safe_float(r.get("deviation_pct"))
@@ -844,7 +852,7 @@ def _build_a4_section(a4: dict) -> html.Div:
                 grid_rows.append({
                     "check_status": check_status,
                     "kpi_name"    : str(r.get("kpi_name", "")),
-                    "check_type"  : check_type,
+                    "check_type"  : _check_type_label(check_type),
                     "observed"    : f"{obs:.4f}" if obs is not None else "—",
                     "expected"    : f"{exp:.4f}" if exp is not None else "—",
                     "deviation"   : f"{dev:+.2f}%" if dev is not None else "—",
@@ -922,21 +930,21 @@ def _severity_banner(a1: dict, a2: dict, a4: dict) -> html.Div:
     )
 
     if any_critical:
-        color  = "#ff6b6b"
-        bg     = "#3d0000"
-        border = "#ff6b6b"
+        color  = "#be123c"
+        bg     = "#fef2f2"
+        border = "#be123c"
         emoji  = "🔴"
         label  = "CRITICAL issues detected across multiple agents"
     elif any_warning:
-        color  = "#ffa500"
-        bg     = "#3d2000"
-        border = "#ffa500"
+        color  = "#b45309"
+        bg     = "#fffbeb"
+        border = "#b45309"
         emoji  = "🟡"
         label  = "WARNING conditions detected — monitoring required"
     else:
-        color  = "#00c851"
-        bg     = "#002800"
-        border = "#00c851"
+        color  = "#047857"
+        bg     = "#ecfdf5"
+        border = "#047857"
         emoji  = "🟢"
         label  = "All checks passed — data quality normal"
 
@@ -962,7 +970,7 @@ def _agent_section_label(title: str) -> html.H5:
     return html.H5(
         title,
         style={
-            "color"        : "#4a9edd",
+            "color"        : "#2563eb",
             "fontSize"     : "14px",
             "fontWeight"   : "700",
             "textTransform": "uppercase",
@@ -1001,14 +1009,14 @@ def _build_investigation(business_date: str) -> html.Div:
             dbc.Row([
                 dbc.Col([
                     html.H2(
-                        "🔍 DataSentinel Investigation",
+                        "DataSentinel Investigation",
                         className = "mt-4 mb-1",
-                        style     = {"color": "#ffffff"}
+                        style     = {"color": "#111827"}
                     ),
                     html.P(
                         f"What DataSentinel found on {day}",
                         style={
-                            "color"       : "#64748b",
+                            "color"       : "#6b7280",
                             "fontSize"    : "14px",
                             "marginBottom": "0",
                         }
@@ -1020,7 +1028,7 @@ def _build_investigation(business_date: str) -> html.Div:
                             "🤖 Open AI Insights →",
                             href  = f"/ai-insights?date={business_date}",
                             style = {
-                                "color"         : "#87ceeb",
+                                "color"         : "#542082",
                                 "fontSize"      : "13px",
                                 "textDecoration": "none",
                                 "display"       : "block",
@@ -1032,7 +1040,7 @@ def _build_investigation(business_date: str) -> html.Div:
                 ], md=4),
             ]),
             html.Hr(style={
-                "borderColor": "#1e3a5f",
+                "borderColor": "#cfd8ea",
                 "margin"     : "20px 0 24px",
             }),
         ])
@@ -1057,7 +1065,7 @@ def _build_investigation(business_date: str) -> html.Div:
             html.P([
                 html.Strong(
                     "What you are looking at: ",
-                    style={"color": "#ffffff"}
+                    style={"color": "#111827"}
                 ),
                 html.Span(
                     "This is the technical investigation view. "
@@ -1065,12 +1073,12 @@ def _build_investigation(business_date: str) -> html.Div:
                     "check — hard numbers compared against baselines or "
                     "rules. The AI explanations summarise what the checks "
                     "found but did not make any of the detections themselves.",
-                    style={"color": "#64748b", "fontSize": "13px"}
+                    style={"color": "#6b7280", "fontSize": "13px"}
                 )
             ], style={"marginBottom": "0"}),
         ], style={
-            "backgroundColor": "#070d14",
-            "border"         : "1px solid #1e3a5f",
+            "backgroundColor": "#fcfcfd",
+            "border"         : "1px solid #cfd8ea",
             "borderRadius"   : "8px",
             "padding"        : "14px 18px",
             "marginBottom"   : "24px",
@@ -1105,7 +1113,7 @@ def _build_investigation(business_date: str) -> html.Div:
     elements.append(
         html.Div([
             html.Hr(style={
-                "borderColor": "#1e3a5f",
+                "borderColor": "#cfd8ea",
                 "margin"     : "8px 0 20px",
             }),
             dbc.Row([
@@ -1114,7 +1122,7 @@ def _build_investigation(business_date: str) -> html.Div:
                         "📊 Open Financial Report →",
                         href  = f"/financial-report",
                         style = {
-                            "color"         : "#4a9edd",
+                            "color"         : "#2563eb",
                             "fontSize"      : "13px",
                             "textDecoration": "none",
                         }
@@ -1125,7 +1133,7 @@ def _build_investigation(business_date: str) -> html.Div:
                         "🤖 Open AI Insights for full narrative →",
                         href  = f"/ai-insights?date={business_date}",
                         style = {
-                            "color"         : "#87ceeb",
+                            "color"         : "#542082",
                             "fontSize"      : "13px",
                             "textDecoration": "none",
                             "display"       : "block",

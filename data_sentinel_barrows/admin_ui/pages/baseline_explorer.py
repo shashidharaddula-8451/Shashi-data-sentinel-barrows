@@ -7,25 +7,11 @@ from plotly.subplots import make_subplots
 import pandas as pd
 import math
 import logging
+from datetime import date
 from db.connection import execute_query, validate_identifier
 from db.queries import TARGET_CATALOG, TARGET_SCHEMA
 from components.alerts import error_alert, info_alert, fmt_number
-from components.nested_columns import nested_sql_source, is_nested_path, path_root
-
-
-def _root_dtype(safe_fqn: str, column_name: str):
-    """Type string of the root column of a nested path (schema-aware resolve)."""
-    if not is_nested_path(column_name):
-        return None
-    try:
-        root = path_root(column_name)
-        d = execute_query(f"DESCRIBE TABLE {safe_fqn}")
-        for _, r in d.iterrows():
-            if str(r.iloc[0]).strip() == root:
-                return str(r.iloc[1])
-    except Exception as e:
-        logger.warning(f"_root_dtype({column_name}) failed: {e}")
-    return None
+from common.check_catalog import LABELS as CHECK_LABELS, canonical_check_name
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +52,30 @@ METRIC_LABEL = {
     "CROSS_COLUMN_CONSISTENCY": "Daily Violation Rate (%)",
     "ANOMALY"                 : "Average KPI Value",
 }
+
+
+def _check_type_label(check_type: str) -> str:
+    check_name = canonical_check_name(check_type)
+    return CHECK_LABELS.get(check_name, check_name.replace("_", " ").title())
+
+
+def _fmt_human_date(raw_value) -> str:
+    raw = str(raw_value or "").strip()
+    if not raw:
+        return ""
+    try:
+        return date.fromisoformat(raw[:10]).strftime("%d %b %Y")
+    except Exception:
+        return raw[:10]
+
+
+def _baseline_period_text(window_start, window_end, mode) -> str:
+    start_text = _fmt_human_date(window_start)
+    end_text = _fmt_human_date(window_end)
+    if not start_text or not end_text:
+        return "Not recorded"
+    suffix = " (custom)" if str(mode or "").strip().upper() == "CUSTOM" else ""
+    return f"{start_text} - {end_text}{suffix}"
 
 # ── Source table config ────────────────────────────────────────────────────
 
@@ -119,7 +129,7 @@ layout = dbc.Container([
                         labelStyle={
                             "display"      : "flex",
                             "alignItems"   : "center",
-                            "color"        : "#ffffff",
+                            "color"        : "#111827",
                             "fontSize"     : "14px",
                             "marginBottom" : "8px",
                             "cursor"       : "pointer"
@@ -128,8 +138,8 @@ layout = dbc.Container([
                 ])
             ], className="mb-3",
             style={
-                "backgroundColor": "#2b2b2b",
-                "border"         : "1px solid #444"
+                "backgroundColor": "#ffffff",
+                "border"         : "1px solid #e5e7eb"
             }),
 
             # Table selector — RadioItems (reliable with dynamic options)
@@ -151,17 +161,17 @@ layout = dbc.Container([
                             "cursor"       : "pointer",
                             "borderRadius" : "4px",
                             "marginBottom" : "2px",
-                            "color"        : "#ffffff",
+                            "color"        : "#111827",
                             "fontSize"     : "13px",
-                            "borderBottom" : "1px solid #333"
+                            "borderBottom" : "1px solid #eceef2"
                         }
                     ),
                     html.Div(id="bex-table-info", className="mt-1")
                 ])
             ], className="mb-3",
             style={
-                "backgroundColor": "#2b2b2b",
-                "border"         : "1px solid #444"
+                "backgroundColor": "#ffffff",
+                "border"         : "1px solid #e5e7eb"
             }),
 
             # Baseline list — RadioItems
@@ -179,8 +189,8 @@ layout = dbc.Container([
                     )
                 ])
             ], style={
-                "backgroundColor": "#2b2b2b",
-                "border"         : "1px solid #444"
+                "backgroundColor": "#ffffff",
+                "border"         : "1px solid #e5e7eb"
             }),
 
         ], md=3),
@@ -195,7 +205,7 @@ layout = dbc.Container([
                             html.H4(
                                 "📊 Select a baseline to explore",
                                 className="text-center mt-4",
-                                style={"color": "#aaaaaa"}
+                                style={"color": "#6b7280"}
                             ),
                             html.P(
                                 "Choose an agent → table → baseline metric "
@@ -205,8 +215,8 @@ layout = dbc.Container([
                         ], className="py-4")
                     ])
                 ], style={
-                    "backgroundColor": "#2b2b2b",
-                    "border"         : "1px solid #444",
+                    "backgroundColor": "#ffffff",
+                    "border"         : "1px solid #e5e7eb",
                     "minHeight"      : "500px"
                 })
             )
@@ -233,7 +243,6 @@ def load_tables_with_baselines(agent: str) -> list:
                 )               AS table_short,
                 COUNT(*)        AS baseline_count
             FROM {A1_BASELINES}
-            WHERE baseline_version_id IS NOT NULL
             GROUP BY fully_qualified_name
             ORDER BY fully_qualified_name
         """
@@ -263,17 +272,15 @@ def load_baselines_for_table(fqn: str, agent: str) -> list:
             query = f"""
                 SELECT
                     baseline_id,
-                    baseline_version_id,
                     fully_qualified_name,
                     column_name,
                     check_type,
                     metric_name,
                     baseline_date,
+                    baseline_window_start,
+                    baseline_window_end,
+                    baseline_mode,
                     baseline_window_days,
-                    window_start,
-                    window_end,
-                    effective_date,
-                    run_mode,
                     ROUND(mean_value, 6)    AS mean_value,
                     ROUND(stddev_value, 6)  AS stddev_value,
                     ROUND(min_value, 6)     AS min_value,
@@ -286,13 +293,6 @@ def load_baselines_for_table(fqn: str, agent: str) -> list:
                     baseline_status
                 FROM {A1_BASELINES}
                 WHERE fully_qualified_name = :fqn
-                  AND baseline_version_id = (
-                        SELECT b.baseline_version_id FROM {A1_BASELINES} b
-                        WHERE b.fully_qualified_name = :fqn
-                          AND b.baseline_version_id IS NOT NULL
-                          AND b.baseline_status IN ('VALID', 'INSUFFICIENT_DATA')
-                        ORDER BY b.computed_timestamp DESC, b.effective_date DESC
-                        LIMIT 1)
                 ORDER BY check_type, column_name
             """
         else:
@@ -304,6 +304,9 @@ def load_baselines_for_table(fqn: str, agent: str) -> list:
                     'ANOMALY'                   AS check_type,
                     kpi_column                  AS metric_name,
                     baseline_date,
+                    CAST(NULL AS DATE)          AS baseline_window_start,
+                    CAST(NULL AS DATE)          AS baseline_window_end,
+                    CAST(NULL AS STRING)        AS baseline_mode,
                     baseline_window_days,
                     ROUND(mean_value, 6)        AS mean_value,
                     ROUND(stddev_value, 6)      AS stddev_value,
@@ -320,7 +323,10 @@ def load_baselines_for_table(fqn: str, agent: str) -> list:
                 ORDER BY kpi_name
             """
         df = execute_query(query, {"fqn": fqn})
-        return df.to_dict("records") if not df.empty else []
+        if df.empty:
+            return []
+        df["check_type"] = df["check_type"].map(canonical_check_name)
+        return df.to_dict("records")
     except Exception as e:
         logger.error(f"load_baselines_for_table failed: {str(e)}")
         return []
@@ -329,30 +335,38 @@ def load_baselines_for_table(fqn: str, agent: str) -> list:
 def load_thresholds(fqn: str, check_type: str,
                     column_name: str, agent: str) -> dict:
     try:
+        check_name = canonical_check_name(check_type)
         if agent == "A1":
-            if check_type in ("VOLUME_ANOMALY", "MALFORMED_RECORDS",
+            if check_name in ("VOLUME_ANOMALY", "MALFORMED_RECORDS",
                                "SCHEMA_CONFORMANCE"):
                 query = f"""
                     SELECT warning_threshold, critical_threshold
                     FROM {A1_TABLE_VAL}
                     WHERE fully_qualified_name = :fqn
-                      AND validation_name = :validation_name
+                      AND UPPER(TRIM(validation_name)) IN (
+                          UPPER(TRIM(:validation_name)),
+                          CASE
+                              WHEN UPPER(TRIM(:validation_name)) = 'SCHEMA_CONFORMANCE'
+                              THEN 'SCHEMA_DRIFT'
+                              ELSE UPPER(TRIM(:validation_name))
+                          END
+                      )
                     LIMIT 1
                 """
-                params = {"fqn": fqn, "validation_name": check_type}
+                params = {"fqn": fqn, "validation_name": check_name}
             else:
                 query = f"""
                     SELECT warning_threshold, critical_threshold
                     FROM {A1_VALIDATION}
                     WHERE fully_qualified_name = :fqn
                       AND column_name = :column_name
-                      AND validation_name = :validation_name
+                      AND UPPER(TRIM(validation_name)) = UPPER(TRIM(:validation_name))
                     LIMIT 1
                 """
                 params = {
                     "fqn"            : fqn,
                     "column_name"    : column_name,
-                    "validation_name": check_type,
+                    "validation_name": check_name,
                 }
         else:
             query = f"""
@@ -399,7 +413,7 @@ def reconstruct_daily_values(fqn: str, check_type: str,
                     LIMIT {row_limit}
                 """
             elif check_type == "NULL_SPIKE":
-                src, safe_col = nested_sql_source(safe_fqn, column_name, _root_dtype(safe_fqn, column_name))
+                safe_col = validate_identifier(column_name)
                 query = f"""
                     SELECT
                         {date_col} AS date,
@@ -408,18 +422,18 @@ def reconstruct_daily_values(fqn: str, check_type: str,
                                 THEN 1 ELSE 0 END) /
                             NULLIF(COUNT(*), 0) * 100, 4
                         ) AS metric_value
-                    FROM {src}
+                    FROM {safe_fqn}
                     GROUP BY {date_col}
                     ORDER BY {date_col}
                     LIMIT {row_limit}
                 """
             elif check_type == "CARDINALITY_DRIFT":
-                src, safe_col = nested_sql_source(safe_fqn, column_name, _root_dtype(safe_fqn, column_name))
+                safe_col = validate_identifier(column_name)
                 query = f"""
                     SELECT
                         {date_col} AS date,
                         COUNT(DISTINCT {safe_col}) AS metric_value
-                    FROM {src}
+                    FROM {safe_fqn}
                     GROUP BY {date_col}
                     ORDER BY {date_col}
                     LIMIT {row_limit}
@@ -441,12 +455,12 @@ def reconstruct_daily_values(fqn: str, check_type: str,
             else:
                 return pd.DataFrame()
         else:
-            src, safe_col = nested_sql_source(safe_fqn, column_name, _root_dtype(safe_fqn, column_name))
+            safe_col = validate_identifier(column_name)
             query = f"""
                 SELECT
                     {date_col} AS date,
                     ROUND(AVG({safe_col}), 6) AS metric_value
-                FROM {src}
+                FROM {safe_fqn}
                 WHERE {safe_col} IS NOT NULL
                 GROUP BY {date_col}
                 ORDER BY {date_col}
@@ -592,7 +606,7 @@ def build_chart(baseline: dict, daily_df: pd.DataFrame,
                 marker=dict(
                     color=point_colors,
                     size=7,
-                    line=dict(color="#ffffff", width=1)
+                    line=dict(color="#111827", width=1)
                 ),
                 hovertemplate=(
                     "<b>%{x|%Y-%m-%d}</b><br>"
@@ -607,7 +621,7 @@ def build_chart(baseline: dict, daily_df: pd.DataFrame,
             xref="paper", yref="paper",
             x=0.5, y=0.75,
             showarrow=False,
-            font=dict(color="#888888", size=13)
+            font=dict(color="#6b7280", size=13)
         )
 
     # ── Bottom: Box Plot ───────────────────────────────────────────────────
@@ -673,24 +687,24 @@ def build_chart(baseline: dict, daily_df: pd.DataFrame,
 
     fig.update_layout(
         height        = 600,
-        paper_bgcolor = "#2b2b2b",
-        plot_bgcolor  = "#2b2b2b",
-        font          = dict(color="#ffffff", size=12),
+        paper_bgcolor = "#ffffff",
+        plot_bgcolor  = "#ffffff",
+        font          = dict(color="#111827", size=12),
         showlegend    = False,
         margin        = dict(l=60, r=40, t=60, b=40),
         hovermode     = "x unified",
     )
     fig.update_xaxes(
-        gridcolor="#444", tickcolor="#888",
-        linecolor="#444", tickfont=dict(color="#ccc")
+        gridcolor="#e5e7eb", tickcolor="#888",
+        linecolor="#e5e7eb", tickfont=dict(color="#374151")
     )
     fig.update_yaxes(
-        gridcolor="#444", tickcolor="#888",
-        linecolor="#444", tickfont=dict(color="#ccc"),
+        gridcolor="#e5e7eb", tickcolor="#888",
+        linecolor="#e5e7eb", tickfont=dict(color="#374151"),
         title_text=metric_label, row=1, col=1
     )
     for ann in fig["layout"]["annotations"]:
-        ann["font"] = dict(color="#ffffff", size=12)
+        ann["font"] = dict(color="#111827", size=12)
 
     return fig
 
@@ -701,16 +715,16 @@ def _stat_card(label: str, value: str):
             html.P(
                 label,
                 className="mb-0",
-                style={"color": "#aaaaaa", "fontSize": "11px"}
+                style={"color": "#6b7280", "fontSize": "11px"}
             ),
             html.Strong(
                 value,
-                style={"color": "#ffffff", "fontSize": "14px"}
+                style={"color": "#111827", "fontSize": "14px"}
             )
         ], style={"padding": "8px 12px"})
     ], style={
-        "backgroundColor": "#1e1e1e",
-        "border"         : "1px solid #444",
+        "backgroundColor": "#ffffff",
+        "border"         : "1px solid #e5e7eb",
         "minWidth"       : "95px"
     })
 
@@ -778,20 +792,21 @@ def load_baseline_list(selected_fqn, agent):
     options = []
     for i, b in enumerate(baselines):
         check_type  = b.get("check_type", "")
+        check_label = _check_type_label(check_type)
         column_name = b.get("column_name", "")
         status      = b.get("baseline_status", "")
         mean_val    = b.get("mean_value")
-        version_id  = b.get("baseline_version_id")
-        window_start = str(b.get("window_start") or "")[:10]
-        window_end = str(b.get("window_end") or "")[:10]
-        run_mode = str(b.get("run_mode") or "—")
-        effective = str(b.get("effective_date") or "")[:10]
+        baseline_period = _baseline_period_text(
+            b.get("baseline_window_start"),
+            b.get("baseline_window_end"),
+            b.get("baseline_mode"),
+        )
 
         status_emoji = "✅" if status == "VALID" else "⚠️"
         label = (
-            f"{column_name} — {check_type}"
+            f"{column_name} — {check_label}"
             if column_name not in ("__table__", None, "")
-            else check_type
+            else check_label
         )
 
         options.append({
@@ -799,20 +814,25 @@ def load_baseline_list(selected_fqn, agent):
                 html.Span(
                     f"{status_emoji} {label}",
                     style={
-                        "color"   : "#ffffff",
+                        "color"   : "#111827",
                         "fontSize": "12px",
                         "display" : "block"
                     }
                 ),
                 html.Span(
-                    (
-                        f"Version: {version_id} | {window_start} to {window_end} | "
-                        f"effective {effective} | mode {run_mode} | mean {fmt_number(mean_val)}"
-                    ),
+                    f"Mean: {fmt_number(mean_val)}",
                     style={
-                        "color"   : "#aaaaaa",
+                        "color"   : "#6b7280",
                         "fontSize": "11px"
                     }
+                ),
+                html.Span(
+                    f"Baseline period: {baseline_period}",
+                    style={
+                        "color": "#6b7280",
+                        "fontSize": "11px",
+                        "display": "block",
+                    },
                 )
             ]),
             "value": str(i)    # use index as value
@@ -821,7 +841,7 @@ def load_baseline_list(selected_fqn, agent):
     table_short = selected_fqn.split(".")[-1]
     info = html.Small(
         f"✅ {len(baselines)} baselines for {table_short}",
-        style={"color": "#00c851"}
+        style={"color": "#047857"}
     )
 
     radio = dcc.RadioItems(
@@ -837,7 +857,7 @@ def load_baseline_list(selected_fqn, agent):
             "alignItems"   : "flex-start",
             "padding"      : "6px 4px",
             "cursor"       : "pointer",
-            "borderBottom" : "1px solid #333",
+            "borderBottom" : "1px solid #eceef2",
             "marginBottom" : "2px"
         }
     )
@@ -868,7 +888,7 @@ def render_chart(selected_idx, baselines_store, selected_fqn,
     except (ValueError, IndexError, TypeError):
         return dbc.Alert("Could not load baseline.", color="warning")
 
-    check_type  = baseline.get("check_type", "")
+    check_type  = canonical_check_name(baseline.get("check_type", ""))
     column_name = baseline.get("column_name", "")
     mean_val    = baseline.get("mean_value")
     stddev_val  = baseline.get("stddev_value")
@@ -881,19 +901,20 @@ def render_chart(selected_idx, baselines_store, selected_fqn,
     samples     = baseline.get("sample_count")
     status      = baseline.get("baseline_status", "")
     b_date      = baseline.get("baseline_date", "")
+    baseline_period = _baseline_period_text(
+        baseline.get("baseline_window_start"),
+        baseline.get("baseline_window_end"),
+        baseline.get("baseline_mode"),
+    )
     window      = baseline.get("baseline_window_days", 30)
-    version_id  = baseline.get("baseline_version_id", "—")
-    run_mode    = baseline.get("run_mode", "—")
-    effective   = baseline.get("effective_date", "—")
-    window_start = baseline.get("window_start", "—")
-    window_end = baseline.get("window_end", "—")
 
     table_short  = selected_fqn.split(".")[-1]
     metric_label = METRIC_LABEL.get(check_type, "Value")
+    check_label = _check_type_label(check_type)
     label        = (
-        f"{column_name} — {check_type}"
+        f"{column_name} — {check_label}"
         if column_name not in ("__table__", None, "")
-        else check_type
+        else check_label
     )
 
     try:
@@ -932,14 +953,14 @@ def render_chart(selected_idx, baselines_store, selected_fqn,
             dbc.Col([
                 html.Small(
                     "🟡 Warning Zone",
-                    style={"color": "#ffa500"}
+                    style={"color": "#b45309"}
                 ),
                 html.Br(),
                 html.Small(
                     f"[ {fmt_number(wl)} → {fmt_number(wu)} ]  "
                     f"(±{fmt_number(warn)}% from mean)",
                     style={
-                        "color"     : "#ffa500",
+                        "color"     : "#b45309",
                         "fontFamily": "monospace"
                     }
                 )
@@ -947,14 +968,14 @@ def render_chart(selected_idx, baselines_store, selected_fqn,
             dbc.Col([
                 html.Small(
                     "🔴 Critical Zone",
-                    style={"color": "#ff6b6b"}
+                    style={"color": "#be123c"}
                 ),
                 html.Br(),
                 html.Small(
                     f"[ {fmt_number(cl)} → {fmt_number(cu)} ]  "
                     f"(±{fmt_number(crit)}% from mean)",
                     style={
-                        "color"     : "#ff6b6b",
+                        "color"     : "#be123c",
                         "fontFamily": "monospace"
                     }
                 )
@@ -965,13 +986,13 @@ def render_chart(selected_idx, baselines_store, selected_fqn,
             dbc.Col([
                 html.Small(
                     f"🟡 Warning threshold: ≥ {fmt_number(warn)}",
-                    style={"color": "#ffa500"}
+                    style={"color": "#b45309"}
                 )
             ], md=6),
             dbc.Col([
                 html.Small(
                     f"🔴 Critical threshold: ≥ {fmt_number(crit)}",
-                    style={"color": "#ff6b6b"}
+                    style={"color": "#be123c"}
                 )
             ], md=6)
         ])
@@ -991,10 +1012,8 @@ def render_chart(selected_idx, baselines_store, selected_fqn,
                     html.Small(
                         f"{table_short}  ·  {metric_label}  ·  "
                         f"{samples} samples  ·  {window}-day window  ·  "
-                        f"Baseline: {str(b_date)[:10]}  ·  version {version_id}  ·  "
-                        f"effective {str(effective)[:10]}  ·  mode {run_mode}  ·  "
-                        f"{str(window_start)[:10]} to {str(window_end)[:10]}",
-                        style={"color": "#aaaaaa"}
+                        f"Baseline: {str(b_date)[:10]}  ·  Baseline period: {baseline_period}",
+                        style={"color": "#6b7280"}
                     )
                 ], md=8),
                 dbc.Col([
@@ -1015,8 +1034,8 @@ def render_chart(selected_idx, baselines_store, selected_fqn,
                 dbc.CardBody([thresh_display])
             ], className="mb-3",
             style={
-                "backgroundColor": "#1e1e1e",
-                "border"         : "1px solid #444"
+                "backgroundColor": "#ffffff",
+                "border"         : "1px solid #e5e7eb"
             }),
 
             # Chart
@@ -1049,8 +1068,8 @@ def render_chart(selected_idx, baselines_store, selected_fqn,
 
         ])
     ], style={
-        "backgroundColor": "#2b2b2b",
-        "border"         : "1px solid #444"
+        "backgroundColor": "#ffffff",
+        "border"         : "1px solid #e5e7eb"
     })
 
 

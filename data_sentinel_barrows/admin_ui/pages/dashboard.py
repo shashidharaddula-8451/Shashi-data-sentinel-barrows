@@ -3,7 +3,8 @@
 import dash
 from dash import html, dcc, Input, Output, State, callback
 import dash_bootstrap_components as dbc
-from db.connection import execute_query
+from utils.agent_domain_state import query_visible as execute_query
+from db.schema_check import MIGRATION_HINTS, get_schema_snapshot
 from config.settings import TARGET_CATALOG, TARGET_SCHEMA
 from db.queries import (
     get_validation_coverage,
@@ -36,6 +37,28 @@ logger = logging.getLogger(__name__)
 
 dash.register_page(__name__, path="/", name="Dashboard")
 
+
+def _schema_update_message(required_tables) -> str:
+    snapshot = get_schema_snapshot()
+    missing = snapshot.get("missing") or {}
+    needed = []
+    for table in (required_tables or []):
+        for col in missing.get(table, []):
+            needed.append(MIGRATION_HINTS.get(table, {}).get(col, "agent1/admin/ddl_scripts.ipynb"))
+    if not needed:
+        return ""
+    return f"Database update needed: run {', '.join(sorted(set(needed)))}"
+
+def _schema_alert(message: str, **kw):
+    """Same message, shown as one short line with the detail folded away."""
+    head, _, rest = message.partition(": ")
+    body = html.Details(
+        [html.Summary(head), html.Div(rest, className="ds-warn-body")],
+        className="ds-warn-compact-in",
+    ) if rest else head
+    return dbc.Alert(body, color="warning", className="ds-warn-compact " + kw.get("className", "mb-3"))
+
+
 layout = dbc.Container([
     dcc.Interval(
         id          = "dashboard-refresh-interval",
@@ -47,26 +70,18 @@ layout = dbc.Container([
     dcc.Store(id="db-refresh-paused", data=True),
     dcc.Store(id="db-initial-load-trigger", data=True),
 
-    dbc.Row([
-        dbc.Col([
-            html.Div(
-                id    = "db-refresh-indicator",
-                style = {"color": "#64748b", "fontSize": "12px",
-                         "marginTop": "16px", "marginBottom": "4px"}
-            )
-        ], md=8),
-        dbc.Col([
-            dbc.Button(
-                "⏸ Pause Auto-Refresh",
-                id       = "db-refresh-toggle",
-                color    = "secondary",
-                outline  = True,
-                size     = "sm",
-                n_clicks = 0,
-                style    = {"fontSize": "12px", "marginTop": "16px"}
-            )
-        ], md=4, className="d-flex justify-content-end"),
-    ], className="mb-2"),
+    html.Div([
+        html.Div(id="db-refresh-indicator", style={"color": "#6b7280", "fontSize": "12px"}),
+        dbc.Button(
+            "Pause Auto-Refresh",
+            id       = "db-refresh-toggle",
+            color    = "secondary",
+            outline  = True,
+            size     = "sm",
+            n_clicks = 0,
+            style    = {"fontSize": "12px"}
+        ),
+    ], className="ds-dash-top"),
 
     # ── Page Header ────────────────────────────────────────────────────────
     html.H2(
@@ -77,22 +92,15 @@ layout = dbc.Container([
         "Real-time status across all four validation agents.",
         className="text-muted mb-4"
     ),
+    html.Div(id="db-schema-alert"),
 
     # ── Add to dashboard.py layout ─────────────────────────────────────────────
     # Insert this card BEFORE the existing "Agent Summary" section
 
     dbc.Card([
         dbc.CardBody([
-            html.H5(
-                "Ask DataSentinel",
-                className="mb-1 text-white",
-                style={"fontSize": "18px", "fontWeight": "600"}
-            ),
-            html.P(
-                "Ask questions about your data platform in plain English.",
-                className="text-muted mb-3",
-                style={"fontSize": "14px"}
-            ),
+            html.Div("Ask DataSentinel", className="ds-ask-title"),
+            html.Div("Ask questions about your data platform in plain English.", className="ds-ask-sub"),
             dbc.Row([
                 dbc.Col([
                     dbc.Input(
@@ -105,9 +113,9 @@ layout = dbc.Container([
                         debounce    = False,
                         n_submit    = 0,
                         style={
-                            "backgroundColor": "#1a1a1a",
-                            "color"          : "#ffffff",
-                            "borderColor"    : "#555",
+                            "backgroundColor": "#fafbfc",
+                            "color"          : "#111827",
+                            "borderColor"    : "#e5e7eb",
                             "fontSize"       : "15px",
                             "height"         : "44px",
                         }
@@ -127,28 +135,12 @@ layout = dbc.Container([
 
             # Example chips
             html.Div([
-                html.Span(
-                    "Try: ",
-                    style={"color": "#666", "fontSize": "13px",
-                        "marginRight": "8px"}
-                ),
                 *[
                     html.Span(
                         example,
                         id          = {"type": "nlq-example", "index": i},
                         n_clicks    = 0,
-                        style={
-                            "backgroundColor": "#2b2b2b",
-                            "border"         : "1px solid #444",
-                            "borderRadius"   : "12px",
-                            "padding"        : "4px 12px",
-                            "marginRight"    : "8px",
-                            "fontSize"       : "12px",
-                            "color"          : "#aaaaaa",
-                            "cursor"         : "pointer",
-                            "display"        : "inline-block",
-                            "marginBottom"   : "4px",
-                        }
+                        className   = "ds-chip",
                     )
                     for i, example in enumerate([
                         "Which tables had volume drops last week?",
@@ -167,106 +159,80 @@ layout = dbc.Container([
                 spinner_style = {"width": "2rem", "height": "2rem"}
             ),
         ])
-    ], className="mb-4",
-    style={"backgroundColor": "#2b2b2b", "border": "1px solid #444"}),
+    ], className="mb-4 ds-ask"),
 
     # ── Agent Summary Cards ────────────────────────────────────────────────
-    html.H5("Agent Summary", className="mb-3 text-secondary"),
+    html.H5("Agent summary", className="mb-3 ds-section-label"),
     dcc.Loading(
         id    = "dashboard-main-loading",
         type  = "circle",
-        color = "#00c851",
+        color = "#047857",
         children = [
             dbc.Row(id="combined-summary-cards", className="mb-4"),
 
-    html.Hr(className="my-4"),
-
-    # ── Agent 1 Section ───────────────────────────────────────────────────
-    dbc.Row([
-        dbc.Col([
-            html.H5(
-                "🔍 Validation Agent — Raw Ingestion Validation",
-                className="mb-3"
-            ),
-            html.P(
-                "Validation coverage across registered raw tables.",
-                className="text-muted small mb-3"
-            )
-        ])
-    ]),
     dbc.Card([
+        dbc.CardHeader([
+            html.H5('Validation Agent — Raw Ingestion Validation', className="mb-0"),
+            html.Div('Validation coverage across registered raw tables.', className="text-muted small mt-1"),
+        ]),
         dbc.CardBody([
             html.Div(id="agent1-coverage-table")
         ])
-    ], className="mb-4"),
+    ], className="mb-4 ds-start-collapsed"),
 
-    html.Hr(className="my-4"),
-
-    # ── Agent 2 Section ───────────────────────────────────────────────────
-    dbc.Row([
-        dbc.Col([
-            html.H5(
-                "🔄 Reconciliation Agent — Cross-Layer Reconciliation",
-                className="mb-3"
-            ),
-            html.P(
-                "Recent reconciliation runs across Raw, Silver, and Gold layers.",
-                className="text-muted small mb-3"
-            )
-        ])
-    ]),
     dbc.Card([
+        dbc.CardHeader([
+            html.H5('Reconciliation Agent — Cross-Layer Reconciliation', className="mb-0"),
+            html.Div('Recent reconciliation runs across Raw, Silver, and Gold layers.', className="text-muted small mt-1"),
+        ]),
         dbc.CardBody([
             html.Div(id="agent2-recent-runs")
         ])
-    ], className="mb-4"),
+    ], className="mb-4 ds-start-collapsed"),
 
-    html.Hr(className="my-4"),
-
-    # ── Agent 3 Section ───────────────────────────────────────────────────
-    dbc.Row([
-        dbc.Col([
-            html.H5(
-                "🧪 Transformation Agent — Silver SQL Review",
-                className="mb-3"
-            ),
-            html.P(
-                "Latest transformation review results.",
-                className="text-muted small mb-3"
-            )
-        ])
-    ]),
     dbc.Card([
+        dbc.CardHeader([
+            html.H5('Transformation Agent — Silver SQL Review', className="mb-0"),
+            html.Div('Latest transformation review results.', className="text-muted small mt-1"),
+        ]),
         dbc.CardBody([
             html.Div(id="agent3-recent-reviews")
         ])
-    ], className="mb-4"),
+    ], className="mb-4 ds-start-collapsed"),
 
     # ── Agent 4 Section ───────────────────────────────────────────────────
 
-    html.Hr(className="my-4"),
-
-    dbc.Row([
-        dbc.Col([
-            html.H5(
-                "📊 KPI Assurance Agent — Gold KPI Validation",
-                className="mb-3"
-            ),
-            html.P(
-                "Latest KPI validation results across Gold tables.",
-                className="text-muted small mb-3"
-            )
-        ])
-    ]),
     dbc.Card([
+        dbc.CardHeader([
+            html.H5('KPI Assurance Agent — Gold KPI Validation', className="mb-0"),
+            html.Div('Latest KPI validation results across Gold tables.', className="text-muted small mt-1"),
+        ]),
         dbc.CardBody([
             html.Div(id="agent4-recent-validations")
         ])
-    ], className="mb-4"),
+    ], className="mb-4 ds-start-collapsed"),
         ]
     ),
 
 ], fluid=True)
+
+
+@callback(
+    Output("db-schema-alert", "children"),
+    Input("db-initial-load-trigger", "data"),
+    prevent_initial_call=False,
+)
+def render_schema_alert(_):
+    message = _schema_update_message(
+        [
+            "uc1_validation_run_b",
+            "uc1_validation_results_b",
+            "uc1_table_registry_b",
+        ]
+    )
+    if not message:
+        return ""
+    return _schema_alert(message)
 
 
 @callback(
@@ -279,6 +245,10 @@ layout = dbc.Container([
     Input("dashboard-refresh-interval", "n_intervals"),
 )
 def load_dashboard(_, n_intervals):
+    schema_message = _schema_update_message(["uc1_validation_run_b", "uc1_validation_results_b", "uc1_table_registry_b"])
+    if schema_message:
+        blocked = html.Div(_schema_alert(schema_message, className="mb-0"))
+        return blocked, blocked, blocked, blocked, blocked
 
     # ── Agent Summary Cards ────────────────────────────────────────────────
     try:
@@ -302,57 +272,36 @@ def load_dashboard(_, n_intervals):
             latest   = str(row.get("latest_date", "N/A"))
             meta     = agent_meta.get(agent_raw, {"icon": "⚙️", "color": "gray", "gradient": {"from": "gray", "to": "dark", "deg": 45}})
 
-            crit_color = "#e03131" if critical > 0 else "#ffffff"
+            accent = {"Agent 1": "#542082", "Agent 2": "#2563eb", "Agent 3": "#0891b2", "Agent 4": "#64748b"}.get(agent_raw, "#6b7280")
+            page = {"Agent 1": "/validations", "Agent 2": "/reconciliation", "Agent 3": "/sql-review", "Agent 4": "/kpi-validation"}.get(agent_raw)
+            if critical > 0:
+                pill = html.Span(f"{critical} critical", className="ds-pill ds-pill-bad")
+            elif checks > 0:
+                pill = html.Span("All clear", className="ds-pill ds-pill-ok")
+            else:
+                pill = html.Span("No runs", className="ds-pill ds-pill-none")
+
+            def _num(v, label, tone=None):
+                col = {"bad": "#be123c"}.get(tone, "#1f2937")
+                return html.Div([html.Div(str(v), className="ds-kpi-value", style={"color": col}),
+                                 html.Div(label, className="ds-strip-label")])
+
             cards.append(
-                dbc.Col([
-                    dbc.Card([
-                        dbc.CardBody([
-                            # Header row: icon + agent name + date badge
-                            html.Div([
-                                html.Span(
-                                    meta["icon"],
-                                    style={"fontSize": "18px", "marginRight": "8px"}
-                                ),
-                                html.Span(
-                                    agent,
-                                    style={"fontWeight": "600", "fontSize": "14px",
-                                           "color": "#ffffff"}
-                                ),
-                                html.Span(
-                                    f"📅 {latest}",
-                                    style={"float": "right", "fontSize": "11px",
-                                           "color": "#909296", "border": "1px solid #555",
-                                           "borderRadius": "4px", "padding": "2px 8px"}
-                                ),
-                            ], style={"marginBottom": "12px"}),
-                            # Stats row
-                            html.Div([
-                                html.Div([
-                                    html.Div(str(tables), style={"fontWeight": "700",
-                                             "fontSize": "22px", "color": "#ffffff",
-                                             "textAlign": "center"}),
-                                    html.Div("Tables", style={"fontSize": "11px",
-                                             "color": "#909296", "textAlign": "center"}),
-                                ], style={"flex": "1"}),
-                                html.Div([
-                                    html.Div(str(checks), style={"fontWeight": "700",
-                                             "fontSize": "22px", "color": "#ffffff",
-                                             "textAlign": "center"}),
-                                    html.Div("Checks", style={"fontSize": "11px",
-                                             "color": "#909296", "textAlign": "center"}),
-                                ], style={"flex": "1"}),
-                                html.Div([
-                                    html.Div(str(critical), style={"fontWeight": "700",
-                                             "fontSize": "22px", "color": crit_color,
-                                             "textAlign": "center"}),
-                                    html.Div("Critical", style={"fontSize": "11px",
-                                             "color": "#909296", "textAlign": "center"}),
-                                ], style={"flex": "1"}),
-                            ], style={"display": "flex", "justifyContent": "space-around"}),
-                        ])
-                    ], style={"backgroundColor": "#25262B", "border": "1px solid #373A40",
-                              "borderRadius": "8px"})
-                ], md=3)
+                dbc.Col(html.Div([
+                    html.Div([
+                        html.Div([html.Div(agent, className="ds-agent-name"),
+                                  html.Div(f"Latest run {latest}", className="ds-agent-date")]),
+                        pill,
+                    ], className="ds-agent-head"),
+                    html.Div([
+                        _num(tables, "Tables"),
+                        _num(checks, "Checks"),
+                        _num(critical, "Critical", "bad" if critical > 0 else None),
+                    ], className="ds-agent-nums"),
+                    html.Div(html.Div(style={"width": f"{100 * (1 - min(critical, max(passing + critical, 1)) / max(passing + critical, 1)):.0f}%"}),
+                             className="ds-health", title="Share of runs without a critical result"),
+                    dcc.Link("Open agent", href=page, className="ds-agent-link") if page else None,
+                ], className="ds-agent-card", style={"--acc": accent}), md=6, lg=3, className="mb-3")
             )
 
         summary_cards = dbc.Row(cards)
@@ -616,6 +565,9 @@ def load_dashboard(_, n_intervals):
     Input("db-initial-load-trigger", "data")
 )
 def load_dashboard_quality_widget(_):
+    schema_message = _schema_update_message(["uc1_validation_run_b", "uc1_validation_results_b"])
+    if schema_message:
+        return html.P(schema_message, className="text-warning small mb-0")
     try:
         import importlib
         qs = importlib.import_module("pages.quality_score")
@@ -641,7 +593,7 @@ def load_dashboard_quality_widget(_):
                     html.Span(
                         qs.DIMENSION_LABELS[key],
                         style={
-                            "color"  : "#aaaaaa",
+                            "color"  : "#6b7280",
                             "fontSize": "11px",
                             "display": "block"
                         }
@@ -676,7 +628,7 @@ def load_dashboard_quality_widget(_):
                     html.Span(
                         " Quality Score",
                         style={
-                            "color"      : "#aaaaaa",
+                            "color"      : "#6b7280",
                             "fontSize"   : "14px",
                             "marginLeft" : "8px"
                         }
@@ -695,7 +647,7 @@ def load_dashboard_quality_widget(_):
                         href="/quality-score",
                         color="link",
                         style={
-                            "color"    : "#4a9edd",
+                            "color"    : "#2563eb",
                             "fontSize" : "14px",
                             "padding"  : "0",
                             "marginTop": "8px"
@@ -1075,21 +1027,21 @@ def _answer_kpi_failure(params: dict, query: str) -> html.Div:
                     html.Strong(
                         f"🤖 AI Explanation"
                         + (f" — {ai_category}" if ai_category else ""),
-                        style={"color": "#ffffff"}
+                        style={"color": "#111827"}
                     ),
-                    style={"backgroundColor": "#343a40"}
+                    style={"backgroundColor": "#fafbfc"}
                 ),
                 dbc.CardBody([
                     html.P(ai_narrative,
-                           style={"color": "#cccccc", "fontSize": "14px",
+                           style={"color": "#374151", "fontSize": "14px",
                                   "marginBottom": "8px"}),
                     html.P(ai_action,
-                           style={"color": "#aaaaaa", "fontSize": "13px",
+                           style={"color": "#6b7280", "fontSize": "13px",
                                   "fontStyle": "italic", "marginBottom": "0"})
                     if ai_action else html.Div()
                 ])
             ], className="mb-3",
-            style={"backgroundColor": "#2b2b2b", "border": "1px solid #444"})
+            style={"backgroundColor": "#ffffff", "border": "1px solid #e5e7eb"})
         )
 
     elements.append(
@@ -1179,35 +1131,35 @@ def _answer_alert_count(params: dict, query: str) -> html.Div:
         dbc.Col(dbc.Card([
             dbc.CardBody([
                 html.H3(str(total),
-                        style={"color": "#ffffff", "textAlign": "center",
+                        style={"color": "#111827", "textAlign": "center",
                                "marginBottom": "4px"}),
                 html.P("Total Alerts",
-                       style={"color": "#aaaaaa", "fontSize": "13px",
+                       style={"color": "#6b7280", "fontSize": "13px",
                               "textAlign": "center", "marginBottom": "0"})
             ])
-        ], style={"backgroundColor": "#2b2b2b", "border": "1px solid #444"}),
+        ], style={"backgroundColor": "#ffffff", "border": "1px solid #e5e7eb"}),
         md=4),
         dbc.Col(dbc.Card([
             dbc.CardBody([
                 html.H3(str(total_critical),
-                        style={"color": "#ff6b6b", "textAlign": "center",
+                        style={"color": "#be123c", "textAlign": "center",
                                "marginBottom": "4px"}),
                 html.P("Critical",
-                       style={"color": "#aaaaaa", "fontSize": "13px",
+                       style={"color": "#6b7280", "fontSize": "13px",
                               "textAlign": "center", "marginBottom": "0"})
             ])
-        ], style={"backgroundColor": "#3d0000", "border": "1px solid #ff6b6b"}),
+        ], style={"backgroundColor": "#fef2f2", "border": "1px solid #be123c"}),
         md=4),
         dbc.Col(dbc.Card([
             dbc.CardBody([
                 html.H3(str(total_warning),
-                        style={"color": "#ffa500", "textAlign": "center",
+                        style={"color": "#b45309", "textAlign": "center",
                                "marginBottom": "4px"}),
                 html.P("Warning",
-                       style={"color": "#aaaaaa", "fontSize": "13px",
+                       style={"color": "#6b7280", "fontSize": "13px",
                               "textAlign": "center", "marginBottom": "0"})
             ])
-        ], style={"backgroundColor": "#3d2000", "border": "1px solid #ffa500"}),
+        ], style={"backgroundColor": "#fffbeb", "border": "1px solid #b45309"}),
         md=4),
     ], className="mb-3")
 
@@ -1339,10 +1291,10 @@ def _answer_table_health(params: dict, query: str) -> html.Div:
         if df.empty:
             return html.Div([
                 html.H6(f"{emoji} {label}",
-                        style={"color": "#aaaaaa", "fontSize": "14px",
+                        style={"color": "#6b7280", "fontSize": "14px",
                                "marginBottom": "8px", "marginTop": "16px"}),
                 html.P("No runs found.",
-                       style={"color": "#555", "fontSize": "13px"})
+                       style={"color": "#6b7280", "fontSize": "13px"})
             ])
 
         rows = []
@@ -1358,7 +1310,7 @@ def _answer_table_health(params: dict, query: str) -> html.Div:
 
         return html.Div([
             html.H6(f"{emoji} {label}",
-                    style={"color": "#ffffff", "fontSize": "14px",
+                    style={"color": "#111827", "fontSize": "14px",
                            "marginBottom": "8px", "marginTop": "16px"}),
             dag.AgGrid(
                 **ag_grid_props(
@@ -1629,7 +1581,7 @@ def _answer_unknown(query: str) -> html.Div:
         html.Br(),
         html.Span(
             "Try questions like:",
-            style={"color": "#cccccc"}
+            style={"color": "#374151"}
         ),
         html.Ul([
             html.Li("Which tables had volume drops last week?"),
@@ -1637,7 +1589,7 @@ def _answer_unknown(query: str) -> html.Div:
             html.Li("How many CRITICAL alerts did we have this month?"),
             html.Li("Is transaction data healthy today?"),
             html.Li("Show me Reconciliation Agent summary for last week"),
-        ], style={"color": "#cccccc", "marginTop": "8px",
+        ], style={"color": "#374151", "marginTop": "8px",
                   "fontSize": "14px"}),
     ], color="secondary", className="mt-3")
 
@@ -1656,18 +1608,18 @@ def _answer_header(title: str, result_count, query: str) -> html.Div:
     )
 
     return html.Div([
-        html.Hr(style={"borderColor": "#444", "marginTop": "16px"}),
+        html.Hr(style={"borderColor": "#e5e7eb", "marginTop": "16px"}),
         html.Div([
             html.Span(
                 f'"{query}"',
-                style={"color": "#aaaaaa", "fontSize": "13px",
+                style={"color": "#6b7280", "fontSize": "13px",
                        "fontStyle": "italic"}
             ),
         ], className="mb-2"),
         html.Div([
             html.H6(
                 title,
-                style={"color": "#ffffff", "fontSize": "15px",
+                style={"color": "#111827", "fontSize": "15px",
                        "fontWeight": "600", "display": "inline",
                        "marginBottom": "0"}
             ),
@@ -1683,7 +1635,7 @@ def _ai_insights_link(bdate: str) -> html.Div:
             f"🤖 Open AI Insights for {bdate} →",
             href  = f"/ai-insights?date={bdate}",
             color = "link",
-            style = {"color": "#4a9edd", "fontSize": "13px",
+            style = {"color": "#2563eb", "fontSize": "13px",
                      "padding": "0", "marginTop": "12px"}
         )
     ])
@@ -1714,14 +1666,14 @@ def toggle_db_refresh(n_clicks, is_paused):
     if new_paused:
         return (
             True,
-            "▶ Resume Auto-Refresh",
+            "Resume Auto-Refresh",
             "success",
             "Auto-refresh paused",
             True,
         )
     return (
         False,
-        "⏸ Pause Auto-Refresh",
+        "Pause Auto-Refresh",
         "secondary",
         "Auto-refreshing every 5 minutes",
         False,

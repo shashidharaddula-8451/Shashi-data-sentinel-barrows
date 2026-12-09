@@ -2,8 +2,21 @@
 
 import os
 import logging
+import sys
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from common.check_catalog import (
+    COLUMN_CHECK_ORDER,
+    TABLE_CHECK_ORDER,
+    IMPLEMENTED_COLUMN_CHECKS,
+    IMPLEMENTED_TABLE_CHECKS,
+)
 
 # ─────────────────────────────────────────────
 # DATABRICKS CONNECTION
@@ -12,6 +25,10 @@ logger = logging.getLogger(__name__)
 DATABRICKS_HOST = os.environ.get("DATABRICKS_HOST", "").rstrip("/")
 DATABRICKS_TOKEN = os.environ.get("DATABRICKS_TOKEN", "")
 HTTP_PATH = os.environ.get("DATABRICKS_HTTP_PATH", "")
+DATA_SENTINEL_JOB_VIEWERS = os.environ.get("DATA_SENTINEL_JOB_VIEWERS", "")
+# Who may change the Agents per Domain switches (comma-separated emails).
+# Default keeps the page locked to the current owners if app.yaml omits it.
+DATA_SENTINEL_ADMINS = os.environ.get("DATA_SENTINEL_ADMINS", "s819534@8451.com,t371193@8451.com,r543435@8451.com")
 
 # ─────────────────────────────────────────────
 # CATALOG AND SCHEMA
@@ -19,6 +36,13 @@ HTTP_PATH = os.environ.get("DATABRICKS_HTTP_PATH", "")
 
 TARGET_CATALOG = os.environ.get("TARGET_CATALOG", "learning_dev")
 TARGET_SCHEMA = os.environ.get("TARGET_SCHEMA", "s819534")
+
+if str(TARGET_CATALOG or "").strip().lower().endswith("_prd"):
+    logger.error(
+        "Unsafe configuration: TARGET_CATALOG=%s points to a production catalog. "
+        "All config writes will be refused.",
+        TARGET_CATALOG,
+    )
 
 # ─────────────────────────────────────────────
 # TABLE REFERENCES
@@ -69,47 +93,37 @@ THRESHOLD_UNITS = [
 ]
 
 TABLE_LEVEL_VALIDATIONS = [
-    "SCHEMA_CONFORMANCE",
-    "VOLUME_ANOMALY",
-    "DUPLICATE_INGESTION",
-    "PARTITION_FRESHNESS",
-    "JOB_FAILURE",
-    "FILE_COMPLETENESS"
+    c for c in TABLE_CHECK_ORDER
+    if c in IMPLEMENTED_TABLE_CHECKS
 ]
-
-# Validations that stay in the lists above but are NOT shown in the UI because the
-# Agent 1 notebooks have no logic for them yet. Remove a name from this set once
-# its logic exists in 01_baseline_computation / 02_validation_agent.
-HIDDEN_VALIDATIONS = {
-    "JOB_FAILURE",
-    "FILE_COMPLETENESS",
-}
 
 COLUMN_LEVEL_VALIDATIONS = [
-    "NULL_SPIKE",
-    "NUMERIC_RANGE",
-    "REFERENTIAL_INTEGRITY",
-    "CATEGORICAL_DOMAIN",
-    "FORMAT_PATTERN",
-    "DATE_VALIDITY",
-    "DISTRIBUTION_DRIFT",
-    "CROSS_COLUMN_CONSISTENCY",
-    "CARDINALITY_DRIFT"
+    c for c in COLUMN_CHECK_ORDER
+    if c in IMPLEMENTED_COLUMN_CHECKS
 ]
 
-# LEGACY: the wizard no longer reads these maps for column-check availability.
-# Which checks apply to a column is decided by admin_ui/components/column_check_rules.py
-# (data type + column name + optional data profile). Kept for older imports only.
 COLUMN_CHECKS_BY_TYPE = {
-    "STRING":    ["NULL_SPIKE", "FORMAT_PATTERN", "CATEGORICAL_DOMAIN", "CARDINALITY_DRIFT",
-                  "DATE_VALIDITY", "REFERENTIAL_INTEGRITY", "CROSS_COLUMN_CONSISTENCY"],
-    "INTEGER":   ["NULL_SPIKE", "NUMERIC_RANGE", "DISTRIBUTION_DRIFT", "CATEGORICAL_DOMAIN",
-                  "CARDINALITY_DRIFT", "REFERENTIAL_INTEGRITY", "CROSS_COLUMN_CONSISTENCY"],
-    "DECIMAL":   ["NULL_SPIKE", "NUMERIC_RANGE", "DISTRIBUTION_DRIFT", "CROSS_COLUMN_CONSISTENCY"],
-    "BOOLEAN":   ["NULL_SPIKE", "DISTRIBUTION_DRIFT"],
-    "DATETIME":  ["NULL_SPIKE", "DATE_VALIDITY", "CROSS_COLUMN_CONSISTENCY"],
-    "COMPLEX":   ["NULL_SPIKE"],
-    "DEFAULT":   ["NULL_SPIKE"],
+    "STRING": [
+        "NULL_SPIKE", "CATEGORICAL_DOMAIN", "CARDINALITY_DRIFT",
+    ],
+    "INTEGER": [
+        "NULL_SPIKE", "NUMERIC_RANGE", "CATEGORICAL_DOMAIN", "CARDINALITY_DRIFT",
+    ],
+    "DECIMAL": [
+        "NULL_SPIKE", "NUMERIC_RANGE",
+    ],
+    "BOOLEAN": [
+        "NULL_SPIKE", "CATEGORICAL_DOMAIN",
+    ],
+    "DATETIME": [
+        "NULL_SPIKE",
+    ],
+    "COMPLEX": [
+        "NULL_SPIKE",
+    ],
+    "DEFAULT": [
+        "NULL_SPIKE",
+    ],
 }
 
 TYPE_FAMILY = {
@@ -121,17 +135,9 @@ TYPE_FAMILY = {
     "DATE": "DATETIME", "TIMESTAMP": "DATETIME", "TIMESTAMP_NTZ": "DATETIME",
 }
 
-ID_COLUMN_CHECKS = ["NULL_SPIKE", "FORMAT_PATTERN", "CARDINALITY_DRIFT", "REFERENTIAL_INTEGRITY"]
-ID_NAME_REGEX = r"^(id)$|(Id|_id|_ID|_key|_KEY)$"
+ID_COLUMN_CHECKS = ["NULL_SPIKE", "CARDINALITY_DRIFT"]
 
-# Validations for complex / JSON / nested columns (MAP, STRUCT, ARRAY, JSON strings)
-COMPLEX_COLUMN_VALIDATIONS = [
-    "NULL_SPIKE",
-    "JSON_VALID",
-    "SCHEMA_DRIFT",
-    "NESTED_NULL_RATE",
-    "KEY_CARDINALITY",
-]
+ID_NAME_REGEX = r"^(id)$|(Id|_id|_ID|_key|_KEY)$"
 
 # ─────────────────────────────────────────────
 # CONFIG VALIDATION

@@ -1,0 +1,63 @@
+{
+  "name": "agent1-validation-range",
+  "max_concurrent_runs": 1,
+  "email_notifications": {
+    "on_failure": [
+      "{{NOTIFY_EMAIL}}"
+    ]
+  },
+  "tasks": [
+    {
+      "task_key": "validate_each_date",
+      "for_each_task": {
+        "inputs": "{{job.parameters.dates}}",
+        "concurrency": 1,
+        "task": {
+          "task_key": "validate_one_date",
+          "description": "Set run_job_task.job_id to the existing agent1-validation job ID per environment.",
+          "run_job_task": {
+            "job_id": "@agent1-validation",
+            "job_parameters": {
+              "catalog": "{{job.parameters.catalog}}",
+              "schema": "{{job.parameters.schema}}",
+              "fqn": "{{job.parameters.fqn}}",
+              "business_date": "{{input}}",
+              "trigger_source": "MANUAL",
+              "run_type": "MANUAL",
+              "job_id": "{{job.id}}",
+              "job_run_id": "{{job.run_id}}",
+              "pipeline_run_id": "{{job.run_id}}",
+              "parent_job_id": "{{job.id}}",
+              "parent_job_run_id": "{{job.run_id}}"
+            }
+          }
+        }
+      },
+      "max_retries": 1,
+      "min_retry_interval_millis": 120000,
+      "retry_on_timeout": false
+    }
+  ],
+  "parameters": [
+    {
+      "name": "catalog",
+      "default": "learning_dev"
+    },
+    {
+      "name": "schema",
+      "default": "s819534"
+    },
+    {
+      "name": "fqn",
+      "default": ""
+    },
+    {
+      "name": "dates",
+      "default": "[]"
+    },
+    {
+      "name": "trigger_source",
+      "default": "MANUAL"
+    }
+  ]
+}

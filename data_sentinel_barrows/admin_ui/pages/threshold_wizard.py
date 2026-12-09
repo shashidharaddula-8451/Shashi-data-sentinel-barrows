@@ -3,11 +3,13 @@
 import dash
 from dash import dcc, html, Input, Output, State, callback, ALL, ctx
 import dash_bootstrap_components as dbc
+from components.layout_kit import section as wiz_section
 from db.connection import execute_query, execute_write
 from config.settings import TARGET_CATALOG, TARGET_SCHEMA
 from components.alerts import error_alert, success_alert, warning_alert
 from datetime import date, timedelta
 import logging
+from common.check_catalog import LABELS as CHECK_LABELS, canonical_check_name, threshold_unit as catalog_threshold_unit
 
 logger = logging.getLogger(__name__)
 
@@ -23,14 +25,14 @@ PREFIX = f"{TARGET_CATALOG}.{TARGET_SCHEMA}."
 
 PAGE_BG       = "#f8f9fa"
 CARD_BG       = "#ffffff"
-CARD_SHADOW   = "0 2px 8px rgba(0,0,0,0.08)"
+CARD_SHADOW   = "0 1px 2px rgba(15,23,42,0.04), 0 14px 34px -18px rgba(15,23,42,0.20)"
 TEXT_PRIMARY  = "#212529"
 TEXT_MUTED    = "#6c757d"
 TEXT_HEADING  = "#343a40"
-BORDER_COLOR  = "#dee2e6"
-STEP_ACTIVE   = "#0d6efd"
+BORDER_COLOR  = "#e5e7eb"
+STEP_ACTIVE   = "#542082"
 STEP_COMPLETE = "#198754"
-STEP_INACTIVE = "#adb5bd"
+STEP_INACTIVE = "#6b7280"
 WIZARD_WIDTH  = {"maxWidth": "960px", "margin": "0 auto"}
 
 CARD_STYLE = {
@@ -60,6 +62,18 @@ STEPS = [
     {"num": 3, "label": "Impact Preview"},
     {"num": 4, "label": "Review & Apply"},
 ]
+NO_THRESHOLD_CHECKS = {"SCHEMA_CONFORMANCE"}
+
+
+def _check_type_label(check_type: str) -> str:
+    raw = canonical_check_name(check_type)
+    if not raw:
+        return "—"
+    return CHECK_LABELS.get(raw, raw.replace("_", " ").title())
+
+
+def _threshold_unit(check_type: str) -> str:
+    return str(catalog_threshold_unit(check_type) or "%")
 
 # ── Progress bar ───────────────────────────────────────────────────────────
 
@@ -160,7 +174,7 @@ def build_progress_bar(current_step: int) -> html.Div:
 
 # ── Layout ─────────────────────────────────────────────────────────────────
 
-def layout():
+def layout(**kwargs):
     return html.Div(id="tw-wizard-page", children=[
 
         # Fixed page background
@@ -170,7 +184,7 @@ def layout():
             "left"           : 0,
             "right"          : 0,
             "bottom"         : 0,
-            "backgroundColor": PAGE_BG,
+            "backgroundColor": "transparent",
             "zIndex"         : -1,
         }),
 
@@ -206,7 +220,7 @@ def layout():
             # Header
             html.Div([
                 html.H2(
-                    "⚙️ Threshold Management Wizard",
+                    "Threshold Management Wizard",
                     style={
                         "color"       : TEXT_HEADING,
                         "fontWeight"  : "700",
@@ -237,7 +251,7 @@ def layout():
 
         ], style={**WIZARD_WIDTH, "padding": "0 16px 60px"}),
 
-    ], style={"backgroundColor": PAGE_BG, "minHeight": "100vh"})
+    ], style={"backgroundColor": "transparent", "minHeight": "100vh"})
 
 
 # ── Step 1 — Select Scope ──────────────────────────────────────────────────
@@ -275,11 +289,15 @@ def build_step1() -> html.Div:
             ORDER BY 1
         """)
         all_checks = set(
-            df_col_checks["check_type"].tolist() +
-            df_tbl_checks["check_type"].tolist()
+            canonical_check_name(c)
+            for c in (
+                df_col_checks["check_type"].tolist() +
+                df_tbl_checks["check_type"].tolist()
+            )
+            if str(c or "").strip()
         )
         check_options = [
-            {"label": c, "value": c}
+            {"label": _check_type_label(c), "value": c}
             for c in sorted(all_checks)
         ]
     except Exception as e:
@@ -298,7 +316,7 @@ def build_step1() -> html.Div:
             ),
         ], style={"marginBottom": "24px"}),
 
-        html.Div([
+        wiz_section("What to update", "Pick a table, a check type, or both.", [
 
             # Scope type
             dbc.Row([
@@ -372,7 +390,9 @@ def build_step1() -> html.Div:
                 ], md=6),
             ], className="mb-3"),
 
-            # Impact preview window
+        ], num=1),
+
+        wiz_section("Impact preview", "How far back we look to estimate which alerts would change.", [
             dbc.Row([
                 dbc.Col([
                     html.Label("Impact Preview Window", style=LABEL_STYLE),
@@ -394,7 +414,7 @@ def build_step1() -> html.Div:
                 ], md=6),
             ], className="mb-3"),
 
-        ], style=CARD_STYLE),
+        ], num=2),
 
         _nav_buttons_tw(step=1, show_back=False),
     ])
@@ -418,6 +438,9 @@ def build_step2(scope: dict, current_thresholds: list) -> html.Div:
 
     def threshold_row(t, i):
         row_id = t["row_id"]
+        check_type = canonical_check_name(t.get("check_type"))
+        no_threshold = check_type in NO_THRESHOLD_CHECKS
+        unit = _threshold_unit(check_type)
         return html.Div([
             dbc.Row([
                 # Table name
@@ -440,7 +463,7 @@ def build_step2(scope: dict, current_thresholds: list) -> html.Div:
                 # Check type
                 dbc.Col([
                     dbc.Badge(
-                        t.get("check_type", "—"),
+                        _check_type_label(check_type),
                         color    = "light",
                         text_color= "dark",
                         style    = {"fontSize": "11px"}
@@ -449,50 +472,52 @@ def build_step2(scope: dict, current_thresholds: list) -> html.Div:
                 # Current warn
                 dbc.Col([
                     html.Small(
-                        f"Current: "
-                        f"{t.get('current_warn','—')}%",
-                        style={"color": TEXT_MUTED,
-                               "fontSize": "11px"}
+                        "No threshold"
+                        if no_threshold
+                        else f"Current: {t.get('current_warn','—')} {unit}",
+                        style={"color": TEXT_MUTED, "fontSize": "11px"},
                     ),
                     dbc.Input(
-                        id          = {"type": "tw-warn-input",
-                                       "index": row_id},
-                        value       = t.get("current_warn"),
-                        type        = "number",
-                        min         = 0,
-                        max         = 100,
-                        placeholder = "Warn %",
-                        style       = {
+                        id={"type": "tw-warn-input", "index": row_id},
+                        value=None if no_threshold else t.get("current_warn"),
+                        type="number",
+                        min=0,
+                        max=None if unit.lower() == "days" else 100,
+                        placeholder=f"Warn {unit}",
+                        disabled=no_threshold,
+                        style={
                             "backgroundColor": "#ffffff",
-                            "color"          : TEXT_PRIMARY,
-                            "border"         : f"1px solid {BORDER_COLOR}",
-                            "fontSize"       : "13px",
-                            "marginTop"      : "4px",
+                            "color": TEXT_PRIMARY,
+                            "border": f"1px solid {BORDER_COLOR}",
+                            "fontSize": "13px",
+                            "marginTop": "4px",
+                            "display": "none" if no_threshold else "block",
                         },
                     ),
                 ], md=2),
                 # Current crit
                 dbc.Col([
                     html.Small(
-                        f"Current: "
-                        f"{t.get('current_crit','—')}%",
-                        style={"color": TEXT_MUTED,
-                               "fontSize": "11px"}
+                        "No threshold"
+                        if no_threshold
+                        else f"Current: {t.get('current_crit','—')} {unit}",
+                        style={"color": TEXT_MUTED, "fontSize": "11px"},
                     ),
                     dbc.Input(
-                        id          = {"type": "tw-crit-input",
-                                       "index": row_id},
-                        value       = t.get("current_crit"),
-                        type        = "number",
-                        min         = 0,
-                        max         = 100,
-                        placeholder = "Crit %",
-                        style       = {
+                        id={"type": "tw-crit-input", "index": row_id},
+                        value=None if no_threshold else t.get("current_crit"),
+                        type="number",
+                        min=0,
+                        max=None if unit.lower() == "days" else 100,
+                        placeholder=f"Crit {unit}",
+                        disabled=no_threshold,
+                        style={
                             "backgroundColor": "#ffffff",
-                            "color"          : TEXT_PRIMARY,
-                            "border"         : f"1px solid {BORDER_COLOR}",
-                            "fontSize"       : "13px",
-                            "marginTop"      : "4px",
+                            "color": TEXT_PRIMARY,
+                            "border": f"1px solid {BORDER_COLOR}",
+                            "fontSize": "13px",
+                            "marginTop": "4px",
+                            "display": "none" if no_threshold else "block",
                         },
                     ),
                 ], md=2),
@@ -507,12 +532,6 @@ def build_step2(scope: dict, current_thresholds: list) -> html.Div:
         if not checks:
             return html.Div()
         return html.Div([
-            html.H6(
-                f"{level_icon} {title}",
-                style={"color"       : TEXT_HEADING,
-                       "fontWeight"  : "700",
-                       "marginBottom": "12px"}
-            ),
             html.Div([
                 # Header
                 html.Div([
@@ -526,10 +545,10 @@ def build_step2(scope: dict, current_thresholds: list) -> html.Div:
                         dbc.Col(html.Small("Check Type",
                             style={**MUTED_STYLE,
                                    "fontWeight": "600"}), md=2),
-                        dbc.Col(html.Small("New Warn %",
+                        dbc.Col(html.Small("New Warning",
                             style={**MUTED_STYLE,
                                    "fontWeight": "600"}), md=2),
-                        dbc.Col(html.Small("New Crit %",
+                        dbc.Col(html.Small("New Critical %",
                             style={**MUTED_STYLE,
                                    "fontWeight": "600"}), md=2),
                     ])
@@ -562,28 +581,27 @@ def build_step2(scope: dict, current_thresholds: list) -> html.Div:
                            "marginBottom": "4px"}),
             html.P(
                 f"Editing thresholds for: {scope_desc}. "
-                f"Change the warn and critical percentages below.",
+                "Change warn/critical thresholds below "
+                "(percent for Duplicate Check, days for Partition Freshness).",
                 style=MUTED_STYLE
             ),
         ], style={"marginBottom": "24px"}),
 
         html.Div([
             dbc.Alert([
-                html.Strong("ℹ️ How to edit: "),
+                html.Strong("How to edit: "),
                 html.Span(
-                    "Update the Warn % and Crit % fields. "
+                    "Update the Warning and Critical fields. "
                     "Leave blank to keep current value. "
-                    "Warn should always be lower than Crit."
+                    "Warning should always be lower than Critical."
                 ),
             ], color="info", className="mb-4"),
 
-            section(
-                "Column-Level Checks", col_checks, "🔢"
-            ),
-            section(
-                "Table-Level Checks", tbl_checks, "🏷️"
-            ),
-        ], style={**CARD_STYLE}),
+            wiz_section("Column-level checks", "One row per column and check.",
+                        section("Column-Level Checks", col_checks, ""), num=1) if col_checks else None,
+            wiz_section("Table-level checks", "One row per table and check.",
+                        section("Table-Level Checks", tbl_checks, ""), num=2 if col_checks else 1) if tbl_checks else None,
+        ]),
 
         _nav_buttons_tw(step=2, show_back=True),
     ])
@@ -599,7 +617,7 @@ def build_step3(
 ) -> html.Div:
 
     fqn_filter = scope.get("fqn")
-    check_filter = scope.get("check_type")
+    check_filter = canonical_check_name(scope.get("check_type"))
     since = str(date.today() - timedelta(days=preview_days))
 
     # Build where clause for validation results
@@ -612,7 +630,14 @@ def build_step3(
         where_params["fqn_filter"] = fqn_filter
     if check_filter:
         where_parts.append(
-            "check_type = :check_filter"
+            """UPPER(TRIM(check_type)) IN (
+                UPPER(TRIM(:check_filter)),
+                CASE
+                    WHEN UPPER(TRIM(:check_filter)) = 'SCHEMA_CONFORMANCE'
+                    THEN 'SCHEMA_DRIFT'
+                    ELSE UPPER(TRIM(:check_filter))
+                END
+            )"""
         )
         where_params["check_filter"] = check_filter
     where_str = " AND ".join(where_parts)
@@ -660,6 +685,9 @@ def build_step3(
         t["row_id"]: t for t in new_thresholds
     }
 
+    if "check_type" in df.columns:
+        df["check_type"] = df["check_type"].map(canonical_check_name)
+
     # Count current outcomes
     current_pass  = int((df["check_status"] == "PASS").sum())
     current_warn  = int((df["check_status"] == "WARNING").sum())
@@ -672,7 +700,7 @@ def build_step3(
     # Build check_type → new thresholds map
     check_thresh = {}
     for t in new_thresholds:
-        ct = t.get("check_type")
+        ct = canonical_check_name(t.get("check_type"))
         if ct:
             if ct not in check_thresh:
                 check_thresh[ct] = {
@@ -681,7 +709,7 @@ def build_step3(
                 }
 
     def simulate_status(row):
-        ct   = row.get("check_type")
+        ct   = canonical_check_name(row.get("check_type"))
         dev  = row.get("deviation_percentage")
         obs  = row.get("observed_value")
 
@@ -828,9 +856,10 @@ def build_step3(
         ], style={"marginBottom": "24px"}),
 
         html.Div([
+          wiz_section("Projected outcome", "Past results re-scored with the new thresholds.", [
             # Verdict banner
             dbc.Alert(
-                f"{verdict_icon}  {verdict_text}",
+                f"{verdict_text}",
                 color     = verdict_color,
                 className = "mb-4",
             ),
@@ -838,24 +867,21 @@ def build_step3(
             # Impact cards
             dbc.Row([
                 dbc.Col(impact_card(
-                    "🔴 CRITICAL",
+                    "CRITICAL",
                     current_crit, new_crit, d_crit, "#dc3545"
                 ), md=4),
                 dbc.Col(impact_card(
-                    "🟡 WARNING",
-                    current_warn, new_warn, d_warn, "#ffa500"
+                    "WARNING",
+                    current_warn, new_warn, d_warn, "#b45309"
                 ), md=4),
                 dbc.Col(impact_card(
-                    "🟢 PASS",
+                    "PASS",
                     current_pass, new_pass, d_pass, "#198754"
                 ), md=4),
-            ], className="mb-4"),
+            ], className="mb-2"),
+          ], num=1),
 
-            # Summary table
-            html.H6("Threshold Changes Summary",
-                    style={"color"       : TEXT_HEADING,
-                           "fontWeight"  : "700",
-                           "marginBottom": "12px"}),
+          wiz_section("Threshold changes", "Old and new values side by side. Changed values are blue.", [
             html.Div([
                 html.Div([
                     dbc.Row([
@@ -865,16 +891,16 @@ def build_step3(
                         dbc.Col(html.Small("Column",
                             style={**MUTED_STYLE,
                                    "fontWeight": "600"}), md=2),
-                        dbc.Col(html.Small("Old Warn",
+                        dbc.Col(html.Small("Old Warning",
                             style={**MUTED_STYLE,
                                    "fontWeight": "600"}), md=2),
-                        dbc.Col(html.Small("New Warn",
+                        dbc.Col(html.Small("New Warning",
                             style={**MUTED_STYLE,
                                    "fontWeight": "600"}), md=2),
-                        dbc.Col(html.Small("Old Crit",
+                        dbc.Col(html.Small("Old Critical",
                             style={**MUTED_STYLE,
                                    "fontWeight": "600"}), md=2),
-                        dbc.Col(html.Small("New Crit",
+                        dbc.Col(html.Small("New Critical",
                             style={**MUTED_STYLE,
                                    "fontWeight": "600"}), md=1),
                     ])
@@ -960,7 +986,8 @@ def build_step3(
                     "overflowY"   : "auto",
                 }),
             ]),
-        ], style=CARD_STYLE),
+          ], num=2),
+        ]),
 
         _nav_buttons_tw(step=3, show_back=True),
     ])
@@ -1056,11 +1083,7 @@ def build_step4(
             ),
         ], style={"marginBottom": "24px"}),
 
-        html.Div([
-            html.H6("Summary",
-                    style={"color"       : TEXT_HEADING,
-                           "fontWeight"  : "700",
-                           "marginBottom": "16px"}),
+        wiz_section("Summary", "What will be changed when you apply.", [
             srow("Scope",           scope_desc),
             srow("Records Changed", str(changes_count),
                  STEP_ACTIVE),
@@ -1070,12 +1093,12 @@ def build_step4(
                            "margin"     : "16px 0"}),
 
             dbc.Alert(
-                "⚠️ This will immediately update thresholds in the "
+                "This will immediately update thresholds in the "
                 "validation registry. Next validation run will use "
                 "the new values.",
                 color="warning", className="mb-0"
             ),
-        ], style={**CARD_STYLE, "marginBottom": "24px"}),
+        ], num=1),
 
         dbc.Row([
             dbc.Col([
@@ -1141,13 +1164,14 @@ def _scope_description(scope: dict) -> str:
     fqn        = scope.get("fqn", "")
     table_name = fqn.split(".")[-1] if fqn else "All Tables"
     check_type = scope.get("check_type", "All Checks")
+    check_label = _check_type_label(check_type) if check_type and check_type != "All Checks" else "All Checks"
 
     if scope_type == "table_all":
         return f"{table_name} — All Checks"
     if scope_type == "table_check":
-        return f"{table_name} — {check_type}"
+        return f"{table_name} — {check_label}"
     if scope_type == "all_check":
-        return f"All Tables — {check_type}"
+        return f"All Tables — {check_label}"
     return "All Tables — All Checks"
 
 
@@ -1157,7 +1181,7 @@ def _load_thresholds(scope: dict) -> list:
     table validation registries based on scope.
     """
     fqn          = scope.get("fqn")
-    check_type   = scope.get("check_type")
+    check_type   = canonical_check_name(scope.get("check_type"))
     check_level  = scope.get("check_level", "both")
     rows         = []
 
@@ -1173,7 +1197,14 @@ def _load_thresholds(scope: dict) -> list:
                 where_params["fqn"] = fqn
             if check_type:
                 where_parts.append(
-                    "validation_name = :check_type"
+                    """UPPER(TRIM(validation_name)) IN (
+                        UPPER(TRIM(:check_type)),
+                        CASE
+                            WHEN UPPER(TRIM(:check_type)) = 'SCHEMA_CONFORMANCE'
+                            THEN 'SCHEMA_DRIFT'
+                            ELSE UPPER(TRIM(:check_type))
+                        END
+                    )"""
                 )
                 where_params["check_type"] = check_type
             where_str = " AND ".join(where_parts)
@@ -1186,6 +1217,7 @@ def _load_thresholds(scope: dict) -> list:
                     validation_name      AS check_type,
                     warning_threshold    AS current_warn,
                     critical_threshold   AS current_crit,
+                    custom_parameters,
                     is_active
                 FROM {PREFIX}uc1_column_validation_registry_b
                 WHERE {where_str}
@@ -1195,6 +1227,13 @@ def _load_thresholds(scope: dict) -> list:
                          validation_name
             """, where_params)
             for _, r in df.iterrows():
+                col_name = str(r.get("column_name", "—"))
+                if canonical_check_name(r["check_type"]) == "CROSS_COLUMN_CONSISTENCY":
+                    try:
+                        parsed = json.loads(str(r.get("custom_parameters") or "{}"))
+                    except Exception:
+                        parsed = {}
+                    col_name = str(parsed.get("rule_label") or col_name or "—")
                 rows.append({
                     "row_id"      : str(r["row_id"]),
                     "level"       : "column",
@@ -1202,8 +1241,8 @@ def _load_thresholds(scope: dict) -> list:
                         r["fully_qualified_name"]
                     ).split(".")[-1],
                     "fqn"         : str(r["fully_qualified_name"]),
-                    "column_name" : str(r.get("column_name", "—")),
-                    "check_type"  : str(r["check_type"]),
+                    "column_name" : col_name,
+                    "check_type"  : canonical_check_name(r["check_type"]),
                     "current_warn": (
                         float(r["current_warn"])
                         if r["current_warn"] is not None else None
@@ -1222,6 +1261,13 @@ def _load_thresholds(scope: dict) -> list:
                     ),
                 })
             for _, r in df.iterrows():
+                col_name = str(r.get("column_name", "—"))
+                if canonical_check_name(r["check_type"]) == "CROSS_COLUMN_CONSISTENCY":
+                    try:
+                        parsed = json.loads(str(r.get("custom_parameters") or "{}"))
+                    except Exception:
+                        parsed = {}
+                    col_name = str(parsed.get("rule_label") or col_name or "—")
                 rows.append({
                     "row_id"      : str(r["row_id"]),
                     "level"       : "column",
@@ -1229,8 +1275,8 @@ def _load_thresholds(scope: dict) -> list:
                         r["fully_qualified_name"]
                     ).split(".")[-1],
                     "fqn"         : str(r["fully_qualified_name"]),
-                    "column_name" : str(r.get("column_name", "—")),
-                    "check_type"  : str(r["check_type"]),
+                    "column_name" : col_name,
+                    "check_type"  : canonical_check_name(r["check_type"]),
                     "current_warn": (
                         float(r["current_warn"])
                         if r["current_warn"] is not None else None
@@ -1263,7 +1309,14 @@ def _load_thresholds(scope: dict) -> list:
                 where_params["fqn"] = fqn
             if check_type:
                 where_parts.append(
-                    "validation_name = :check_type"
+                    """UPPER(TRIM(validation_name)) IN (
+                        UPPER(TRIM(:check_type)),
+                        CASE
+                            WHEN UPPER(TRIM(:check_type)) = 'SCHEMA_CONFORMANCE'
+                            THEN 'SCHEMA_DRIFT'
+                            ELSE UPPER(TRIM(:check_type))
+                        END
+                    )"""
                 )
                 where_params["check_type"] = check_type
             where_str = " AND ".join(where_parts)
@@ -1291,7 +1344,7 @@ def _load_thresholds(scope: dict) -> list:
                     ).split(".")[-1],
                     "fqn"         : str(r["fully_qualified_name"]),
                     "column_name" : "—",
-                    "check_type"  : str(r["check_type"]),
+                    "check_type"  : canonical_check_name(r["check_type"]),
                     "current_warn": (
                         float(r["current_warn"])
                         if r["current_warn"] is not None else None

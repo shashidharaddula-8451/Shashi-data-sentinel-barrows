@@ -7,10 +7,10 @@ import dash_ag_grid as dag
 import uuid
 import logging
 import pandas as pd
-from databricks.sdk import WorkspaceClient
-from db.connection import execute_query, execute_write, validate_identifier
+from datetime import datetime
+from db.connection import execute_query, execute_write, validate_identifier, get_connection
+from db.schema_check import get_schema_snapshot, table_has_column
 from db.queries import (
-    get_all_registered_tables,
     get_table_by_fqn,
     insert_table_registry,
     toggle_table_active_status
@@ -21,45 +21,19 @@ from config.settings import (
     INGESTION_FREQUENCIES,
     TARGET_CATALOG,
     TARGET_SCHEMA
-    ,DATABRICKS_HOST
-    ,DATABRICKS_TOKEN
 )
 from components.alerts import (
     success_alert, error_alert,
     AG_GRID_DEFAULT_COL_DEF, AG_GRID_THEME,
 )
+from utils.config_change_log import write_config_change_log
+from common.schedule import IST_ZONE as SCHEDULE_IST_ZONE, describe as describe_schedule, next_runs as schedule_next_runs, normalize as normalize_schedule
 
 logger = logging.getLogger(__name__)
 
 dash.register_page(__name__, path="/table-registry", name="Table Registry")
 
-
-def _workspace_client_pat() -> WorkspaceClient:
-    return WorkspaceClient(
-        host=DATABRICKS_HOST,
-        token=DATABRICKS_TOKEN,
-        auth_type="pat",
-    )
-
-
-def _baseline_run_badge(run_id) -> str:
-    if run_id in (None, "", "nan"):
-        return "—"
-    try:
-        w = _workspace_client_pat()
-        run = w.jobs.get_run(run_id=int(run_id))
-        state = getattr(run, "state", None)
-        life_raw = getattr(state, "life_cycle_state", None) if state is not None else None
-        result_raw = getattr(state, "result_state", None) if state is not None else None
-        life = getattr(life_raw, "value", str(life_raw or ""))
-        result = getattr(result_raw, "value", str(result_raw or ""))
-        if life in {"PENDING", "RUNNING", "QUEUED", "BLOCKED"}:
-            return f"{life}"
-        if result:
-            return f"{life}/{result}"
-        return life or "UNKNOWN"
-    except Exception as e:
-        return f"ERROR: {str(e)[:40]}"
+TABLE_REGISTRY_FQN = f"{TARGET_CATALOG}.{TARGET_SCHEMA}.uc1_table_registry_b"
 
 
 # ── Layout ────────────────────────────────────────────────────────────────
@@ -76,7 +50,7 @@ layout = dbc.Container([
     html.Div(id="table-registry-alert"),
 
     # ── Registered Tables ──
-    dcc.Loading(id="table-reg-loading", type="circle", color="#00c851", children=[
+    dcc.Loading(id="table-reg-loading", type="circle", color="#047857", children=[
     dbc.Card([
         dbc.CardHeader(
             dbc.Row([
@@ -104,21 +78,24 @@ layout = dbc.Container([
                     {"field": "source_type",                     "headerName": "Source Type",    "width": 110},
                     {"field": "ingestion_pattern",               "headerName": "Pattern",        "width": 120},
                     {"field": "ingestion_frequency",             "headerName": "Frequency",      "width": 110},
+                    {"field": "schedule_status",                 "headerName": "Schedule",       "width": 100},
+                    {"field": "schedule_summary",                "headerName": "Schedule Window","width": 260},
+                    {"field": "next_check_ist",                  "headerName": "Next Check (IST)","width": 170},
                     {"field": "partition_column",                "headerName": "Partition Col",  "width": 130},
                     {"field": "business_date_column",            "headerName": "Biz Date Col",   "width": 130},
                     {"field": "expected_arrival_window_minutes", "headerName": "Arrival (min)",  "width": 110},
                     {"field": "is_active",                       "headerName": "Active",         "width": 85},
                     {"field": "registered_by",                   "headerName": "Registered By",  "width": 120},
                     {"field": "registered_timestamp",            "headerName": "Registered",     "width": 160},
-                    {"field": "baseline_run_status",             "headerName": "Baseline Run",   "width": 180},
-                    {"field": "latest_baseline_window",          "headerName": "Latest Window",  "width": 200},
+                    {"field": "last_modified_timestamp",         "headerName": "Last modified",  "width": 160},
                 ],
                 rowData=[],
                 defaultColDef=AG_GRID_DEFAULT_COL_DEF,
                 className=AG_GRID_THEME,
                 dashGridOptions={
                     "pagination": True,
-                    "paginationPageSize": 10,
+                    "paginationPageSize": 5,
+                    "paginationPageSizeSelector": False,
                     "animateRows": True,
                     "rowSelection": "single",
                     "rowHeight": 40,
@@ -143,8 +120,8 @@ layout = dbc.Container([
                         placeholder="Loading...",
                         clearable=False,
                         style={
-                            "backgroundColor": "#2b2b2b",
-                            "color": "#ffffff"
+                            "backgroundColor": "#ffffff",
+                            "color": "#111827"
                         }
                     )
                 ], md=4),
@@ -156,8 +133,8 @@ layout = dbc.Container([
                         clearable=False,
                         disabled=True,
                         style={
-                            "backgroundColor": "#2b2b2b",
-                            "color": "#ffffff"
+                            "backgroundColor": "#ffffff",
+                            "color": "#111827"
                         }
                     )
                 ], md=4),
@@ -169,8 +146,8 @@ layout = dbc.Container([
                         clearable=False,
                         disabled=True,
                         style={
-                            "backgroundColor": "#2b2b2b",
-                            "color": "#ffffff"
+                            "backgroundColor": "#ffffff",
+                            "color": "#111827"
                         }
                     )
                 ], md=4),
@@ -188,8 +165,8 @@ layout = dbc.Container([
                         placeholder="Select source type...",
                         clearable=False,
                         style={
-                            "backgroundColor": "#2b2b2b",
-                            "color": "#ffffff"
+                            "backgroundColor": "#ffffff",
+                            "color": "#111827"
                         }
                     )
                 ], md=4),
@@ -204,8 +181,8 @@ layout = dbc.Container([
                         placeholder="Select pattern...",
                         clearable=False,
                         style={
-                            "backgroundColor": "#2b2b2b",
-                            "color": "#ffffff"
+                            "backgroundColor": "#ffffff",
+                            "color": "#111827"
                         }
                     )
                 ], md=4),
@@ -220,8 +197,8 @@ layout = dbc.Container([
                         placeholder="Select frequency...",
                         clearable=False,
                         style={
-                            "backgroundColor": "#2b2b2b",
-                            "color": "#ffffff"
+                            "backgroundColor": "#ffffff",
+                            "color": "#111827"
                         }
                     )
                 ], md=4),
@@ -236,8 +213,8 @@ layout = dbc.Container([
                         clearable=True,
                         disabled=True,
                         style={
-                            "backgroundColor": "#2b2b2b",
-                            "color": "#ffffff"
+                            "backgroundColor": "#ffffff",
+                            "color": "#111827"
                         }
                     )
                 ], md=4),
@@ -249,8 +226,8 @@ layout = dbc.Container([
                         clearable=True,
                         disabled=True,
                         style={
-                            "backgroundColor": "#2b2b2b",
-                            "color": "#ffffff"
+                            "backgroundColor": "#ffffff",
+                            "color": "#111827"
                         }
                     )
                 ], md=4),
@@ -265,9 +242,9 @@ layout = dbc.Container([
                         placeholder="e.g. 60",
                         min=1,
                         style={
-                            "backgroundColor": "#2b2b2b",
-                            "color": "#ffffff",
-                            "borderColor": "#555"
+                            "backgroundColor": "#ffffff",
+                            "color": "#111827",
+                            "borderColor": "#e5e7eb"
                         }
                     )
                 ], md=4),
@@ -281,9 +258,9 @@ layout = dbc.Container([
                         type="text",
                         placeholder="Your name or email...",
                         style={
-                            "backgroundColor": "#2b2b2b",
-                            "color": "#ffffff",
-                            "borderColor": "#555"
+                            "backgroundColor": "#ffffff",
+                            "color": "#111827",
+                            "borderColor": "#e5e7eb"
                         }
                     )
                 ], md=6),
@@ -294,9 +271,9 @@ layout = dbc.Container([
                         type="text",
                         placeholder="Why is this table being registered...",
                         style={
-                            "backgroundColor": "#2b2b2b",
-                            "color": "#ffffff",
-                            "borderColor": "#555"
+                            "backgroundColor": "#ffffff",
+                            "color": "#111827",
+                            "borderColor": "#e5e7eb"
                         }
                     )
                 ], md=6),
@@ -344,6 +321,79 @@ layout = dbc.Container([
 
 # ── Callbacks ─────────────────────────────────────────────────────────────
 
+def _build_registry_rows(df: pd.DataFrame) -> list:
+    if df is None or df.empty:
+        return []
+    now_ist = datetime.now(SCHEDULE_IST_ZONE)
+    rows = []
+    for _, row in df.iterrows():
+        cfg = normalize_schedule(
+            {
+                "validation_lag_days": row.get("validation_lag_days"),
+                "schedule_enabled": row.get("schedule_enabled"),
+                "schedule_frequency": row.get("schedule_frequency"),
+                "schedule_days": row.get("schedule_days"),
+                "schedule_time": row.get("schedule_time"),
+                "schedule_timezone": row.get("schedule_timezone"),
+                "schedule_notify_on": row.get("schedule_notify_on"),
+                "schedule_start_hour": row.get("schedule_start_hour"),
+            }
+        )
+        nxt = schedule_next_runs(now_ist, cfg, count=1)
+        rec = row.to_dict()
+        rec["schedule_summary"] = describe_schedule(cfg)
+        rec["schedule_status"] = "Enabled" if cfg["schedule_enabled"] else "Paused"
+        rec["next_check_ist"] = nxt[0].strftime("%Y-%m-%d %H:%M") if nxt else "—"
+        rows.append(rec)
+    return rows
+
+
+def _load_registry_df() -> pd.DataFrame:
+    snapshot = get_schema_snapshot()
+    has_job_id = table_has_column("uc1_table_registry_b", "validation_job_id", snapshot)
+    has_job_name = table_has_column("uc1_table_registry_b", "validation_job_name", snapshot)
+    has_job_sync_status = table_has_column("uc1_table_registry_b", "job_sync_status", snapshot)
+    has_job_sync_message = table_has_column("uc1_table_registry_b", "job_sync_message", snapshot)
+    has_job_synced_at = table_has_column("uc1_table_registry_b", "job_synced_at", snapshot)
+    has_last_modified = table_has_column("uc1_table_registry_b", "last_modified_timestamp", snapshot)
+    return execute_query(
+        f"""
+        SELECT
+            table_id,
+            fully_qualified_name,
+            table_catalog,
+            table_schema,
+            table_name,
+            source_type,
+            ingestion_pattern,
+            ingestion_frequency,
+            validation_lag_days,
+            schedule_enabled,
+            schedule_frequency,
+            schedule_days,
+            schedule_time,
+            schedule_timezone,
+            schedule_start_hour,
+            schedule_notify_on,
+            partition_column,
+            business_date_column,
+            expected_arrival_window_minutes,
+            {"validation_job_id" if has_job_id else "CAST(NULL AS BIGINT) AS validation_job_id"},
+            {"validation_job_name" if has_job_name else "CAST(NULL AS STRING) AS validation_job_name"},
+            {"job_sync_status" if has_job_sync_status else "CAST(NULL AS STRING) AS job_sync_status"},
+            {"job_sync_message" if has_job_sync_message else "CAST(NULL AS STRING) AS job_sync_message"},
+            {"job_synced_at" if has_job_synced_at else "CAST(NULL AS TIMESTAMP) AS job_synced_at"},
+            is_active,
+            registered_timestamp,
+            {"last_modified_timestamp" if has_last_modified else "CAST(NULL AS TIMESTAMP) AS last_modified_timestamp"},
+            registered_by,
+            change_reason
+        FROM {TABLE_REGISTRY_FQN}
+        ORDER BY registered_timestamp DESC
+        """
+    )
+
+
 @callback(
     Output("table-registry-grid", "rowData"),
     Input("refresh-table-registry", "n_clicks"),
@@ -351,17 +401,7 @@ layout = dbc.Container([
 )
 def load_registered_tables(n_clicks):
     try:
-        df = execute_query(get_all_registered_tables())
-        if not df.empty:
-            df["baseline_run_status"] = df["last_baseline_run_id"].apply(_baseline_run_badge)
-            def _fmt_window(row):
-                ws = row.get("latest_window_start")
-                we = row.get("latest_window_end")
-                if ws and we:
-                    return f"{str(ws)[:10]} to {str(we)[:10]}"
-                return "—"
-            df["latest_baseline_window"] = df.apply(_fmt_window, axis=1)
-        return df.to_dict("records")
+        return _build_registry_rows(_load_registry_df())
     except Exception as e:
         logger.error(f"Failed to load registered tables: {str(e)}")
         return []
@@ -582,10 +622,10 @@ def register_table(
             change_reason=change_reason or ""
         )
         execute_write(*query)
-        df = execute_query(get_all_registered_tables())
+        df = _load_registry_df()
         return (
             success_alert(f"Table {fqn} registered successfully."),
-            df.to_dict("records")
+            _build_registry_rows(df)
         )
     except Exception as e:
         logger.error(f"Failed to register table: {str(e)}")
@@ -631,15 +671,48 @@ def toggle_table_status(
     row       = selected_rows[0]
     fqn       = row.get("fully_qualified_name", "")
     is_active = triggered == "activate-table-btn"
+    action = "activated" if is_active else "deactivated"
+    log_warning = ""
 
     try:
         execute_write(*toggle_table_active_status(fqn, is_active))
-        df     = execute_query(get_all_registered_tables())
-        action = "activated" if is_active else "deactivated"
+        if not is_active:
+            try:
+                conn = get_connection()
+                try:
+                    tbl = execute_query(*get_table_by_fqn(fqn), conn=conn)
+                    table_id = ""
+                    if tbl is not None and not tbl.empty:
+                        table_id = str(tbl.iloc[0].get("table_id") or "")
+                    write_config_change_log(
+                        conn=conn,
+                        table_id=table_id,
+                        fully_qualified_name=fqn,
+                        change_type="UNREGISTER",
+                        changed_by="table_registry",
+                        change_reason="Deactivated from Table Registry page",
+                        config_before=None,
+                        config_after=None,
+                        changes_summary=[{
+                            "area": "table_settings",
+                            "item": "table",
+                            "field": "is_active",
+                            "old": True,
+                            "new": False,
+                        }],
+                    )
+                finally:
+                    conn.close()
+            except Exception as log_exc:
+                logger.exception("Could not write unregister log for %s", fqn)
+                log_warning = f" (history log warning: {str(log_exc)[:120]})"
+        rows = _build_registry_rows(_load_registry_df())
         return (
-            success_alert(f"Table {fqn} {action} successfully."),
-            df.to_dict("records")
+            success_alert(f"Table {fqn} {action} successfully.{log_warning}"),
+            rows
         )
     except Exception as e:
         logger.error(f"Failed to toggle status: {str(e)}")
         return error_alert(f"Status update failed: {str(e)}"), []
+
+

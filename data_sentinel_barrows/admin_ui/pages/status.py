@@ -38,13 +38,13 @@ layout = dbc.Container([
         dbc.Col([
             html.Div(
                 id    = "status-refresh-indicator",
-                style = {"color": "#64748b", "fontSize": "12px",
+                style = {"color": "#6b7280", "fontSize": "12px",
                         "marginBottom": "8px"}
             )
         ], md=8),
         dbc.Col([
             dbc.Button(
-                "⏸ Pause Auto-Refresh",
+                "Pause Auto-Refresh",
                 id       = "status-refresh-toggle",
                 color    = "secondary",
                 outline  = True,
@@ -58,11 +58,11 @@ layout = dbc.Container([
     dcc.Loading(
         id    = "status-loading",
         type  = "circle",
-        color = "#00c851",
+        color = "#047857",
         children = html.Div(id="status-page-content")
     )
 
-], fluid=True, style={"maxWidth": "800px", "margin": "0 auto", "padding": "40px 20px"})
+], fluid=True, style={"maxWidth": "1040px", "margin": "0 auto", "padding": "20px"})
 
 
 # ── Data loading ───────────────────────────────────────────────────────────
@@ -185,6 +185,7 @@ def _load_ai_context() -> dict:
             FROM {CATALOG}.{SCHEMA}.uc1_validation_results_b r
             JOIN {CATALOG}.{SCHEMA}.uc1_validation_run_b run
               ON r.validation_run_id = run.validation_run_id
+             AND r.fully_qualified_name = run.fully_qualified_name
             WHERE r.check_status IN ('CRITICAL', 'WARNING')
               AND r.ai_summary IS NOT NULL
               AND r.ai_summary != ''
@@ -368,70 +369,56 @@ _STATUS_CONFIG = {
     "PASS"   : {
         "emoji"     : "🟢",
         "label"     : "All systems normal",
-        "color"     : "#00c851",
-        "bg"        : "#002800",
-        "border"    : "#00c851",
+        "color"     : "#047857",
+        "bg"        : "#ecfdf5",
+        "border"    : "#047857",
     },
     "WARNING": {
         "emoji"     : "🟡",
         "label"     : "Minor anomalies — monitoring",
-        "color"     : "#ffa500",
-        "bg"        : "#3d2000",
-        "border"    : "#ffa500",
+        "color"     : "#b45309",
+        "bg"        : "#fffbeb",
+        "border"    : "#b45309",
     },
     "CRITICAL": {
         "emoji"     : "🔴",
         "label"     : "Quality issues detected — team investigating",
-        "color"     : "#ff6b6b",
-        "bg"        : "#3d0000",
-        "border"    : "#ff6b6b",
+        "color"     : "#be123c",
+        "bg"        : "#fef2f2",
+        "border"    : "#be123c",
     },
     "UNKNOWN": {
         "emoji"     : "⚪",
         "label"     : "Status unavailable",
-        "color"     : "#aaaaaa",
-        "bg"        : "#1a1a1a",
-        "border"    : "#555555",
+        "color"     : "#6b7280",
+        "bg"        : "#fafbfc",
+        "border"    : "#e5e7eb",
     },
 }
 
 
-def _status_row(domain_label: str, status: str) -> html.Div:
-    """Renders a single domain status row."""
-    cfg = _STATUS_CONFIG.get(status, _STATUS_CONFIG["UNKNOWN"])
+_SHORT = {
+    "PASS":     ("Healthy",     "No issues in the latest run"),
+    "WARNING":  ("Watch",       "Minor anomalies, being monitored"),
+    "CRITICAL": ("Needs action", "Quality issues, team investigating"),
+    "UNKNOWN":  ("No data",     "No recent run found"),
+}
+_DOMAIN_MARK = {"Customer Data": "C", "Transaction Data": "T", "Inventory Data": "I", "Financial Reports": "F"}
 
+
+def _status_row(domain_label: str, status: str) -> html.Div:
+    """One domain card: initial badge, name, short state, one-line detail."""
+    cfg = _STATUS_CONFIG.get(status, _STATUS_CONFIG["UNKNOWN"])
+    short, detail = _SHORT.get(status, _SHORT["UNKNOWN"])
     return html.Div([
-        html.Div(
-            domain_label,
-            style={
-                "color"     : "#ffffff",
-                "fontSize"  : "18px",
-                "fontWeight": "500",
-                "flex"      : "1",
-            }
-        ),
+        html.Div(_DOMAIN_MARK.get(domain_label, domain_label[:1]), className="ds-dom-mark",
+                 style={"background": cfg["bg"], "color": cfg["color"], "borderColor": cfg["border"]}),
         html.Div([
-            html.Span(cfg["emoji"], style={"marginRight": "8px", "fontSize": "20px"}),
-            html.Span(
-                cfg["label"],
-                style={
-                    "color"   : cfg["color"],
-                    "fontSize": "16px",
-                    "fontWeight": "500",
-                }
-            ),
-        ], style={"display": "flex", "alignItems": "center", "flexShrink": "0"}),
-    ],
-    style={
-        "display"        : "flex",
-        "justifyContent" : "space-between",
-        "alignItems"     : "center",
-        "padding"        : "16px 20px",
-        "marginBottom"   : "8px",
-        "borderRadius"   : "8px",
-        "backgroundColor": cfg["bg"],
-        "borderLeft"     : f"4px solid {cfg['border']}",
-    })
+            html.Div(domain_label, className="ds-dom-name"),
+            html.Div(detail, className="ds-dom-detail"),
+        ], className="ds-dom-text"),
+        html.Span(short, className="ds-dom-pill", style={"background": cfg["bg"], "color": cfg["color"]}),
+    ], className="ds-dom-card", style={"--acc": cfg["border"]})
 
 
 def _fmt_timestamp(ts) -> str:
@@ -458,141 +445,74 @@ def _any_critical(statuses: dict) -> bool:
     return any(v == "CRITICAL" for v in statuses.values())
 
 
-def _build_narrative(statuses: dict, ai_ctx: dict) -> list:
-    """
-    Builds the 'What this means' section as clean bullet points.
-    Handles AI text that may contain numbered lists, sentence fragments,
-    or plain paragraphs.
-    """
+def _extract_bullets(text: str) -> list:
+    """Splits AI text (numbered list, sentences or mixed) into clean short points."""
     import re
-
-    elements = []
-
-    if not _any_issue(statuses):
-        return elements
-
-    # ── Heading ────────────────────────────────────────────────────────────
-    elements.append(
-        html.Hr(style={"borderColor": "#444", "margin": "32px 0 24px"})
-    )
-    elements.append(
-        html.H5(
-            "What this means",
-            style={
-                "color"       : "#ffffff",
-                "fontSize"    : "18px",
-                "fontWeight"  : "600",
-                "marginBottom": "16px",
-            }
-        )
-    )
-
-    # ── Collect bullet points ──────────────────────────────────────────────
-    bullets = []
-
-    def extract_bullets(text: str) -> list:
-        """
-        Splits text into clean bullet points.
-
-        Handles three formats the AI produces:
-          1. Numbered:  "1. Do this. 2. Do that."
-          2. Sentenced: "Something happened. Something else happened."
-          3. Mixed:     "Overview sentence. 1. Step one. 2. Step two."
-
-        Returns a list of clean strings with no leading numbers or dots.
-        """
-        if not text or not text.strip():
-            return []
-
-        text = text.strip()
-
-        # Detect if text contains numbered list items
-        numbered_pattern = re.compile(
-            r'(?:^|\s)(\d+)[.)]\s+', re.MULTILINE
-        )
-
-        if numbered_pattern.search(text):
-            # Split on numbered list markers
-            # e.g. "Overview. 1. First step. 2. Second step."
-            parts = re.split(r'\s*\d+[.)]\s+', text)
-            result = []
-            for part in parts:
-                part = part.strip()
-                if part:
-                    # Remove trailing period only if it is the last char
-                    # and not part of an abbreviation
-                    result.append(part)
-            return result
-        else:
-            # Split on sentence boundaries
-            sentences = re.split(r'(?<=[.!?])\s+', text)
-            return [s.strip() for s in sentences if s.strip()]
-
-    if ai_ctx.get("summary"):
-        bullets.extend(extract_bullets(ai_ctx["summary"]))
+    if not text or not text.strip():
+        return []
+    text = text.strip()
+    marker = r'(?:^|(?<=\s))\d{1,2}[.)]\s+'   # "1. " or "2) " but not the "08." in a date
+    if re.search(marker, text):
+        parts = [p.strip() for p in re.split(marker, text)]
     else:
-        # Fallback from statuses
+        parts = [x.strip() for x in re.split(r'(?<=[.!?])\s+(?=[A-Z])', text)]
+    out = []
+    for part in parts:
+        part = re.sub(r'^\d+[.)]\s*', '', _clean_narrative_text(part)).strip()
+        if part and not re.match(r'^\d+[.)]?\s*$', part):
+            out.append(part)
+    return out
+
+
+def _points(items, tone):
+    """First two points always visible, the rest folded behind a toggle."""
+    lis = [html.Li(i, className="ds-pt") for i in items]
+    if len(lis) <= 2:
+        return html.Ul(lis, className=f"ds-pts ds-pts-{tone}")
+    return html.Div([
+        html.Ul(lis[:2], className=f"ds-pts ds-pts-{tone}"),
+        html.Details([html.Summary(f"Show {len(lis) - 2} more"),
+                      html.Ul(lis[2:], className=f"ds-pts ds-pts-{tone}")], className="ds-more"),
+    ])
+
+
+def _build_narrative(statuses: dict, ai_ctx: dict) -> list:
+    """'What this means', split into what happened / what to do / who knows."""
+    if not _any_issue(statuses):
+        return []
+
+    happened = _extract_bullets(ai_ctx.get("summary", ""))
+    if not happened:
         if statuses["transaction"] in ("CRITICAL", "WARNING"):
-            bullets.append(
-                "Transaction data quality issues have been detected "
-                "and are under investigation."
-            )
+            happened.append("Transaction data quality issues have been detected and are under investigation.")
         if statuses["inventory"] in ("CRITICAL", "WARNING"):
-            bullets.append(
-                "Inventory data anomalies have been detected "
-                "and are being monitored."
-            )
+            happened.append("Inventory data anomalies have been detected and are being monitored.")
         if statuses["financial"] in ("CRITICAL", "WARNING"):
-            bullets.append(
-                "Financial reports sourcing today's data may show "
-                "incomplete or inaccurate figures."
-            )
+            happened.append("Financial reports sourcing today's data may show incomplete or inaccurate figures.")
 
-    if ai_ctx.get("action"):
-        bullets.extend(extract_bullets(ai_ctx["action"]))
-    elif _any_critical(statuses):
-        bullets.append(
-            "Please do not use today's data for financial decisions "
-            "until the platform shows all systems normal."
-        )
+    todo = _extract_bullets(ai_ctx.get("action", ""))
+    if not todo and _any_critical(statuses):
+        todo.append("Please do not use today's data for financial decisions until the platform shows all systems normal.")
 
+    cols = []
+    if happened:
+        cols.append(html.Div([html.Div("What happened", className="ds-nar-head ds-nar-bad"), _points(happened, "bad")],
+                             className="ds-nar-col"))
+    if todo:
+        cols.append(html.Div([html.Div("What to do", className="ds-nar-head ds-nar-act"), _points(todo, "act")],
+                             className="ds-nar-col"))
+    if not cols:
+        return []
+
+    foot = None
     if ai_ctx.get("alert_timestamp"):
-        alert_str = _fmt_timestamp(ai_ctx["alert_timestamp"])
-        bullets.append(
-            f"The data engineering team was notified at {alert_str} "
-            f"and is actively working on resolution."
-        )
-
-    # ── Render bullets — plain li tags, no numbers ─────────────────────────
-    if bullets:
-        elements.append(
-            html.Ul(
-                [
-                    html.Li(
-                        # Strip any leading "N." or "N)" the AI left in
-                        re.sub(r'^\d+[.)]\s*', '', _clean_narrative_text(bullet)).strip(),
-                        style={
-                            "color"       : "#cccccc",
-                            "fontSize"    : "16px",
-                            "lineHeight"  : "1.6",
-                            "marginBottom": "10px",
-                        }
-                    )
-                    for bullet in bullets
-                    if bullet and bullet.strip()
-                    # Skip bullets that are only a number or empty
-                    and not re.match(r'^\d+[.)]?\s*$', _clean_narrative_text(bullet.strip()))
-                ],
-                style={
-                    "paddingLeft" : "24px",
-                    "marginTop"   : "0",
-                    "marginBottom": "0",
-                    "listStyleType": "disc",   # ← explicit disc bullets
-                }
-            )
-        )
-
-    return elements
+        foot = html.Div([html.Span(className="ds-live-dot"),
+                         f"Data engineering was notified at {_fmt_timestamp(ai_ctx['alert_timestamp'])} and is working on it."],
+                        className="ds-nar-foot")
+    return [dbc.Card([
+        dbc.CardHeader(html.H5("What this means", className="mb-0")),
+        dbc.CardBody([html.Div(cols, className="ds-nar-grid"), foot]),
+    ], className="mb-3")]
 
 
 def build_status_page(
@@ -602,102 +522,62 @@ def build_status_page(
 ) -> html.Div:
     """Assembles the complete status page content."""
 
-    all_clear = not _any_issue(statuses)
+    order = [("Customer Data", "customer"), ("Transaction Data", "transaction"),
+             ("Inventory Data", "inventory"), ("Financial Reports", "financial")]
+    vals = [statuses[k] for _, k in order]
+    n_ok = sum(v == "PASS" for v in vals)
+    n_warn = sum(v == "WARNING" for v in vals)
+    n_crit = sum(v == "CRITICAL" for v in vals)
+    n_unk = len(vals) - n_ok - n_warn - n_crit
 
-    # ── Overall banner ─────────────────────────────────────────────────────
-    if all_clear:
-        banner_bg    = "#002800"
-        banner_border= "#00c851"
-        banner_text  = "🟢  All data systems are operating normally"
-        banner_color = "#00c851"
-    elif _any_critical(statuses):
-        banner_bg    = "#3d0000"
-        banner_border= "#ff6b6b"
-        banner_text  = "🔴  Some data systems require attention"
-        banner_color = "#ff6b6b"
+    if n_crit:
+        tone, head = "bad", "Some data systems need attention"
+    elif n_warn:
+        tone, head = "warn", "Minor data quality issues detected"
+    elif n_ok == len(vals):
+        tone, head = "ok", "All data systems are operating normally"
     else:
-        banner_bg    = "#3d2000"
-        banner_border= "#ffa500"
-        banner_text  = "🟡  Minor data quality issues detected"
-        banner_color = "#ffa500"
+        tone, head = "none", "Status partly unavailable"
+
+    bits = []
+    if n_crit: bits.append(f"{n_crit} need action")
+    if n_warn: bits.append(f"{n_warn} on watch")
+    if n_ok:   bits.append(f"{n_ok} healthy")
+    if n_unk:  bits.append(f"{n_unk} without data")
+
+    seg_col = {"PASS": "#10b981", "WARNING": "#f59e0b", "CRITICAL": "#e11d48", "UNKNOWN": "#cbd5e1"}
 
     return html.Div([
+        html.Div([
+            html.Div([
+                html.Div(className=f"ds-hero-orb ds-hero-{tone}"),
+                html.Div([
+                    html.Div("Data Platform Health", className="ds-hero-kicker"),
+                    html.Div(head, className="ds-hero-title"),
+                    html.Div(" · ".join(bits), className="ds-hero-sub"),
+                ], className="ds-hero-text"),
+            ], className="ds-hero-row"),
+        ], className=f"ds-hero ds-hero-card-{tone}"),
 
-        # ── Page title ─────────────────────────────────────────────────────
-        html.H1(
-            "DATA PLATFORM HEALTH",
-            style={
-                "color"         : "#ffffff",
-                "fontSize"      : "28px",
-                "fontWeight"    : "700",
-                "letterSpacing" : "2px",
-                "marginBottom"  : "4px",
-            }
-        ),
-        html.P(
-            f"Last updated: {_fmt_timestamp(last_updated)}",
-            style={
-                "color"       : "#aaaaaa",
-                "fontSize"    : "14px",
-                "marginBottom": "32px",
-            }
-        ),
+        html.Div("Data domains", className="ds-block-label"),
+        html.Div([_status_row(n, statuses[k]) for n, k in order], className="ds-dom-grid"),
 
-        # ── Overall banner ─────────────────────────────────────────────────
-        html.Div(
-            html.P(
-                banner_text,
-                style={
-                    "color"    : banner_color,
-                    "fontSize" : "16px",
-                    "fontWeight": "600",
-                    "margin"   : "0",
-                }
-            ),
-            style={
-                "backgroundColor": banner_bg,
-                "border"         : f"1px solid {banner_border}",
-                "borderRadius"   : "8px",
-                "padding"        : "14px 20px",
-                "marginBottom"   : "24px",
-            }
-        ),
-
-        # ── Domain status rows ─────────────────────────────────────────────
-        _status_row("Customer Data",     statuses["customer"]),
-        _status_row("Transaction Data",  statuses["transaction"]),
-        _status_row("Inventory Data",    statuses["inventory"]),
-        _status_row("Financial Reports", statuses["financial"]),
-
-        # ── Narrative (only when issues exist) ─────────────────────────────
         *_build_narrative(statuses, ai_ctx),
 
-        # ── Footer ─────────────────────────────────────────────────────────
-        html.Hr(style={"borderColor": "#333", "margin": "40px 0 20px"}),
-        html.P([
-            "This page refreshes automatically every 60 seconds. ",
-            html.Br(),
-            "For technical details, contact the data engineering team."
-        ],
-        style={
-            "color"    : "#666666",
-            "fontSize" : "13px",
-            "textAlign": "center",
-        })
-
+        html.P(["Refreshes automatically every 60 seconds when auto-refresh is on. ",
+                "For technical details, contact the data engineering team."],
+               className="ds-foot-note"),
     ])
 
 
 def _error_page(message: str) -> html.Div:
     return html.Div([
-        html.H1("DATA PLATFORM HEALTH",
-                style={"color": "#ffffff", "fontSize": "28px",
-                       "fontWeight": "700", "letterSpacing": "2px"}),
+        html.H2("Data Platform Health"),
         html.P("Status temporarily unavailable.",
-               style={"color": "#aaaaaa", "fontSize": "16px",
+               style={"color": "#6b7280", "fontSize": "16px",
                       "marginTop": "16px"}),
         html.P(message,
-               style={"color": "#666666", "fontSize": "13px"})
+               style={"color": "#6b7280", "fontSize": "13px"})
     ])
 
 
@@ -742,14 +622,14 @@ def toggle_status_refresh(n_clicks, is_paused):
     if new_paused:
         return (
             True,
-            "▶ Resume Auto-Refresh",
+            "Resume Auto-Refresh",
             "success",
             "Auto-refresh paused",
             True,
         )
     return (
         False,
-        "⏸ Pause Auto-Refresh",
+        "Pause Auto-Refresh",
         "secondary",
         "Auto-refreshing every 60 seconds",
         False,

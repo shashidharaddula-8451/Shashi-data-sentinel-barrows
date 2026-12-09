@@ -3,6 +3,7 @@
 import dash_bootstrap_components as dbc
 from dash import html
 import math
+from common.check_catalog import LABELS as CHECK_LABELS, canonical_check_name
 
 # ─────────────────────────────────────────────
 # BASIC ALERT COMPONENTS
@@ -60,11 +61,16 @@ STATUS_COLOR = {
 }
 
 STATUS_BORDER = {
-    "CRITICAL": "#ff4444",
-    "WARNING" : "#ffa500",
-    "PASS"    : "#00c851",
+    "CRITICAL": "#be123c",
+    "WARNING" : "#b45309",
+    "PASS"    : "#047857",
     "ERROR"   : "#666666"
 }
+
+
+def _check_type_label(check_type: str) -> str:
+    check_name = canonical_check_name(check_type)
+    return CHECK_LABELS.get(check_name, check_name.replace("_", " ").title())
 
 
 # ─────────────────────────────────────────────
@@ -193,7 +199,7 @@ def build_alert_card_body(
         className="mb-3",
         style={
             "borderLeft"     : f"4px solid {border}",
-            "backgroundColor": "#2b2b2b"
+            "backgroundColor": "#ffffff"
         })
     )
 
@@ -227,7 +233,7 @@ def build_alert_card_body(
         dbc.Card([
             dbc.CardHeader(
                 html.Strong("📋 Alert Details"),
-                style={"backgroundColor": "#343a40", "color": "white"}
+                style={"backgroundColor": "#fafbfc", "color": "#111827"}
             ),
             dbc.CardBody(fact_rows)
         ], className="mb-3")
@@ -238,7 +244,7 @@ def build_alert_card_body(
         dbc.Card([
             dbc.CardHeader(
                 html.Strong("📊 Check Summary"),
-                style={"backgroundColor": "#343a40", "color": "white"}
+                style={"backgroundColor": "#fafbfc", "color": "#111827"}
             ),
             dbc.CardBody([
                 dbc.Row([
@@ -257,7 +263,7 @@ def build_alert_card_body(
                         html.H4(
                             str(checks_warned),
                             className="mb-0",
-                            style={"color": "#ffa500"}
+                            style={"color": "#b45309"}
                         ),
                         html.Small("🟡 Warning", className="text-muted")
                     ], md=3, className="text-center"),
@@ -279,7 +285,7 @@ def build_alert_card_body(
         for check in failed_checks:
             c_status = check.get("check_status", "")
             c_emoji  = STATUS_EMOJI.get(c_status, "⚪")
-            c_type   = check.get("check_type", "")
+            c_type   = _check_type_label(check.get("check_type", ""))
             c_col    = check.get("column_name", "table-level") or "table-level"
             c_obs    = check.get("observed_value")
             c_dev    = check.get("deviation_pct")
@@ -330,14 +336,14 @@ def build_alert_card_body(
                 ],
                 style={
                     "backgroundColor": (
-                        "#3d0000"
+                        "#fef2f2"
                         if c_status == "CRITICAL"
-                        else "#3d2600"
+                        else "#fffbeb"
                     ),
                     "color": (
-                        "#ff6b6b"
+                        "#be123c"
                         if c_status == "CRITICAL"
-                        else "#ffa500"
+                        else "#b45309"
                     ),
                     "border"      : "none",
                     "marginBottom": "4px",
@@ -349,7 +355,7 @@ def build_alert_card_body(
             dbc.Card([
                 dbc.CardHeader(
                     html.Strong(f"❌ Issues Found ({len(failed_checks)})"),
-                    style={"backgroundColor": "#343a40", "color": "white"}
+                    style={"backgroundColor": "#fafbfc", "color": "#111827"}
                 ),
                 dbc.CardBody([
                     dbc.ListGroup(check_items, flush=True)
@@ -372,7 +378,7 @@ def build_alert_card_body(
             dbc.Card([
                 dbc.CardHeader(
                     html.Strong("🤖 AI Analysis"),
-                    style={"backgroundColor": "#343a40", "color": "white"}
+                    style={"backgroundColor": "#fafbfc", "color": "#111827"}
                 ),
                 dbc.CardBody([
                     dbc.Row([
@@ -514,10 +520,10 @@ def fmt_deviation(val, check_type: str = "") -> str:
         # Checks where deviation is always a violation rate (never negative)
         unsigned_checks = {
             "FORMULA", "CROSS_KPI", "RANGE",
-            "SCHEMA_CONFORMANCE", "DUPLICATE_INGESTION",
+            "SCHEMA_CONFORMANCE", "DUPLICATE_CHECK",
             "MALFORMED_RECORDS"
         }
-        if check_type.upper() in unsigned_checks:
+        if canonical_check_name(check_type) in unsigned_checks:
             return f"{abs(f):.2f}"
 
         # All other checks: show sign explicitly
@@ -574,14 +580,14 @@ def compute_signed_deviation(
     """
     unsigned_checks = {
         "FORMULA", "CROSS_KPI", "RANGE",
-        "SCHEMA_CONFORMANCE", "DUPLICATE_INGESTION",
+        "SCHEMA_CONFORMANCE", "DUPLICATE_CHECK",
         "MALFORMED_RECORDS"
     }
 
     try:
         obs  = float(observed_val or 0)
         base = float(baseline_val or 0)
-        ct   = check_type.upper()
+        ct   = canonical_check_name(check_type)
 
         if ct in unsigned_checks:
             # Violation rate — already positive from DB
@@ -682,7 +688,7 @@ AG_GRID_DEFAULT_COL_DEF = {
     "tooltipValueGetter" : {"function": "params.value"},
 }
 
-AG_GRID_THEME = "ag-theme-alpine-dark"
+AG_GRID_THEME = "ag-theme-alpine"
 
 
 # JavaScript function for AG Grid conditional row styling
@@ -691,13 +697,13 @@ AG_STATUS_ROW_STYLE_JS = """
         var status = params.data ? (params.data.overall_status || params.data.check_status || params.data.last_review_status || '') : '';
         status = status.toUpperCase();
         if (status === 'CRITICAL') {
-            return {backgroundColor: '#3d0000', color: '#ff6b6b'};
+            return {backgroundColor: '#fef2f2', color: '#be123c'};
         } else if (status === 'WARNING') {
-            return {backgroundColor: '#3d2000', color: '#ffa500'};
+            return {backgroundColor: '#fffbeb', color: '#b45309'};
         } else if (status === 'PASS') {
-            return {backgroundColor: '#002800', color: '#00c851'};
+            return {backgroundColor: '#ecfdf5', color: '#047857'};
         } else if (status === 'ERROR') {
-            return {backgroundColor: '#1a1a1a', color: '#888888'};
+            return {backgroundColor: '#fafbfc', color: '#6b7280'};
         }
         return null;
     }
@@ -713,10 +719,10 @@ AG_STATUS_ROW_CELL_STYLE_JS = """
             : '';
         status = status.toUpperCase();
         var style = {fontSize: '14px'};
-        if (status === 'CRITICAL') { style.color = '#ff6b6b'; }
-        else if (status === 'WARNING') { style.color = '#ffa500'; }
-        else if (status === 'PASS')    { style.color = '#00c851'; }
-        else if (status === 'ERROR')   { style.color = '#888888'; }
+        if (status === 'CRITICAL') { style.color = '#be123c'; }
+        else if (status === 'WARNING') { style.color = '#b45309'; }
+        else if (status === 'PASS')    { style.color = '#047857'; }
+        else if (status === 'ERROR')   { style.color = '#6b7280'; }
         return style;
     }
 """
@@ -725,10 +731,10 @@ AG_STATUS_ROW_CELL_STYLE_JS = """
 AG_STATUS_CELL_STYLE_JS = """
     function(params) {
         var val = (params.value || '').toUpperCase();
-        if (val === 'CRITICAL') return {color: '#ff4444', fontWeight: 'bold'};
-        if (val === 'WARNING')  return {color: '#ffa500', fontWeight: 'bold'};
-        if (val === 'PASS')     return {color: '#00c851', fontWeight: 'bold'};
-        if (val === 'ERROR')    return {color: '#888888', fontWeight: 'bold'};
+        if (val === 'CRITICAL') return {color: '#be123c', fontWeight: 'bold'};
+        if (val === 'WARNING')  return {color: '#b45309', fontWeight: 'bold'};
+        if (val === 'PASS')     return {color: '#047857', fontWeight: 'bold'};
+        if (val === 'ERROR')    return {color: '#6b7280', fontWeight: 'bold'};
         return null;
     }
 """
@@ -757,9 +763,9 @@ AG_DEVIATION_CELL_STYLE_JS = """
     function(params) {
         var val = parseFloat(params.value);
         if (isNaN(val)) return null;
-        if (val < 0) return {color: '#ff6b6b', fontWeight: 'bold'};
-        if (val > 0) return {color: '#ffa500', fontWeight: 'bold'};
-        return {color: '#00c851'};
+        if (val < 0) return {color: '#be123c', fontWeight: 'bold'};
+        if (val > 0) return {color: '#b45309', fontWeight: 'bold'};
+        return {color: '#047857'};
     }
 """
 
@@ -797,11 +803,12 @@ def ag_grid_props(
         "style"                  : {"width": "100%"},
         "dashGridOptions"        : {
             "pagination"             : True,
-            "paginationPageSize"     : page_size,
+            "paginationPageSize"     : 5,          # 5 rows per page; use Next for the rest
+            "paginationPageSizeSelector": False,
             "animateRows"            : True,
             "rowHeight"              : 40,
             "headerHeight"           : 42,
-            "domLayout"              : "autoHeight" if not height else "normal",
+            "domLayout"              : "autoHeight",
             "tooltipShowDelay"       : 200,
             "enableCellTextSelection": True,
             "ensureDomOrder"         : True,
@@ -821,7 +828,6 @@ def ag_grid_props(
     if selection:
         props["dashGridOptions"]["rowSelection"] = selection
 
-    if height:
-        props["style"] = {"width": "100%", "height": height}
-
+    # `height` is accepted for older callers but ignored: with 5 rows per page the grid
+    # sizes itself, so rows are never clipped behind an inner scrollbar.
     return props

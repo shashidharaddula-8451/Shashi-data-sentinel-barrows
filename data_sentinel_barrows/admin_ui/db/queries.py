@@ -9,7 +9,7 @@ from config.settings import (
     TABLE_VALIDATION_REGISTRY,
     BASELINE_METRICS
 )
-from db.connection import validate_identifier, execute_query
+from db.connection import validate_identifier
 
 # ── Agent 2 Table References ───────────────────────────────────────────────
 
@@ -37,38 +37,20 @@ def get_all_registered_tables():
             source_type,
             ingestion_pattern,
             ingestion_frequency,
+            validation_lag_days,
+            schedule_enabled,
+            schedule_start_hour,
+            schedule_end_hour,
+            schedule_interval_mins,
+            schedule_catchup_days,
+            schedule_notify_on,
             partition_column,
             business_date_column,
             expected_arrival_window_minutes,
             is_active,
             registered_timestamp,
             registered_by,
-                        change_reason,
-                        last_baseline_run_id,
-                        (
-                                SELECT b.baseline_version_id
-                                FROM {BASELINE_METRICS} b
-                                WHERE b.fully_qualified_name = {TABLE_REGISTRY}.fully_qualified_name
-                                    AND b.baseline_version_id IS NOT NULL
-                                ORDER BY b.computed_timestamp DESC, b.effective_date DESC
-                                LIMIT 1
-                        ) AS latest_baseline_version_id,
-                        (
-                                SELECT b.window_start
-                                FROM {BASELINE_METRICS} b
-                                WHERE b.fully_qualified_name = {TABLE_REGISTRY}.fully_qualified_name
-                                    AND b.baseline_version_id IS NOT NULL
-                                ORDER BY b.computed_timestamp DESC, b.effective_date DESC
-                                LIMIT 1
-                        ) AS latest_window_start,
-                        (
-                                SELECT b.window_end
-                                FROM {BASELINE_METRICS} b
-                                WHERE b.fully_qualified_name = {TABLE_REGISTRY}.fully_qualified_name
-                                    AND b.baseline_version_id IS NOT NULL
-                                ORDER BY b.computed_timestamp DESC, b.effective_date DESC
-                                LIMIT 1
-                        ) AS latest_window_end
+            change_reason
         FROM {TABLE_REGISTRY}
         ORDER BY registered_timestamp DESC
     """
@@ -96,7 +78,10 @@ def insert_table_registry(
     business_date_column            : str,
     expected_arrival_window_minutes : int,
     registered_by                   : str,
-    change_reason                   : str
+    change_reason                   : str,
+    baseline_mode                   : str = None,
+    baseline_window_start           : str = None,
+    baseline_window_end             : str = None,
 ):
     query = f"""
         INSERT INTO {TABLE_REGISTRY} (
@@ -110,6 +95,9 @@ def insert_table_registry(
             ingestion_frequency,
             partition_column,
             business_date_column,
+            baseline_mode,
+            baseline_window_start,
+            baseline_window_end,
             expected_arrival_window_minutes,
             is_active,
             registered_timestamp,
@@ -126,6 +114,9 @@ def insert_table_registry(
             :ingestion_frequency,
             :partition_column,
             :business_date_column,
+            :baseline_mode,
+            :baseline_window_start,
+            :baseline_window_end,
             :expected_arrival_window_minutes,
             true,
             current_timestamp(),
@@ -144,6 +135,9 @@ def insert_table_registry(
         "ingestion_frequency": ingestion_frequency,
         "partition_column": partition_column if partition_column else None,
         "business_date_column": business_date_column if business_date_column else None,
+        "baseline_mode": baseline_mode if baseline_mode else None,
+        "baseline_window_start": baseline_window_start if baseline_window_start else None,
+        "baseline_window_end": baseline_window_end if baseline_window_end else None,
         "expected_arrival_window_minutes": expected_arrival_window_minutes,
         "registered_by": registered_by,
         "change_reason": change_reason if change_reason else None,
@@ -377,48 +371,18 @@ def insert_table_validation(
 # AGENT 1: BASELINE METRICS
 # ═══════════════════════════════════════════════════════════════════════════
 
-def get_baseline_versions_for_table(fully_qualified_name: str):
-    """One row per baseline version (history), newest first."""
-    query = f"""
-        SELECT
-            baseline_version_id,
-            min(effective_date)         AS effective_date,
-            min(window_start)           AS window_start,
-            max(window_end)             AS window_end,
-            max(baseline_window_days)   AS window_days,
-            min(run_mode)               AS run_mode,
-            min(computed_timestamp)     AS computed_timestamp,
-            max(job_run_id)             AS job_run_id,
-            min(computed_by)            AS computed_by,
-            count(*)                    AS metric_rows,
-            count(DISTINCT check_type)  AS checks,
-            count_if(baseline_status = 'VALID')             AS valid_rows,
-            count_if(baseline_status = 'INSUFFICIENT_DATA') AS insufficient_rows,
-            count_if(baseline_status NOT IN ('VALID', 'INSUFFICIENT_DATA')
-                     OR baseline_status IS NULL)            AS other_rows
-        FROM {BASELINE_METRICS}
-        WHERE fully_qualified_name = :fully_qualified_name
-          AND baseline_version_id IS NOT NULL
-        GROUP BY baseline_version_id
-        ORDER BY computed_timestamp DESC, effective_date DESC
-    """
-    return query, {"fully_qualified_name": fully_qualified_name}
-
-
 def get_baselines_for_table(fully_qualified_name: str):
     query = f"""
         SELECT
             baseline_id,
-            baseline_version_id,
             column_name,
             check_type,
             metric_name,
             baseline_date,
+            baseline_window_start,
+            baseline_window_end,
+            baseline_mode,
             baseline_window_days,
-            window_start,
-            window_end,
-            effective_date,
-            run_mode,
             mean_value,
             stddev_value,
             min_value,
@@ -433,9 +397,8 @@ def get_baselines_for_table(fully_qualified_name: str):
             computed_timestamp,
             computed_by
         FROM {BASELINE_METRICS}
-        WHERE fully_qualified_name = :fully_qualified_name
-                    AND baseline_version_id IS NOT NULL
-                ORDER BY effective_date DESC, baseline_date DESC, column_name, check_type
+        WHERE LOWER(TRIM(fully_qualified_name)) = LOWER(TRIM(:fully_qualified_name))
+        ORDER BY baseline_date DESC, column_name, check_type
     """
     return query, {"fully_qualified_name": fully_qualified_name}
 
@@ -481,16 +444,15 @@ VALIDATION_RUN     = f"{TARGET_CATALOG}.{TARGET_SCHEMA}.uc1_validation_run_b"
 VALIDATION_RESULTS = f"{TARGET_CATALOG}.{TARGET_SCHEMA}.uc1_validation_results_b"
 
 
-def get_validation_run_summary():
+def get_validation_run_summary(include_superseded: bool = False):
+    superseded_filter = "" if include_superseded else "WHERE COALESCE(is_superseded, false) = false"
     return f"""
         SELECT
             validation_run_id,
             business_date,
             SUBSTRING_INDEX(fully_qualified_name, '.', -1) AS table_name,
             fully_qualified_name,
-            baseline_version_id,
-            triggered_by,
-            pipeline_run_id,
+            COALESCE(run_type, trigger_source, 'MANUAL') AS run_type,
             overall_status,
             total_checks_run,
             total_checks_passed,
@@ -498,16 +460,65 @@ def get_validation_run_summary():
             total_checks_critical,
             total_checks_errored,
             ai_enrichment_status,
+            status_reason,
+            COALESCE(is_superseded, false) AS is_superseded,
             CASE WHEN alert_sent = true THEN 'YES' ELSE 'NO' END AS alert_fired,
             ROUND(validation_duration_seconds, 2)               AS duration_sec,
-            validation_start_timestamp,
             created_timestamp
         FROM {VALIDATION_RUN}
-        ORDER BY business_date DESC, validation_start_timestamp DESC, fully_qualified_name
+        {superseded_filter}
+        ORDER BY business_date DESC, fully_qualified_name
     """
 
 
-def get_validation_results_for_run(validation_run_id: str):
+def get_last_daily_run_summary():
+    return f"""
+        WITH scheduled_runs AS (
+            SELECT
+                validation_run_id,
+                fully_qualified_name,
+                overall_status,
+                total_checks_passed,
+                total_checks_warned,
+                total_checks_critical,
+                created_timestamp,
+                COALESCE(pipeline_run_id, '') AS pipeline_run_id
+            FROM {VALIDATION_RUN}
+            WHERE UPPER(COALESCE(run_type, trigger_source, '')) IN ('SCHEDULE', 'SCHEDULED')
+              AND COALESCE(is_superseded, false) = false
+        ),
+        latest_run AS (
+            SELECT pipeline_run_id, MAX(created_timestamp) AS last_run_time
+            FROM scheduled_runs
+            GROUP BY pipeline_run_id
+            ORDER BY last_run_time DESC
+            LIMIT 1
+        )
+        SELECT
+            l.pipeline_run_id,
+            l.last_run_time,
+            COUNT(*) AS tables_validated,
+            CONCAT_WS(', ', SORT_ARRAY(COLLECT_SET(s.fully_qualified_name))) AS checked_table_list,
+            SUM(COALESCE(s.total_checks_passed, 0)) AS passed_checks,
+            SUM(COALESCE(s.total_checks_warned, 0)) AS warned_checks,
+            SUM(COALESCE(s.total_checks_critical, 0)) AS failed_checks,
+            SUM(CASE WHEN UPPER(COALESCE(s.overall_status, '')) = 'ERROR' THEN 1 ELSE 0 END) AS failed_tables,
+            CONCAT_WS(', ', SORT_ARRAY(COLLECT_SET(
+                CASE WHEN UPPER(COALESCE(s.overall_status, '')) = 'ERROR'
+                THEN s.fully_qualified_name ELSE NULL END
+            ))) AS failed_table_list
+        FROM latest_run l
+        JOIN scheduled_runs s
+          ON s.pipeline_run_id = l.pipeline_run_id
+        GROUP BY l.pipeline_run_id, l.last_run_time
+    """
+
+
+def get_validation_results_for_run(validation_run_id: str, fully_qualified_name: str = None):
+    # One scheduled Agent 1 job run validates several tables under the same
+    # validation_run_id, so a result row is identified by run id + table.
+    fqn = str(fully_qualified_name or "").strip()
+    table_clause = "AND LOWER(TRIM(fully_qualified_name)) = LOWER(TRIM(:fqn))" if fqn else ""
     query = f"""
         SELECT
             result_id,
@@ -520,6 +531,9 @@ def get_validation_results_for_run(validation_run_id: str):
             ROUND(deviation_percentage, 4)  AS deviation_pct,
             threshold_warning,
             threshold_critical,
+            baseline_date,
+            baseline_window_start,
+            baseline_window_end,
             ai_summary,
             ai_recommended_action,
             ai_failure_category,
@@ -528,6 +542,7 @@ def get_validation_results_for_run(validation_run_id: str):
             ROUND(check_duration_seconds, 3) AS duration_sec
         FROM {VALIDATION_RESULTS}
         WHERE validation_run_id = :validation_run_id
+          {table_clause}
         ORDER BY
             CASE check_status
                 WHEN 'CRITICAL' THEN 1
@@ -539,7 +554,10 @@ def get_validation_results_for_run(validation_run_id: str):
             check_type,
             column_name
     """
-    return query, {"validation_run_id": validation_run_id}
+    params = {"validation_run_id": validation_run_id}
+    if fqn:
+        params["fqn"] = fqn
+    return query, params
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -784,6 +802,7 @@ def get_combined_dashboard_summary():
             ), 0)                                   AS pass_runs,
             MAX(business_date)                      AS latest_date
         FROM {TARGET_CATALOG}.{TARGET_SCHEMA}.uc1_validation_run_b
+        WHERE COALESCE(is_superseded, false) = false
 
         UNION ALL
 
@@ -856,6 +875,7 @@ def get_control_plane_table_status():
                        ORDER BY created_timestamp DESC
                    ) AS rn
             FROM {TARGET_CATALOG}.{TARGET_SCHEMA}.uc1_validation_run_b
+            WHERE COALESCE(is_superseded, false) = false
         ) WHERE rn = 1
 
         UNION ALL
@@ -911,6 +931,7 @@ def get_control_plane_trust_trend():
                    ) AS rn
             FROM {TARGET_CATALOG}.{TARGET_SCHEMA}.uc1_validation_run_b
             WHERE business_date >= DATE_SUB(CURRENT_DATE(), 7)
+              AND COALESCE(is_superseded, false) = false
 
             UNION ALL
 
@@ -963,6 +984,7 @@ def get_control_plane_stage_status():
             SELECT overall_status, created_timestamp, created_by,
                    ROW_NUMBER() OVER (ORDER BY created_timestamp DESC) AS rn
             FROM {TARGET_CATALOG}.{TARGET_SCHEMA}.uc1_validation_run_b
+            WHERE COALESCE(is_superseded, false) = false
         ) WHERE rn = 1
 
         UNION ALL
@@ -1006,6 +1028,7 @@ def get_control_plane_active_alerts(limit=20):
                overall_status, validation_run_id AS run_id, created_timestamp
         FROM {TARGET_CATALOG}.{TARGET_SCHEMA}.uc1_validation_run_b
         WHERE overall_status = 'CRITICAL'
+          AND COALESCE(is_superseded, false) = false
 
         UNION ALL
 
@@ -1069,6 +1092,7 @@ def get_control_plane_lineage():
                        ORDER BY created_timestamp DESC
                    ) AS rn
             FROM {TARGET_CATALOG}.{TARGET_SCHEMA}.uc1_validation_run_b
+            WHERE COALESCE(is_superseded, false) = false
         ),
         latest_uc2 AS (
             SELECT source_fully_qualified_name, overall_status, created_timestamp, reconciliation_run_id,
@@ -1217,6 +1241,7 @@ def get_control_plane_lineage_uc():
                        ORDER BY created_timestamp DESC
                    ) AS rn
             FROM {TARGET_CATALOG}.{TARGET_SCHEMA}.uc1_validation_run_b
+            WHERE COALESCE(is_superseded, false) = false
         ),
         latest_uc2 AS (
             SELECT source_fully_qualified_name, overall_status, created_timestamp, reconciliation_run_id,
@@ -1333,6 +1358,7 @@ def get_control_plane_lineage_native():
                        ORDER BY created_timestamp DESC
                    ) AS rn
             FROM {TARGET_CATALOG}.{TARGET_SCHEMA}.uc1_validation_run_b
+            WHERE COALESCE(is_superseded, false) = false
         ),
         latest_uc2 AS (
             SELECT source_fully_qualified_name, overall_status, created_timestamp, reconciliation_run_id,
@@ -1434,8 +1460,15 @@ def insert_transformation(
     transformation_description  : str,
     checks_enabled              : str,
     expected_survival_rate      : float,
-    registered_by               : str
+    registered_by               : str,
+    source_date_column          : str = None,
+    target_date_column          : str = None,
+    include_date_columns        : bool = False,
 ):
+    # source/target_date_column exist only after
+    # migration/add_date_columns_to_transformation_registry.sql has run.
+    date_cols = ",\n            source_date_column,\n            target_date_column" if include_date_columns else ""
+    date_vals = ",\n            :source_date_column,\n            :target_date_column" if include_date_columns else ""
     query = f"""
         INSERT INTO {TRANSFORMATION_REGISTRY} (
             transformation_id,
@@ -1453,7 +1486,7 @@ def insert_transformation(
             last_reviewer,
             is_active,
             registered_timestamp,
-            registered_by
+            registered_by{date_cols}
         ) VALUES (
             :transformation_id,
             :target_fully_qualified_name,
@@ -1470,7 +1503,7 @@ def insert_transformation(
             NULL,
             true,
             current_timestamp(),
-            :registered_by
+            :registered_by{date_vals}
         )
     """
     params = {
@@ -1486,6 +1519,9 @@ def insert_transformation(
         "expected_survival_rate": expected_survival_rate,
         "registered_by": registered_by,
     }
+    if include_date_columns:
+        params["source_date_column"] = source_date_column
+        params["target_date_column"] = target_date_column
     return query, params
 
 

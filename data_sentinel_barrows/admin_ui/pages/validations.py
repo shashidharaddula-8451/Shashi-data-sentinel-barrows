@@ -19,21 +19,11 @@ from db.queries import (
 from config.settings import (
     TABLE_LEVEL_VALIDATIONS,
     COLUMN_LEVEL_VALIDATIONS,
-    HIDDEN_VALIDATIONS,
     THRESHOLD_UNITS
 )
 from components.alerts import success_alert, error_alert, ag_grid_props
 
 logger = logging.getLogger(__name__)
-
-# Every validation listed in config.settings is implemented in the Agent 1 notebooks.
-COMING_SOON_VALIDATIONS = set()
-
-
-def _validation_option(code: str) -> dict:
-    coming_soon = code in COMING_SOON_VALIDATIONS
-    label = f"{code} (Coming soon)" if coming_soon else code
-    return {"label": label, "value": code, "disabled": coming_soon}
 
 dash.register_page(__name__, path="/validations", name="Validations")
 
@@ -79,7 +69,7 @@ layout = dbc.Container([
             label="Table-Level Validations",
             tab_id="tab-table-val",
             children=[
-                dcc.Loading(id="table-val-loading", type="circle", color="#00c851", children=[
+                dcc.Loading(id="table-val-loading", type="circle", color="#047857", children=[
                 dbc.Card([
                     dbc.CardBody([
 
@@ -109,9 +99,8 @@ layout = dbc.Container([
                                 dcc.Dropdown(
                                     id="table-val-name-dropdown",
                                     options=[
-                                        _validation_option(v)
+                                        {"label": v, "value": v}
                                         for v in TABLE_LEVEL_VALIDATIONS
-                                        if v not in HIDDEN_VALIDATIONS
                                     ],
                                     placeholder="Select validation...",
                                     clearable=False
@@ -183,7 +172,7 @@ layout = dbc.Container([
             label="Column-Level Validations",
             tab_id="tab-col-val",
             children=[
-                dcc.Loading(id="col-val-loading", type="circle", color="#00c851", children=[
+                dcc.Loading(id="col-val-loading", type="circle", color="#047857", children=[
                 dbc.Card([
                     dbc.CardBody([
 
@@ -222,9 +211,8 @@ layout = dbc.Container([
                                 dcc.Dropdown(
                                     id="col-val-name-dropdown",
                                     options=[
-                                        _validation_option(v)
+                                        {"label": v, "value": v}
                                         for v in COLUMN_LEVEL_VALIDATIONS
-                                        if v not in HIDDEN_VALIDATIONS
                                     ],
                                     placeholder="Select validation...",
                                     clearable=False
@@ -316,13 +304,9 @@ def load_val_table_options(_):
 
         active = df[df["is_active"] == True]
 
-        options = [
-            {
-                "label": row["fully_qualified_name"],
-                "value": row["fully_qualified_name"]
-            }
-            for _, row in active.iterrows()
-        ]
+        from utils.table_options import table_options
+
+        options = table_options(active["fully_qualified_name"].tolist())
 
         logger.info(f"Active tables for validations: {len(options)}")
         return options
@@ -401,9 +385,6 @@ def add_table_validation(
             "Table, Validation, Warning Threshold, Critical Threshold, Unit, Created By."
         ), []
 
-    if val_name in COMING_SOON_VALIDATIONS:
-        return error_alert(f"{val_name} is coming soon and is currently disabled."), []
-
     if params:
         try:
             json.loads(params)
@@ -461,9 +442,6 @@ def add_column_validation(
             "Please fill in all required fields: "
             "Table, Column, Validation, Warning Threshold, Critical Threshold, Unit, Created By."
         ), []
-
-    if val_name in COMING_SOON_VALIDATIONS:
-        return error_alert(f"{val_name} is coming soon and is currently disabled."), []
 
     if params:
         try:

@@ -3,13 +3,14 @@
 import dash
 from dash import html, dcc, Input, Output, State, callback, ctx, MATCH
 import dash_bootstrap_components as dbc
+from components.layout_kit import show_more
 import pandas as pd
 import plotly.graph_objects as go
 import json
 import logging
 from datetime import datetime
 
-from db.connection import execute_query
+from utils.agent_domain_state import query_visible as execute_query
 from db.queries import (
     get_control_plane_table_status,
     get_control_plane_trust_trend,
@@ -32,27 +33,29 @@ dash.register_page(__name__, path="/control-plane", name="Control Plane")
 
 STAGE_LABELS = {
     "UC1": "Raw Ingestion",
-    "UC3": "Silver Transform",
     "UC2": "Cross-layer Recon",
+    "UC3": "Silver Transform",
     "UC4": "Gold KPI",
 }
-STAGE_ORDER = ["UC1", "UC3", "UC2", "UC4"]
+STAGE_ORDER = ["UC1", "UC2", "UC3", "UC4"]   # same order as the menu: Validation, Reconciliation, Transformation, KPI
 
 # Fallback display names when a stage has no run history yet (agent is None),
 # so the stepper shows the responsible agent instead of "Unknown Agent".
 STAGE_AGENT_NAMES = {
     "UC1": "Validation Agent",
-    "UC3": "Transformation Agent",
     "UC2": "Reconciliation Agent",
+    "UC3": "Transformation Agent",
     "UC4": "KPI Assurance Agent",
 }
 
 _STATUS_COLOR = {
-    "PASS":     "#2f9e44",
-    "WARNING":  "#f08c00",
-    "CRITICAL": "#e03131",
-    "UNKNOWN":  "#5C5F66",
+    "PASS":     "#10b981",
+    "WARNING":  "#f59e0b",
+    "CRITICAL": "#be123c",
+    "UNKNOWN":  "#6b7280",
 }
+
+from components.layout_kit import page_head
 
 layout = dbc.Container([
 
@@ -64,15 +67,16 @@ layout = dbc.Container([
     ),
     dcc.Store(id="control-plane-load-trigger", data=True),
 
+    page_head("Control Plane", "Trust level, agent workflow, lineage and active alerts in one view."),
     html.Div([
-        html.H4("Control Plane", style={"color": "#ffffff", "marginBottom": "0"}),
+        html.Div(),
         html.Div([
             html.Div([
                 html.Span(style={
                     "display": "inline-block", "width": "8px", "height": "8px",
                     "borderRadius": "50%", "backgroundColor": color, "marginRight": "5px",
                 }),
-                html.Span(label, style={"color": "#909296", "fontSize": "11px", "marginRight": "14px"}),
+                html.Span(label, style={"color": "#6b7280", "fontSize": "11px", "marginRight": "14px"}),
             ], style={"display": "flex", "alignItems": "center"})
             for label, color in [
                 ("Pass", _STATUS_COLOR["PASS"]),
@@ -83,35 +87,40 @@ layout = dbc.Container([
         ], style={"display": "flex", "alignItems": "center"}),
     ], className="mb-3", style={"display": "flex", "alignItems": "center", "justifyContent": "space-between", "flexWrap": "wrap", "gap": "8px"}),
 
+    # 1. where the pipeline stands (workflow, full width)
     dbc.Row([
         dbc.Col(dcc.Loading(
-            type="circle", color="#00c851", parent_style={"minHeight": "160px"},
-            children=html.Div(id="cp-trust-content"),
-        ), md=4, className="mb-3"),
-        dbc.Col(dcc.Loading(
-            type="circle", color="#00c851", parent_style={"minHeight": "160px"},
+            type="circle", color="#047857", parent_style={"minHeight": "110px"},
             children=html.Div(id="cp-stepper-content"),
-        ), md=8, className="mb-3"),
+        ), md=12, className="mb-3"),
     ]),
+    # 2. how trustworthy the data is, and what needs attention
     dbc.Row([
         dbc.Col(dcc.Loading(
-            type="circle", color="#00c851", parent_style={"minHeight": "360px"},
-            children=html.Div(id="cp-lineage-content-native"),
-        ), md=9, className="mb-3"),
+            type="circle", color="#047857", parent_style={"minHeight": "160px"},
+            children=html.Div(id="cp-trust-content"),
+        ), md=5, className="mb-3"),
         dbc.Col(dcc.Loading(
-            type="circle", color="#00c851", parent_style={"minHeight": "360px"},
+            type="circle", color="#047857", parent_style={"minHeight": "160px"},
             target_components={"cp-alerts-content": "children"},
             children=html.Div(id="cp-alerts-content"),
-        ), md=3, className="mb-3"),
+        ), md=7, className="mb-3"),
+    ]),
+    # 3. lineage detail
+    dbc.Row([
+        dbc.Col(dcc.Loading(
+            type="circle", color="#047857", parent_style={"minHeight": "260px"},
+            children=html.Div(id="cp-lineage-content-native"),
+        ), md=12, className="mb-3"),
     ]),
     dbc.Modal([
         dbc.ModalHeader(dbc.ModalTitle(id="cp-lineage-modal-title"), close_button=False, style={
-            "backgroundColor": "#1A1B1E", "borderBottom": "1px solid #373A40", "color": "#ffffff",
+            "backgroundColor": "#ffffff", "borderBottom": "1px solid #e5e7eb", "color": "#111827",
         }),
-        dbc.ModalBody(id="cp-lineage-modal-body", style={"backgroundColor": "#1A1B1E"}),
+        dbc.ModalBody(id="cp-lineage-modal-body", style={"backgroundColor": "#ffffff"}),
         dbc.ModalFooter(
             dbc.Button("Close", id="cp-lineage-modal-close", size="sm", color="secondary"),
-            style={"backgroundColor": "#1A1B1E", "borderTop": "1px solid #373A40"},
+            style={"backgroundColor": "#ffffff", "borderTop": "1px solid #e5e7eb"},
         ),
     ], id="cp-lineage-modal", is_open=False, size="lg"),
 
@@ -125,7 +134,7 @@ def _trust_donut(released, pending, quarantined):
     fig = go.Figure(data=[go.Pie(
         values=[released, pending, quarantined] if total else [1],
         hole=0.72,
-        marker_colors=["#2f9e44", "#f08c00", "#e03131"] if total else ["#373A40"],
+        marker_colors=["#10b981", "#f59e0b", "#be123c"] if total else ["#d1d5db"],
         textinfo="none",
         sort=False,
         direction="clockwise",
@@ -139,7 +148,7 @@ def _trust_donut(released, pending, quarantined):
         annotations=[dict(
             text=f"<b>{trust_pct}%</b><br><span style='font-size:9px'>TRUSTED</span>",
             x=0.5, y=0.5, showarrow=False,
-            font=dict(color="#ffffff", size=18),
+            font=dict(color="#111827", size=18),
         )],
     )
     return dcc.Graph(figure=fig, config={"displayModeBar": False}, style={"height": "110px", "width": "110px"})
@@ -151,7 +160,7 @@ def _trust_sparkline(df_trend):
         return None
 
     values = df_trend["trust_pct"].tolist()
-    color = "#2f9e44" if values[-1] >= values[0] else "#e03131"
+    color = "#10b981" if values[-1] >= values[0] else "#be123c"
     r, g, b = int(color[1:3], 16), int(color[3:5], 16), int(color[5:7], 16)
 
     fig = go.Figure(data=[go.Scatter(
@@ -170,7 +179,7 @@ def _trust_sparkline(df_trend):
     )
     return html.Div([
         dcc.Graph(figure=fig, config={"displayModeBar": False}, style={"height": "28px", "width": "100px"}),
-        html.Div("7-day trend", style={"color": "#5C5F66", "fontSize": "9px", "marginTop": "2px"}),
+        html.Div("7-day trend", style={"color": "#6b7280", "fontSize": "9px", "marginTop": "2px"}),
     ])
 
 
@@ -180,8 +189,8 @@ def _legend_row(color, label, count):
             "display": "inline-block", "width": "10px", "height": "10px",
             "borderRadius": "50%", "backgroundColor": color, "marginRight": "8px",
         }),
-        html.Span(label, style={"color": "#C1C2C5", "fontSize": "14px", "marginRight": "8px"}),
-        html.Span(str(count), style={"color": "#ffffff", "fontWeight": "700", "fontSize": "14px"}),
+        html.Span(label, style={"color": "#374151", "fontSize": "14px", "marginRight": "8px"}),
+        html.Span(str(count), style={"color": "#111827", "fontWeight": "700", "fontSize": "14px"}),
     ], style={"display": "flex", "alignItems": "center", "marginBottom": "6px"})
 
 
@@ -192,14 +201,14 @@ def _alert_item(source, agent, table_name, run_id, ts):
 
     header = html.Div([
         html.Div([
-            html.Span("●", style={"color": "#e03131", "marginRight": "8px", "fontSize": "10px"}),
-            html.Span(short_table, style={"color": "#ffffff", "fontWeight": "600", "fontSize": "13px"}),
+            html.Span("●", style={"color": "#be123c", "marginRight": "8px", "fontSize": "10px"}),
+            html.Span(short_table, style={"color": "#111827", "fontWeight": "600", "fontSize": "13px"}),
             html.Span("▾", id={"type": "cp-alert-chevron", "source": source, "run_id": run_id}, style={
-                "color": "#5C5F66", "fontSize": "10px", "marginLeft": "auto",
+                "color": "#6b7280", "fontSize": "10px", "marginLeft": "auto",
             }),
         ], style={"display": "flex", "alignItems": "center"}),
-        html.Div(_format_agent_name(agent), style={"color": "#e03131", "fontSize": "11px", "marginTop": "2px"}),
-        html.Div(f"run {short_run}  ·  {ts_str}", style={"color": "#5C5F66", "fontSize": "10px", "marginTop": "2px"}),
+        html.Div(STAGE_AGENT_NAMES.get(source) or _format_agent_name(agent), style={"color": "#be123c", "fontSize": "11px", "marginTop": "2px"}),
+        html.Div(f"run {short_run}  ·  {ts_str}", style={"color": "#6b7280", "fontSize": "10px", "marginTop": "2px"}),
     ], id={"type": "cp-alert-header", "source": source, "run_id": run_id}, style={
         "cursor": "pointer", "userSelect": "none",
     })
@@ -209,7 +218,7 @@ def _alert_item(source, agent, table_name, run_id, ts):
         dbc.Collapse(
             dcc.Loading(
                 type="circle",
-                color="#00c851",
+                color="#047857",
                 parent_style={"marginTop": "8px", "minHeight": "24px"},
                 children=html.Div(
                     id={"type": "cp-alert-detail", "source": source, "run_id": run_id},
@@ -232,10 +241,10 @@ def _alert_detail_body(source, run):
     run_col, pass_col, warn_col, crit_col = checks_by_source[source]
 
     summary = html.Div([
-        html.Span(f"{int(run.get(run_col) or 0)} checks", style={"color": "#C1C2C5", "fontSize": "11px", "marginRight": "10px"}),
-        html.Span(f"{int(run.get(pass_col) or 0)} pass", style={"color": "#2f9e44", "fontSize": "11px", "marginRight": "10px"}),
-        html.Span(f"{int(run.get(warn_col) or 0)} warn", style={"color": "#f08c00", "fontSize": "11px", "marginRight": "10px"}),
-        html.Span(f"{int(run.get(crit_col) or 0)} critical", style={"color": "#e03131", "fontSize": "11px"}),
+        html.Span(f"{int(run.get(run_col) or 0)} checks", style={"color": "#374151", "fontSize": "11px", "marginRight": "10px"}),
+        html.Span(f"{int(run.get(pass_col) or 0)} pass", style={"color": "#10b981", "fontSize": "11px", "marginRight": "10px"}),
+        html.Span(f"{int(run.get(warn_col) or 0)} warn", style={"color": "#f59e0b", "fontSize": "11px", "marginRight": "10px"}),
+        html.Span(f"{int(run.get(crit_col) or 0)} critical", style={"color": "#be123c", "fontSize": "11px"}),
     ], style={"marginBottom": "8px"})
 
     failed_checks = []
@@ -243,7 +252,9 @@ def _alert_detail_body(source, run):
 
     try:
         if source == "UC1":
-            df = execute_query(*get_validation_results_for_run(run["validation_run_id"]))
+            df = execute_query(*get_validation_results_for_run(
+                run["validation_run_id"], run.get("fully_qualified_name")
+            ))
         elif source == "UC2":
             df = execute_query(*get_reconciliation_results_for_run(run["reconciliation_run_id"]))
         elif source == "UC4":
@@ -293,23 +304,23 @@ def _alert_detail_body(source, run):
     check_items = [
         html.Div([
             html.Span(STATUS_EMOJI.get(c["status"], "⚪") + " ", style={"fontSize": "10px"}),
-            html.Span(c["label"], style={"color": "#C1C2C5", "fontSize": "11px", "fontWeight": "600"}),
-            html.Div(c["detail"], style={"color": "#5C5F66", "fontSize": "10px", "marginTop": "1px"}),
+            html.Span(c["label"], style={"color": "#374151", "fontSize": "11px", "fontWeight": "600"}),
+            html.Div(c["detail"], style={"color": "#6b7280", "fontSize": "10px", "marginTop": "1px"}),
         ], style={"marginBottom": "6px"})
         for c in failed_checks
-    ] or [html.Div("No individual check details available.", style={"color": "#5C5F66", "fontSize": "11px"})]
+    ] or [html.Div("No individual check details available.", style={"color": "#6b7280", "fontSize": "11px"})]
 
     elements = [summary, html.Div(check_items)]
 
     if ai_summary:
         elements.append(html.Div([
-            html.Div(f"AI: {ai_category or ''}".strip(), style={"color": "#909296", "fontSize": "10px", "marginTop": "8px", "fontWeight": "700"}),
-            html.Div(ai_summary, style={"color": "#C1C2C5", "fontSize": "11px", "marginTop": "2px"}),
-            html.Div(ai_action or "", style={"color": "#5C5F66", "fontSize": "10px", "marginTop": "2px", "fontStyle": "italic"}),
+            html.Div(f"AI: {ai_category or ''}".strip(), style={"color": "#6b7280", "fontSize": "10px", "marginTop": "8px", "fontWeight": "700"}),
+            html.Div(ai_summary, style={"color": "#374151", "fontSize": "11px", "marginTop": "2px"}),
+            html.Div(ai_action or "", style={"color": "#6b7280", "fontSize": "10px", "marginTop": "2px", "fontStyle": "italic"}),
         ]))
 
     return html.Div(elements, style={
-        "backgroundColor": "#16171a", "border": "1px solid #373A40", "borderRadius": "6px",
+        "backgroundColor": "#ffffff", "border": "1px solid #e5e7eb", "borderRadius": "6px",
         "padding": "10px",
     })
 
@@ -363,56 +374,57 @@ def _lineage_box(x0, x1, yc, half_h, row):
     if row is None:
         shapes = [dict(
             type="path", path=_rounded_rect_path(x0, yc - half_h, x1, yc + half_h, radius, radius),
-            line=dict(color="#373A40", width=1, dash="dot"),
-            fillcolor="rgba(0,0,0,0)", layer="above",
+            line=dict(color="#d9d6e3", width=1, dash="dot"),
+            fillcolor="rgba(255,255,255,0.6)", layer="above",
         )]
         annotations = [dict(
             x=(x0 + x1) / 2, y=yc, xref="x", yref="y", text="—",
-            showarrow=False, font=dict(color="#5C5F66", size=12),
+            showarrow=False, font=dict(color="#6b7280", size=12),
             xanchor="center", yanchor="middle",
         )]
-        return shapes, annotations, "#5C5F66"
+        return shapes, annotations, "#6b7280"
 
     status = row.get("overall_status") or "UNKNOWN"
     color = _STATUS_COLOR.get(status, _STATUS_COLOR["UNKNOWN"])
     table_name = row.get("table_name", "")
     ts = row.get("created_timestamp")
     ts_str = ts.strftime("%d %b %H:%M") if isinstance(ts, datetime) and pd.notna(ts) else ""
+    tint = {"PASS": "#f0fdf8", "WARNING": "#fffbeb", "CRITICAL": "#fff1f3"}.get(status, "#f8fafc")
+    tx = x0 + 0.30
 
-    shapes = [dict(
-        type="path", path=_rounded_rect_path(x0, yc - half_h, x1, yc + half_h, radius, radius),
-        line=dict(color=color, width=1.5),
-        fillcolor="#16171a", layer="above",
-    )]
+    shapes = [
+        # card body: light fill, soft border (the old near-black fill hid the text)
+        dict(type="path", path=_rounded_rect_path(x0, yc - half_h, x1, yc + half_h, radius, radius),
+             line=dict(color="#e2e0ea", width=1), fillcolor=tint, layer="above"),
+        # status accent down the left edge
+        dict(type="path", path=_rounded_rect_path(x0, yc - half_h, x0 + 0.11, yc + half_h, 0.05, 0.05),
+             line=dict(color=color, width=0), fillcolor=color, layer="above"),
+    ]
     annotations = [
-        dict(
-            x=(x0 + x1) / 2, y=yc + half_h * 0.50, xref="x", yref="y",
-            text=f"<b>{table_name}</b>", showarrow=False,
-            font=dict(color="#ffffff", size=11), xanchor="center", yanchor="middle",
-        ),
-        dict(
-            x=(x0 + x1) / 2, y=yc - half_h * 0.10, xref="x", yref="y",
-            text=status, showarrow=False,
-            font=dict(color=color, size=9), xanchor="center", yanchor="middle",
-        ),
+        dict(x=tx, y=yc + half_h * 0.42, xref="x", yref="y",
+             text=f"<b>{table_name}</b>", showarrow=False,
+             font=dict(color="#1f2937", size=12), xanchor="left", yanchor="middle"),
+        dict(x=tx, y=yc - half_h * 0.08, xref="x", yref="y",
+             text=f"<b>{status}</b>", showarrow=False,
+             font=dict(color=color, size=10), xanchor="left", yanchor="middle"),
     ]
     if ts_str:
         annotations.append(dict(
-            x=(x0 + x1) / 2, y=yc - half_h * 0.65, xref="x", yref="y",
+            x=tx, y=yc - half_h * 0.58, xref="x", yref="y",
             text=ts_str, showarrow=False,
-            font=dict(color="#5C5F66", size=8), xanchor="center", yanchor="middle",
+            font=dict(color="#6b7280", size=10), xanchor="left", yanchor="middle",
         ))
     return shapes, annotations, color
 
 
-def _lineage_curve(x0, y0, x1, y1, color, width=6):
+def _lineage_curve(x0, y0, x1, y1, color, width=3):
     """A smooth, thick bezier ribbon connector between two exact canvas points."""
     mid = (x0 + x1) / 2
     path = f"M{x0},{y0} C{mid},{y0} {mid},{y1} {x1},{y1}"
     return dict(
         type="path", path=path,
         line=dict(color=color, width=width),
-        opacity=0.9, layer="below",
+        opacity=0.65, layer="below",
     )
 
 
@@ -435,7 +447,8 @@ def _lineage_row_graph(shapes, annotations, y_range=(0, 1), height=90, click_tar
                 opacity=0,
             ),
             customdata=[cd for *_, cd in click_targets],
-            hoverinfo="none",
+            text=[f"{cd.get('table_name', '')}: click for run details" for *_, cd in click_targets],
+            hoverinfo="text",
             showlegend=False,
         ))
 
@@ -468,9 +481,9 @@ def _lineage_header_graph():
         annotations.append(dict(
             x=(x0 + x1) / 2, y=0.5, xref="x", yref="y",
             text=f"<b>{_LAYER_TITLES[layer]}</b>", showarrow=False,
-            font=dict(color="#5C5F66", size=11), xanchor="center", yanchor="middle",
+            font=dict(color="#542082", size=11), xanchor="center", yanchor="middle",
         ))
-    return _lineage_row_graph([], annotations, height=26)
+    return _lineage_row_graph([], annotations, height=30)
 
 
 _ROLE_SORT = {"PRIMARY": 0, "SECONDARY": 1, "TERTIARY": 2}
@@ -479,7 +492,7 @@ _ROLE_SORT = {"PRIMARY": 0, "SECONDARY": 1, "TERTIARY": 2}
 def _join_check_badge(check_status, label, value):
     color = _STATUS_COLOR.get(check_status, _STATUS_COLOR["UNKNOWN"])
     return html.Div([
-        html.Span(f"{label}: ", style={"color": "#5C5F66", "fontSize": "9px"}),
+        html.Span(f"{label}: ", style={"color": "#6b7280", "fontSize": "9px"}),
         html.Span(value, style={"color": color, "fontSize": "9px", "fontWeight": "700"}),
     ])
 
@@ -517,7 +530,12 @@ def _build_lineage_graph(df, df_joins=None, graph_id="cp-lineage-graph"):
         merge_yc[(layer_name, target_fqn)] = row_yc(len(families) + j)
 
     half_h = min(0.32, row_h * 0.42)
-    shapes = []
+    # soft column bands so Bronze / Silver / Gold read as three stages
+    shapes = [
+        dict(type="rect", x0=_LAYER_X[l][0] - 0.25, x1=_LAYER_X[l][1] + 0.25, y0=0, y1=1,
+             xref="x", yref="paper", line=dict(width=0), fillcolor="rgba(84,32,130,0.045)", layer="below")
+        for l in _LAYER_COLUMNS
+    ]
     annotations = []
     click_targets = []
 
@@ -547,7 +565,7 @@ def _build_lineage_graph(df, df_joins=None, graph_id="cp-lineage-graph"):
             cur, nxt = present_layers[i], present_layers[i + 1]
             if _LAYER_COLUMNS.index(nxt) != _LAYER_COLUMNS.index(cur) + 1:
                 continue
-            color = _lineage_connector_color(layer_rows.get(nxt)) or "#5C5F66"
+            color = _lineage_connector_color(layer_rows.get(nxt)) or "#6b7280"
             shapes.append(_lineage_curve(_LAYER_X[cur][1], yc, _LAYER_X[nxt][0], yc, color))
 
     # Shared fan-in targets: one box per target, fed by diagonal connectors
@@ -581,7 +599,7 @@ def _build_lineage_graph(df, df_joins=None, graph_id="cp-lineage-graph"):
             source_yc = family_yc.get(family)
             if source_yc is None or upstream_layer is None:
                 continue
-            color = _lineage_connector_color(target_row) or "#5C5F66"
+            color = _lineage_connector_color(target_row) or "#6b7280"
             shapes.append(_lineage_curve(_LAYER_X[upstream_layer][1], source_yc, x0, yc, color))
 
             orphan_check = join_checks_by_family.get(family, {}).get("JOIN_ORPHAN_RATE")
@@ -596,7 +614,7 @@ def _build_lineage_graph(df, df_joins=None, graph_id="cp-lineage-graph"):
                 showarrow=False, font=dict(color=color, size=8), xanchor="right", yanchor="top",
             ))
 
-    height = max(90 * n_rows, 90)
+    height = max(104 * n_rows, 110)
     return _lineage_row_graph(
         shapes, annotations, y_range=(0, 1), height=height,
         click_targets=click_targets, graph_id=graph_id,
@@ -605,29 +623,25 @@ def _build_lineage_graph(df, df_joins=None, graph_id="cp-lineage-graph"):
 
 def _stage_pill(stage, status, ts, agent):
     color = _STATUS_COLOR.get(status, _STATUS_COLOR["UNKNOWN"])
-    icon = "✓" if status == "PASS" else ("✕" if status == "CRITICAL" else "!")
-    ts_str = ts.strftime("%d %b %H:%M UTC") if isinstance(ts, datetime) and pd.notna(ts) else str(ts or "N/A")
-    agent_name = _format_agent_name(agent) if agent else STAGE_AGENT_NAMES.get(stage, "Unknown Agent")
-
+    ts_str = ts.strftime("%d %b %H:%M UTC") if isinstance(ts, datetime) and pd.notna(ts) else str(ts or "No run yet")
+    # The agent's name is fixed per stage. It used to come from the run's created_by
+    # text, so the same agent was "Transformation Agent" with no runs and
+    # "Sql Review Agent" once it had run.
+    agent_name = STAGE_AGENT_NAMES.get(stage) or _format_agent_name(agent)
+    word = {"PASS": "Passed", "WARNING": "Warning", "CRITICAL": "Critical"}.get(status)
+    if word is None:
+        # any other status the agent wrote (for example ERROR) is shown as it is,
+        # "No data" only when the stage has no run at all
+        word = str(status).replace("_", " ").capitalize() if ts is not None and status not in (None, "UNKNOWN") else "No data"
     return html.Div([
+        html.Div(stage, className="ds-flow-node", style={"background": color}),
         html.Div([
-            html.Span(icon, style={
-                "color": color, "fontWeight": "700", "marginRight": "8px", "fontSize": "14px",
-            }),
-            html.Span(agent_name, style={
-                "color": "#ffffff", "fontWeight": "600", "fontSize": "13px", "marginRight": "10px",
-            }),
-            html.Span(status, style={
-                "color": color, "fontWeight": "700", "fontSize": "11px",
-                "border": f"1px solid {color}", "borderRadius": "4px",
-                "padding": "1px 8px",
-            }),
-        ], style={"display": "flex", "alignItems": "center"}),
-        html.Div(f"{stage} · {STAGE_LABELS.get(stage, stage)}", style={
-            "color": "#909296", "fontSize": "11px", "marginTop": "4px",
-        }),
-        html.Div(f"⏱ {ts_str}", style={"color": "#5C5F66", "fontSize": "11px", "marginTop": "2px"}),
-    ], className="ds-stage-pill", style={"borderColor": color})
+            html.Div(agent_name, className="ds-flow-name"),
+            html.Div(STAGE_LABELS.get(stage, stage), className="ds-flow-sub"),
+            html.Div([html.Span(word, className="ds-dom-pill", style={"color": color, "background": color + "1f"}),
+                      html.Span(ts_str, className="ds-flow-ts")], className="ds-flow-foot"),
+        ], className="ds-flow-body"),
+    ], className="ds-flow-step", style={"--acc": color})
 
 
 @callback(
@@ -655,23 +669,30 @@ def load_trust_card(_, __):
     quarantined = int(counts.get("CRITICAL", 0))
 
     sparkline = _trust_sparkline(df_trend)
-    body_row = [
-        _trust_donut(released, pending, quarantined),
-        html.Div([
-            _legend_row("#2f9e44", "Released", released),
-            _legend_row("#f08c00", "Pending", pending),
-            _legend_row("#e03131", "Quarantined", quarantined),
-        ], style={"marginLeft": "20px"}),
-    ]
-    if sparkline is not None:
-        body_row.append(html.Div(sparkline, style={"marginLeft": "auto"}))
+    total = released + pending + quarantined
+    pct = round(100 * released / total) if total else 0
+    tone = "ok" if quarantined == 0 and pending == 0 and total else ("bad" if quarantined else "warn" if total else "none")
+    head = {"ok": "All tables are trusted", "warn": "Some tables are pending review",
+            "bad": "Some tables are quarantined", "none": "No table status yet"}[tone]
 
-    return dbc.Card(
-        dbc.CardBody(
-            html.Div(body_row, style={"display": "flex", "alignItems": "center"})
-        ),
-        style={"backgroundColor": "#1A1B1E", "border": "1px solid #373A40"},
-    )
+    def chip(label, n, col):
+        return html.Div([html.Div(str(n), className="ds-kpi-value ds-count", style={"color": col}),
+                         html.Div(label, className="ds-strip-label")], className="ds-trust-chip", style={"--acc": col})
+
+    return html.Div([
+        html.Div([
+            _trust_donut(released, pending, quarantined),
+            html.Div([
+                html.Div("Data trust", className="ds-hero-kicker"),
+                html.Div(head, className="ds-hero-title", style={"fontSize": "18px"}),
+                html.Div(f"{released} of {total} tables released" if total else "Run a validation to see trust levels",
+                         className="ds-hero-sub"),
+            ], className="ds-hero-text", style={"minWidth": "150px"}),
+            html.Div(sparkline, className="ds-trust-spark") if sparkline is not None else None,
+        ], className="ds-hero-row", style={"paddingBottom": "14px"}),
+        html.Div([chip("Released", released, "#10b981"), chip("Pending", pending, "#f59e0b"),
+                  chip("Quarantined", quarantined, "#be123c")], className="ds-trust-chips"),
+    ], className=f"ds-hero ds-hero-card-{tone}", style={"height": "100%", "paddingBottom": "16px"})
 
 
 @callback(
@@ -680,7 +701,7 @@ def load_trust_card(_, __):
     Input("control-plane-refresh-interval", "n_intervals"),
 )
 def load_stepper_card(_, __):
-    # ── Workflow stepper (UC1 -> UC3 -> UC2 -> UC4) ─────────────────────────
+    # ── Workflow stepper (UC1 -> UC2 -> UC3 -> UC4) ─────────────────────────
     try:
         df_stages = execute_query(get_control_plane_stage_status())
         stage_map = {
@@ -695,24 +716,11 @@ def load_stepper_card(_, __):
     for i, stage in enumerate(STAGE_ORDER):
         status, ts, agent = stage_map.get(stage, ("UNKNOWN", None, None))
         stepper_items.append(_stage_pill(stage, status, ts, agent))
-        if i < len(STAGE_ORDER) - 1:
-            stepper_items.append(html.Div("→", style={
-                "color": "#5C5F66", "fontSize": "18px", "padding": "0 4px",
-                "display": "flex", "alignItems": "center",
-            }))
 
-    return dbc.Card(
-        dbc.CardBody([
-            html.Div("Agentic Workflow", style={
-                "color": "#5C5F66", "fontSize": "11px", "fontWeight": "700",
-                "textTransform": "uppercase", "letterSpacing": "0.5px", "marginBottom": "12px",
-            }),
-            html.Div(stepper_items, style={
-                "display": "flex", "alignItems": "stretch", "flexWrap": "wrap", "gap": "4px",
-            }),
-        ]),
-        style={"backgroundColor": "#1A1B1E", "border": "1px solid #373A40"},
-    )
+    return html.Div([
+        html.Div("Agentic workflow", className="ds-block-label"),
+        html.Div(stepper_items, className="ds-flow"),
+    ], className="ds-flow-wrap")
 
 
 @callback(
@@ -735,20 +743,20 @@ def load_alerts_card(_, __):
         ]
     else:
         alert_items = [html.Div([
-            html.Div("✓", style={"color": "#2f9e44", "fontSize": "22px", "marginBottom": "6px"}),
-            html.Div("All clear", style={"color": "#C1C2C5", "fontSize": "13px", "fontWeight": "600"}),
-            html.Div("No active critical alerts", style={"color": "#5C5F66", "fontSize": "11px", "marginTop": "2px"}),
+            html.Div("✓", style={"color": "#10b981", "fontSize": "22px", "marginBottom": "6px"}),
+            html.Div("All clear", style={"color": "#374151", "fontSize": "13px", "fontWeight": "600"}),
+            html.Div("No active critical alerts", style={"color": "#6b7280", "fontSize": "11px", "marginTop": "2px"}),
         ], style={"textAlign": "center", "padding": "24px 0"})]
 
     return dbc.Card(
         dbc.CardBody([
             html.Div("Active Alerts", style={
-                "color": "#5C5F66", "fontSize": "11px", "fontWeight": "700",
+                "color": "#6b7280", "fontSize": "11px", "fontWeight": "700",
                 "textTransform": "uppercase", "letterSpacing": "0.5px", "marginBottom": "12px",
             }),
-            html.Div(alert_items, style={"maxHeight": "480px", "overflowY": "auto"}),
+            html.Div(show_more(alert_items, n=4, noun="more alerts"), style={"maxHeight": "480px", "overflowY": "auto"}),
         ]),
-        style={"backgroundColor": "#1A1B1E", "border": "1px solid #373A40", "height": "100%"},
+        style={"backgroundColor": "#ffffff", "border": "1px solid #e5e7eb", "height": "100%"},
     )
 
 
@@ -774,18 +782,18 @@ def load_lineage_card(_, __):
     if df_lineage is not None and not df_lineage.empty:
         lineage_body = _build_lineage_graph(df_lineage, df_joins, graph_id="cp-lineage-graph")
     else:
-        lineage_body = html.Div("No lineage data available", style={"color": "#5C5F66", "fontSize": "12px"})
+        lineage_body = html.Div("No lineage data available", style={"color": "#6b7280", "fontSize": "12px"})
 
     return dbc.Card(
         dbc.CardBody([
             html.Div("Data Lineage", style={
-                "color": "#5C5F66", "fontSize": "11px", "fontWeight": "700",
+                "color": "#6b7280", "fontSize": "11px", "fontWeight": "700",
                 "textTransform": "uppercase", "letterSpacing": "0.5px", "marginBottom": "12px",
             }),
             _lineage_header_graph(),
             lineage_body,
         ]),
-        style={"backgroundColor": "#1A1B1E", "border": "1px solid #373A40"},
+        style={"backgroundColor": "#ffffff", "border": "1px solid #e5e7eb"},
     )
 
 
@@ -805,18 +813,18 @@ def load_lineage_card_uc(_, __):
     if df_lineage_uc is not None and not df_lineage_uc.empty:
         lineage_body = _build_lineage_graph(df_lineage_uc, df_joins=None, graph_id="cp-lineage-graph-uc")
     else:
-        lineage_body = html.Div("No lineage data available", style={"color": "#5C5F66", "fontSize": "12px"})
+        lineage_body = html.Div("No lineage data available", style={"color": "#6b7280", "fontSize": "12px"})
 
     return dbc.Card(
         dbc.CardBody([
             html.Div("Data Lineage (Unity Catalog — Live)", style={
-                "color": "#5C5F66", "fontSize": "11px", "fontWeight": "700",
+                "color": "#6b7280", "fontSize": "11px", "fontWeight": "700",
                 "textTransform": "uppercase", "letterSpacing": "0.5px", "marginBottom": "12px",
             }),
             _lineage_header_graph(),
             lineage_body,
         ]),
-        style={"backgroundColor": "#1A1B1E", "border": "1px solid #373A40"},
+        style={"backgroundColor": "#ffffff", "border": "1px solid #e5e7eb"},
     )
 
 
@@ -836,19 +844,19 @@ def load_lineage_card_native(_, __):
     if df_lineage_native is not None and not df_lineage_native.empty:
         lineage_body = _build_lineage_graph(df_lineage_native, df_joins=None, graph_id="cp-lineage-graph-native")
     else:
-        lineage_body = html.Div("No lineage data available", style={"color": "#5C5F66", "fontSize": "12px"})
+        lineage_body = html.Div("No lineage data available", style={"color": "#6b7280", "fontSize": "12px"})
 
-    return dbc.Card(
+    return dbc.Card([
+        dbc.CardHeader([
+            html.H5("Data lineage", className="mb-0"),
+            html.Div("How each table flows from Bronze to Silver to Gold. Click a table to see its latest run.",
+                     className="text-muted small mt-1"),
+        ]),
         dbc.CardBody([
-            html.Div("Data Lineage (Native UC Traversal)", style={
-                "color": "#5C5F66", "fontSize": "11px", "fontWeight": "700",
-                "textTransform": "uppercase", "letterSpacing": "0.5px", "marginBottom": "12px",
-            }),
             _lineage_header_graph(),
             lineage_body,
         ]),
-        style={"backgroundColor": "#1A1B1E", "border": "1px solid #373A40"},
-    )
+    ])
 
 
 @callback(
@@ -879,11 +887,11 @@ def fetch_alert_detail(is_open):
     try:
         df_run = execute_query(*get_control_plane_alert_run(source, run_id))
         if df_run.empty:
-            return html.Div("Run details not found.", style={"color": "#5C5F66", "fontSize": "11px"})
+            return html.Div("Run details not found.", style={"color": "#6b7280", "fontSize": "11px"})
         return _alert_detail_body(source, df_run.iloc[0])
     except Exception as e:
         logger.error(f"Control plane alert run fetch failed: {e}")
-        return html.Div("Failed to load alert details.", style={"color": "#e03131", "fontSize": "11px"})
+        return html.Div("Failed to load alert details.", style={"color": "#be123c", "fontSize": "11px"})
 
 
 @callback(
@@ -919,11 +927,11 @@ def open_lineage_detail(click_data_old, click_data_uc, click_data_native, _close
     try:
         df_run = execute_query(*get_control_plane_alert_run(source, run_id))
         if df_run.empty:
-            body = html.Div("Run details not found.", style={"color": "#5C5F66", "fontSize": "11px"})
+            body = html.Div("Run details not found.", style={"color": "#6b7280", "fontSize": "11px"})
         else:
             body = _alert_detail_body(source, df_run.iloc[0])
     except Exception as e:
         logger.error(f"Control plane lineage run fetch failed: {e}")
-        body = html.Div("Failed to load run details.", style={"color": "#e03131", "fontSize": "11px"})
+        body = html.Div("Failed to load run details.", style={"color": "#be123c", "fontSize": "11px"})
 
     return True, table_name, body

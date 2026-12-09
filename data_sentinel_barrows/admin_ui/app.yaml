@@ -12,10 +12,8 @@ env:
   - name: "DATABRICKS_AUTH_MODE"
     value: "pat"
 
-  # Token is read from the app's secret resource "app_token"
-  # (scope s819534-data-sentinel, key app-token). Never put the value here.
   - name: "DATABRICKS_TOKEN"
-    valueFrom: "app_token"
+    valueFrom: "app_token"   # live app resource name (the secret KEY inside it is app-token)
 
   - name: "TARGET_CATALOG"
     value: "learning_dev"
@@ -23,13 +21,19 @@ env:
   - name: "TARGET_SCHEMA"
     value: "s819534"
 
-  # The two shared Agent 1 jobs (baseline; validation -> AI summary -> alerts) are found by name and
-  # created by the app when missing, so no job id is configured here. The jobs run these notebooks.
-  - name: "DS_AGENT1_NOTEBOOK_ROOT"
-    value: "/Workspace/Users/s819534@8451.com/Shashi-data-sentinel-barrows-dev/data_sentinel_barrows"
+  # Admins who can change Agents per Domain switches (comma-separated emails)
+  - name: "DATA_SENTINEL_ADMINS"
+    value: "s819534@8451.com,t371193@8451.com,r543435@8451.com"   # add the other two admins here
 
-  - name: "DS_DATE_SUGGESTION_ENDPOINT"
-    value: "databricks-gpt-oss-20b"
+  - name: "BASELINE_JOB_NAME"
+    value: "agent1-baseline-computation"
 
-  - name: "DS_IDLE_STOP_MINUTES"
-    value: "30"
+  - name: "VALIDATION_JOB_NAME"
+    value: "agent1-validation"
+
+  - name: "VALIDATION_RANGE_JOB_NAME"
+    value: "agent1-validation-range"
+
+  # Agent 2 job (jobs/agent2_reconciliation_job.json): found by name, started by the app, never created by it
+  - name: "AGENT2_RECON_JOB_NAME"
+    value: "agent2-reconciliation"

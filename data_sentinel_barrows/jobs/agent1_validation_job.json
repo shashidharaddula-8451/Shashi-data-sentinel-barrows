@@ -1,0 +1,117 @@
+{
+  "name": "agent1-validation",
+  "description": "Data Sentinel validation: validate every registered table for one business date (default: yesterday), AI summary, then Teams alerts. Managed from jobs/agent1_validation_job.json.",
+  "max_concurrent_runs": 5,
+  "queue": {
+    "enabled": true
+  },
+  "email_notifications": {
+    "on_failure": [
+      "{{NOTIFY_EMAIL}}"
+    ]
+  },
+  "tasks": [
+    {
+      "task_key": "validate",
+      "notebook_task": {
+        "notebook_path": "{{NOTEBOOK_ROOT}}/agent1/pipeline/02_validation_agent",
+        "base_parameters": {
+          "catalog": "{{job.parameters.catalog}}",
+          "schema": "{{job.parameters.schema}}",
+          "business_date": "{{job.parameters.business_date}}",
+          "table_filter": "{{job.parameters.fqn}}",
+          "trigger_source": "{{job.parameters.trigger_source}}",
+          "run_type": "{{job.parameters.run_type}}",
+          "pipeline_run_id": "{{job.run_id}}",
+          "job_id": "{{job.id}}",
+          "job_run_id": "{{job.run_id}}"
+        }
+      },
+      "environment_key": "serverless",
+      "max_retries": 1,
+      "min_retry_interval_millis": 120000,
+      "retry_on_timeout": false
+    },
+    {
+      "task_key": "ai_summary",
+      "depends_on": [
+        {
+          "task_key": "validate"
+        }
+      ],
+      "notebook_task": {
+        "notebook_path": "{{NOTEBOOK_ROOT}}/agent1/pipeline/03_ai_summarization",
+        "base_parameters": {
+          "catalog": "{{job.parameters.catalog}}",
+          "schema": "{{job.parameters.schema}}",
+          "validation_run_id": "{{tasks.validate.values.validation_run_id}}"
+        }
+      },
+      "environment_key": "serverless",
+      "max_retries": 1,
+      "min_retry_interval_millis": 120000,
+      "retry_on_timeout": false
+    },
+    {
+      "task_key": "alerts",
+      "depends_on": [
+        {
+          "task_key": "ai_summary"
+        }
+      ],
+      "run_if": "ALL_DONE",
+      "notebook_task": {
+        "notebook_path": "{{NOTEBOOK_ROOT}}/agent1/pipeline/04_teams_alert_dispatcher",
+        "source": "WORKSPACE",
+        "base_parameters": {
+          "catalog": "{{job.parameters.catalog}}",
+          "schema": "{{job.parameters.schema}}",
+          "validation_run_id": "{{tasks.validate.values.validation_run_id}}"
+        }
+      },
+      "environment_key": "serverless",
+      "max_retries": 1,
+      "min_retry_interval_millis": 120000,
+      "retry_on_timeout": false
+    }
+  ],
+  "environments": [
+    {
+      "environment_key": "serverless",
+      "spec": {
+        "client": "1"
+      }
+    }
+  ],
+  "parameters": [
+    {
+      "name": "catalog",
+      "default": "learning_dev"
+    },
+    {
+      "name": "schema",
+      "default": "s819534"
+    },
+    {
+      "name": "fqn",
+      "default": ""
+    },
+    {
+      "name": "business_date",
+      "default": ""
+    },
+    {
+      "name": "run_type",
+      "default": "SCHEDULED"
+    },
+    {
+      "name": "trigger_source",
+      "default": "SCHEDULE"
+    }
+  ],
+  "schedule": {
+    "quartz_cron_expression": "0 0 2 * * ?",
+    "timezone_id": "America/New_York",
+    "pause_status": "UNPAUSED"
+  }
+}

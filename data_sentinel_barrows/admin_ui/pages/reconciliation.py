@@ -6,7 +6,7 @@ import dash_bootstrap_components as dbc
 import dash_ag_grid as dag
 import logging
 import json
-from db.connection import execute_query, start_job_run
+from db.connection import execute_query, start_recon_run
 from flask import request as flask_request
 from db.queries import (
     get_reconciliation_run_summary,
@@ -245,7 +245,7 @@ def run_reconciliation_now(n_clicks, picked_date=None):
         email = flask_request.headers.get("X-Forwarded-Email")
     except Exception:
         email = None
-    run = start_job_run("reconciliation", {"business_date": str(picked_date or "")[:10], "table_filter": "",
+    run = start_recon_run({"business_date": str(picked_date or "")[:10], "table_filter": "",
                                            "triggered_by": f"UI:{email}" if email else "UI:unknown"},
                         notify_email=email or "")
     if not run["ok"]:

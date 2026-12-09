@@ -7,6 +7,7 @@ import dash_ag_grid as dag
 import logging
 from db.connection import execute_query
 from db.queries import get_all_kpis
+from components.layout_kit import stat_strip, empty_state, toolbar
 from components.alerts import (
     error_alert,
     info_alert,
@@ -69,8 +70,8 @@ layout = dbc.Container([
     dcc.Loading(
         id    = "kpibl-summary-loading",
         type  = "circle",
-        color = "#00c851",
-        children = dbc.Row(id="kpi-baselines-summary-cards", className="mb-4"),
+        color = "#047857",
+        children = html.Div(id="kpi-baselines-summary-cards"),
     ),
 
     # ── Filters ────────────────────────────────────────────────────────────
@@ -88,8 +89,8 @@ layout = dbc.Container([
                         placeholder="Select Gold table...",
                         clearable=True,
                         style={
-                            "backgroundColor": "#2b2b2b",
-                            "color"          : "#ffffff"
+                            "backgroundColor": "#ffffff",
+                            "color"          : "#111827"
                         }
                     )
                 ], md=5),
@@ -100,8 +101,8 @@ layout = dbc.Container([
                         placeholder="Select KPI...",
                         clearable=True,
                         style={
-                            "backgroundColor": "#2b2b2b",
-                            "color"          : "#ffffff"
+                            "backgroundColor": "#ffffff",
+                            "color"          : "#111827"
                         }
                     )
                 ], md=5),
@@ -122,7 +123,7 @@ layout = dbc.Container([
     dcc.Loading(
         id    = "kpibl-grid-loading",
         type  = "circle",
-        color = "#00c851",
+        color = "#047857",
         children =
             dbc.Card([
                 dbc.CardHeader(
@@ -142,7 +143,7 @@ layout = dbc.Container([
     dcc.Loading(
         id    = "kpibl-detail-loading",
         type  = "circle",
-        color = "#00c851",
+        color = "#047857",
         children =
             dbc.Card([
                 dbc.CardHeader(
@@ -273,11 +274,8 @@ def load_summary_cards(_):
         df = execute_query(_get_summary_query())
 
         if df.empty:
-            return dbc.Alert(
-                "No baselines computed yet. "
-                "Run KPI Assurance Agent → Baseline Computation notebook first.",
-                color="info"
-            )
+            return empty_state("No baselines computed yet",
+                               "Run the KPI Assurance Agent Baseline Computation notebook first.")
 
         row = df.iloc[0]
 
@@ -294,38 +292,14 @@ def load_summary_cards(_):
         insufficient = safe_int(row.get("insufficient_baselines"))
         latest_date  = str(row.get("latest_baseline_date", "N/A"))
 
-        def card(title, value, color_style=None):
-            return dbc.Col(
-                dbc.Card([
-                    dbc.CardBody([
-                        html.H3(
-                            str(value),
-                            className="text-center fw-bold mb-0",
-                            style=color_style or {"color": "#ffffff"}
-                        ),
-                        html.P(
-                            title,
-                            className="text-center small mb-0",
-                            style={"color": "#aaaaaa"}
-                        )
-                    ])
-                ], style={
-                    "backgroundColor": "#2b2b2b",
-                    "border"         : "1px solid #444"
-                }),
-                md=2
-            )
-
-        return dbc.Row([
-            card("Total Baselines",  total),
-            card("Gold Tables",      tables),
-            card("KPIs Baselined",   kpis),
-            card("Valid",            valid,
-                 {"color": "#00c851"} if valid > 0 else None),
-            card("Insufficient Data", insufficient,
-                 {"color": "#ffa500"} if insufficient > 0 else None),
-            card("Latest Date",      latest_date),
-        ])
+        return stat_strip([
+            ("Total baselines",   total, "info"),
+            ("Gold tables",       tables),
+            ("KPIs baselined",    kpis),
+            ("Valid",             valid, "ok" if valid > 0 else None),
+            ("Insufficient data", insufficient, "warn" if insufficient > 0 else None),
+            ("Latest date",       latest_date),
+        ], health=(valid, total))
 
     except Exception as e:
         logger.error(f"Failed to load KPI baseline summary: {str(e)}")
@@ -444,8 +418,8 @@ def load_baselines(n_clicks, gold_fqn, kpi_name):
                      "cellStyle": {"function": """
                          function(params) {
                              var v = (params.value || '').toUpperCase();
-                             if (v === 'VALID')             return {color: '#00c851'};
-                             if (v === 'INSUFFICIENT_DATA') return {color: '#ffa500'};
+                             if (v === 'VALID')             return {color: '#047857'};
+                             if (v === 'INSUFFICIENT_DATA') return {color: '#b45309'};
                              return null;
                          }
                      """}},
@@ -553,8 +527,8 @@ def show_baseline_detail(selected_rows):
                 dbc.CardHeader(
                     html.Strong("⚡ Anomaly Trigger Bounds"),
                     style={
-                        "backgroundColor": "#343a40",
-                        "color"          : "white"
+                        "backgroundColor": "#fafbfc",
+                        "color"          : "#111827"
                     }
                 ),
                 dbc.CardBody([
@@ -569,7 +543,7 @@ def show_baseline_detail(selected_rows):
                         dbc.Col([
                             html.H6(
                                 "🟡 Warning Zone",
-                                style={"color": "#ffa500"}
+                                style={"color": "#b45309"}
                             ),
                             html.P(
                                 "Triggers if today's average is outside:",
@@ -578,7 +552,7 @@ def show_baseline_detail(selected_rows):
                             html.P(
                                 f"[ {warn_low}  →  {warn_high} ]",
                                 className="fw-bold font-monospace",
-                                style={"color": "#ffa500"}
+                                style={"color": "#b45309"}
                             ),
                             html.Small(
                                 f"±{warn_pct:.0f}% from "
@@ -589,7 +563,7 @@ def show_baseline_detail(selected_rows):
                         dbc.Col([
                             html.H6(
                                 "🔴 Critical Zone",
-                                style={"color": "#ff6b6b"}
+                                style={"color": "#be123c"}
                             ),
                             html.P(
                                 "Triggers if today's average is outside:",
@@ -598,7 +572,7 @@ def show_baseline_detail(selected_rows):
                             html.P(
                                 f"[ {crit_low}  →  {crit_high} ]",
                                 className="fw-bold font-monospace",
-                                style={"color": "#ff6b6b"}
+                                style={"color": "#be123c"}
                             ),
                             html.Small(
                                 f"±{crit_pct:.0f}% from "
@@ -610,8 +584,8 @@ def show_baseline_detail(selected_rows):
                 ])
             ], className="mb-3",
             style={
-                "backgroundColor": "#2b2b2b",
-                "border"         : "1px solid #444"
+                "backgroundColor": "#ffffff",
+                "border"         : "1px solid #e5e7eb"
             })
 
     except Exception as e:
@@ -652,8 +626,8 @@ def show_baseline_detail(selected_rows):
                 dbc.CardHeader(
                     html.Strong("📋 KPI Registry Configuration"),
                     style={
-                        "backgroundColor": "#343a40",
-                        "color"          : "white"
+                        "backgroundColor": "#fafbfc",
+                        "color"          : "#111827"
                     }
                 ),
                 dbc.CardBody([
@@ -738,7 +712,7 @@ def show_baseline_detail(selected_rows):
                                     r.get("warning_deviation_pct")
                                 ),
                                 className="small",
-                                style={"color": "#ffa500"}
+                                style={"color": "#b45309"}
                             )
                         ], md=3),
                         dbc.Col([
@@ -751,7 +725,7 @@ def show_baseline_detail(selected_rows):
                                     r.get("critical_deviation_pct")
                                 ),
                                 className="small",
-                                style={"color": "#ff6b6b"}
+                                style={"color": "#be123c"}
                             )
                         ], md=3),
                     ], className="mb-3"),
@@ -794,8 +768,8 @@ def show_baseline_detail(selected_rows):
                 ])
             ], className="mb-3",
             style={
-                "backgroundColor": "#2b2b2b",
-                "border"         : "1px solid #444"
+                "backgroundColor": "#ffffff",
+                "border"         : "1px solid #e5e7eb"
             })
 
     except Exception as e:
@@ -840,8 +814,8 @@ def show_baseline_detail(selected_rows):
             dbc.CardHeader(
                 html.Strong("📈 Distribution Statistics"),
                 style={
-                    "backgroundColor": "#343a40",
-                    "color"          : "white"
+                    "backgroundColor": "#fafbfc",
+                    "color"          : "#111827"
                 }
             ),
             dbc.CardBody([
@@ -1003,8 +977,8 @@ def show_baseline_detail(selected_rows):
             ])
         ], className="mb-3",
         style={
-            "backgroundColor": "#2b2b2b",
-            "border"         : "1px solid #444"
+            "backgroundColor": "#ffffff",
+            "border"         : "1px solid #e5e7eb"
         }),
 
         # ── Anomaly Trigger Bounds ──────────────────────────────────────────
@@ -1018,8 +992,8 @@ def show_baseline_detail(selected_rows):
             dbc.CardHeader(
                 html.Strong("🔍 Audit"),
                 style={
-                    "backgroundColor": "#343a40",
-                    "color"          : "white"
+                    "backgroundColor": "#fafbfc",
+                    "color"          : "#111827"
                 }
             ),
             dbc.CardBody([
@@ -1057,8 +1031,8 @@ def show_baseline_detail(selected_rows):
                 ])
             ])
         ], style={
-            "backgroundColor": "#2b2b2b",
-            "border"         : "1px solid #444"
+            "backgroundColor": "#ffffff",
+            "border"         : "1px solid #e5e7eb"
         })
 
     ], fluid=True)
@@ -1103,8 +1077,8 @@ def show_baseline_detail(selected_rows):
                 dbc.CardHeader(
                     html.Strong("📋 KPI Registry Configuration"),
                     style={
-                        "backgroundColor": "#343a40",
-                        "color"          : "white"
+                        "backgroundColor": "#fafbfc",
+                        "color"          : "#111827"
                     }
                 ),
                 dbc.CardBody([
@@ -1179,7 +1153,7 @@ def show_baseline_detail(selected_rows):
                             html.Strong(
                                 fmt(r.get("warning_deviation_pct")),
                                 className="text-white small",
-                                style={"color": "#ffa500 !important"}
+                                style={"color": "#b45309 !important"}
                             )
                         ], md=3),
                         dbc.Col([
@@ -1190,7 +1164,7 @@ def show_baseline_detail(selected_rows):
                             html.Strong(
                                 fmt(r.get("critical_deviation_pct")),
                                 className="text-white small",
-                                style={"color": "#ff6b6b !important"}
+                                style={"color": "#be123c !important"}
                             )
                         ], md=3),
                     ], className="mb-3"),
@@ -1209,8 +1183,8 @@ def show_baseline_detail(selected_rows):
                 ])
             ], className="mt-3",
             style={
-                "backgroundColor": "#2b2b2b",
-                "border"         : "1px solid #444"
+                "backgroundColor": "#ffffff",
+                "border"         : "1px solid #e5e7eb"
             })
         else:
             registry_section = html.Div()

@@ -55,7 +55,7 @@ layout = dbc.Container([
     html.Div(id="txfm-reg-alert"),
 
     # ── Registered Transformations Grid ─
-    dcc.Loading(id="txfm-loading", type="circle", color="#00c851", children=[
+    dcc.Loading(id="txfm-loading", type="circle", color="#047857", children=[
     dbc.Card([
         dbc.CardHeader(
             dbc.Row([
@@ -92,6 +92,7 @@ layout = dbc.Container([
                         {"field": "last_review_status",     "headerName": "Last Review",   "minWidth": 150,
                          "cellStyle": {"function": AG_STATUS_CELL_STYLE_JS}},
                         {"field": "last_reviewed_timestamp","headerName": "Last Reviewed", "minWidth": 180},
+                        {"field": "registered_by",         "headerName": "Registered By", "minWidth": 170},
                         {"field": "is_active",              "headerName": "Active",        "width": 90},
                     ],
                     page_size=10,
@@ -164,8 +165,8 @@ layout = dbc.Container([
                         placeholder="Select Silver target table...",
                         clearable=False,
                         style={
-                            "backgroundColor": "#2b2b2b",
-                            "color"          : "#ffffff"
+                            "backgroundColor": "#ffffff",
+                            "color"          : "#111827"
                         }
                     ),
                     dbc.FormText(
@@ -183,8 +184,8 @@ layout = dbc.Container([
                         placeholder="Select Raw source table...",
                         clearable=False,
                         style={
-                            "backgroundColor": "#2b2b2b",
-                            "color"          : "#ffffff"
+                            "backgroundColor": "#ffffff",
+                            "color"          : "#111827"
                         }
                     ),
                     dbc.FormText(
@@ -204,13 +205,13 @@ layout = dbc.Container([
                         id="txfm-reg-notebook-path-input",
                         type="text",
                         placeholder=(
-                            "/Users/s819534@8451.com/"
+                            "/Users/s115118@8451.com/"
                             "data_trust_layer/..."
                         ),
                         style={
-                            "backgroundColor": "#2b2b2b",
-                            "color"          : "#ffffff",
-                            "borderColor"    : "#555"
+                            "backgroundColor": "#ffffff",
+                            "color"          : "#111827",
+                            "borderColor"    : "#e5e7eb"
                         }
                     )
                 ], md=8),
@@ -229,8 +230,8 @@ layout = dbc.Container([
                         value="PYTHON",
                         clearable=False,
                         style={
-                            "backgroundColor": "#2b2b2b",
-                            "color"          : "#ffffff"
+                            "backgroundColor": "#ffffff",
+                            "color"          : "#111827"
                         }
                     )
                 ], md=4),
@@ -249,9 +250,9 @@ layout = dbc.Container([
                             "e.g. transform_raw_to_silver_transactions"
                         ),
                         style={
-                            "backgroundColor": "#2b2b2b",
-                            "color"          : "#ffffff",
-                            "borderColor"    : "#555"
+                            "backgroundColor": "#ffffff",
+                            "color"          : "#111827",
+                            "borderColor"    : "#e5e7eb"
                         }
                     )
                 ], md=6),
@@ -267,9 +268,9 @@ layout = dbc.Container([
                         min=1,
                         max=100,
                         style={
-                            "backgroundColor": "#2b2b2b",
-                            "color"          : "#ffffff",
-                            "borderColor"    : "#555"
+                            "backgroundColor": "#ffffff",
+                            "color"          : "#111827",
+                            "borderColor"    : "#e5e7eb"
                         }
                     ),
                     dbc.FormText(
@@ -287,9 +288,9 @@ layout = dbc.Container([
                         type="text",
                         placeholder="Your name or email...",
                         style={
-                            "backgroundColor": "#2b2b2b",
-                            "color"          : "#ffffff",
-                            "borderColor"    : "#555"
+                            "backgroundColor": "#ffffff",
+                            "color"          : "#111827",
+                            "borderColor"    : "#e5e7eb"
                         }
                     )
                 ], md=3),
@@ -305,9 +306,9 @@ layout = dbc.Container([
                         ),
                         rows=3,
                         style={
-                            "backgroundColor": "#2b2b2b",
-                            "color"          : "#ffffff",
-                            "borderColor"    : "#555"
+                            "backgroundColor": "#ffffff",
+                            "color"          : "#111827",
+                            "borderColor"    : "#e5e7eb"
                         }
                     )
                 ], md=8),
@@ -328,7 +329,7 @@ layout = dbc.Container([
                         inputStyle={"marginRight": "8px"},
                         labelStyle={
                             "display"     : "block",
-                            "color"       : "#ffffff",
+                            "color"       : "#111827",
                             "marginBottom": "4px"
                         }
                     )
@@ -370,6 +371,7 @@ def _build_txfm_row(row) -> dict:
         "last_reviewed_timestamp": str(
             row.get("last_reviewed_timestamp", "Never")
         ),
+        "registered_by"          : str(row.get("registered_by", "unknown")),
         "is_active"              : str(row.get("is_active", True))
     }
 
@@ -576,63 +578,32 @@ def register_transformation(
     if not n_clicks:
         return "", []
 
-    required = {
-        "Target Table"  : target_fqn,
-        "Source Table"  : source_fqn,
-        "Notebook Path" : notebook_path,
-        "Survival Rate" : survival_rate,
-        "Registered By" : registered_by
-    }
-
-    missing = [k for k, v in required.items() if not v]
-    if missing:
-        return error_alert(
-            f"Please fill in: {', '.join(missing)}"
-        ), []
-
-    if not checks_enabled:
-        return error_alert(
-            "Please select at least one check to enable."
-        ), []
+    # Shared Agent 3 validation (same as the wizard and SQL Review page):
+    # workspace path + notebook/function exist, survival 92 or 0.92,
+    # duplicate guard, date columns, signed-in user as registered_by.
+    from utils.transformation_registration import RegistrationRequest, register_in_app
 
     try:
-        survival = float(survival_rate)
-        if survival > 1.0:
-            survival = survival / 100.0
-    except (TypeError, ValueError):
-        return error_alert(
-            "Survival rate must be a number (e.g. 92 or 0.92)"
-        ), []
-
-    txfm_id     = str(uuid.uuid4())[:13]
-    checks_json = json.dumps(checks_enabled)
-
-    try:
-        query = insert_transformation(
-            transformation_id           = txfm_id,
-            target_fully_qualified_name = target_fqn,
-            target_layer                = "SILVER",
-            notebook_path               = notebook_path.strip(),
-            notebook_language           = language or "PYTHON",
-            function_name               = (function_name or "").strip(),
-            source_fully_qualified_name = source_fqn,
-            transformation_description  = (description or "").strip(),
-            checks_enabled              = checks_json,
-            expected_survival_rate      = survival,
-            registered_by               = registered_by.strip()
-        )
-        execute_write(*query)
-
-        df   = execute_query(get_all_transformations())
-        rows = [_build_txfm_row(row) for _, row in df.iterrows()]
-
-        return (
-            success_alert(
-                f"Transformation registered. ID: {txfm_id}"
-            ),
-            rows
-        )
-
+        result = register_in_app(RegistrationRequest(
+            target_fqn             = target_fqn,
+            source_fqn             = source_fqn,
+            notebook_path          = notebook_path,
+            checks_enabled         = checks_enabled or [],
+            expected_survival_rate = survival_rate,
+            target_layer           = "SILVER",
+            notebook_language      = language or "PYTHON",
+            function_name          = function_name or "",
+            description            = description or "",
+            registered_by_hint     = registered_by,
+        ))
     except Exception as e:
         logger.error(f"Failed to register transformation: {str(e)}")
-        return error_alert(f"Registration failed: {str(e)}"), []
+        return error_alert(f"Registration failed: {str(e)}"), dash.no_update
+
+    if not result.ok:
+        # Keep the grid as it is; only show why the registration was refused.
+        return error_alert(result.message), dash.no_update
+
+    df   = execute_query(get_all_transformations())
+    rows = [_build_txfm_row(row) for _, row in df.iterrows()]
+    return success_alert(result.message), rows

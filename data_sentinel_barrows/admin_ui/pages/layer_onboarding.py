@@ -5,7 +5,7 @@ import dash
 from dash import dcc, html, Input, Output, State, callback, ALL, ctx, MATCH
 import dash_bootstrap_components as dbc
 from db.connection import (execute_query, execute_write, validate_identifier, get_connection,
-                           ensure_job, start_job_run, JOB_NAMES, JOB_SCHEDULE_TEXT)
+                           find_recon_job, start_recon_run, RECON_JOB_NAME, RECON_JOB_SCHEDULE_TEXT)
 from config.settings import TARGET_CATALOG, TARGET_SCHEMA, THRESHOLD_UNITS
 from components.alerts import error_alert, warning_alert
 from datetime import date, timedelta
@@ -835,7 +835,7 @@ def _metric_table(trans_key, candidates, pre_metrics, default_warn, default_crit
                               value=(saved or {}).get("crit", default_crit), disabled=not enabled,
                               style=INPUT_STYLE), style={**_CELL, "width": "110px"}),
         ]))
-    head = html.Tr([html.Th(t, style=_HEAD) for t in ("Column", "Warn", "Crit")])
+    head = html.Tr([html.Th(t, style=_HEAD) for t in ("Column", "Warning", "Critical")])
     return html.Div(html.Table([html.Thead(head), html.Tbody(rows)],
                                style={"width": "100%", "borderCollapse": "collapse"}),
                     style={"overflowX": "auto", "maxHeight": "420px", "overflowY": "auto"})
@@ -889,7 +889,7 @@ def build_step2(layers: list, checks_prefill: dict = None, source_fqn: str = "")
                     ], md=6),
                     *([] if no_overall else [
                         dbc.Col([
-                            html.Label("Warn",
+                            html.Label("Warning",
                                        style={**LABEL_STYLE, "fontSize": "11px"}),
                             dbc.Input(
                                 id={"type": "lo-check-warn",
@@ -899,7 +899,7 @@ def build_step2(layers: list, checks_prefill: dict = None, source_fqn: str = "")
                             ),
                         ], md=2),
                         dbc.Col([
-                            html.Label("Crit",
+                            html.Label("Critical",
                                        style={**LABEL_STYLE, "fontSize": "11px"}),
                             dbc.Input(
                                 id={"type": "lo-check-crit",
@@ -1030,10 +1030,10 @@ def build_step3(source_meta: dict, layers: list, checks: dict, mode: dict = None
         section_header = dbc.Row([
             dbc.Col(html.Small("Check",
                 style={**MUTED_STYLE, "fontWeight": "700"}), md=5),
-            dbc.Col(html.Small("Warn",
+            dbc.Col(html.Small("Warning",
                 style={**MUTED_STYLE, "fontWeight": "700",
                        "color": "#ffa500"}), md=3),
-            dbc.Col(html.Small("Crit",
+            dbc.Col(html.Small("Critical",
                 style={**MUTED_STYLE, "fontWeight": "700",
                        "color": "#ff6b6b"}), md=3),
         ], style={"borderBottom": f"1px solid {BORDER_COLOR}",
@@ -1755,7 +1755,7 @@ def run_reconciliation_now(n, source_meta):
         email = flask_request.headers.get("X-Forwarded-Email")
     except Exception:
         email = None
-    run = start_job_run("reconciliation", {"business_date": "", "table_filter": fqn,
+    run = start_recon_run({"business_date": "", "table_filter": fqn,
                                            "triggered_by": f"UI:{email}" if email else "UI:unknown"},
                         notify_email=email or "")
     if not run["ok"]:
@@ -2092,12 +2092,12 @@ def execute_onboarding(n, source_meta, layers, checks, mode=None):
     # ── The shared Agent 2 job: found, or created when it does not exist yet ──
     job_ready = False
     if all_ok:
-        job = ensure_job("reconciliation")
+        job = find_recon_job()
         job_ready = job["ok"]
         steps.append({
             "label": "Reconciliation job",
             "state": "done" if job["ok"] else "error",
-            "detail": (job["message"] or f"{JOB_NAMES['reconciliation']} runs {JOB_SCHEDULE_TEXT['reconciliation']}")
+            "detail": (job["message"] or f"{RECON_JOB_NAME} runs {RECON_JOB_SCHEDULE_TEXT}")
                       if job["ok"] else job["message"],
         })
 

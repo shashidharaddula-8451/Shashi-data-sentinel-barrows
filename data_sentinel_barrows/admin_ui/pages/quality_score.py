@@ -152,6 +152,7 @@ def _load_dimension_scores_for_date(business_date: str) -> dict:
                   'NULL_SPIKE',
                   'MALFORMED_RECORDS',
                   'SCHEMA_CONFORMANCE',
+                  'SCHEMA_DRIFT',
                   'NUMERIC_RANGE',
                   'CATEGORICAL_DOMAIN',
                   'CROSS_COLUMN_CONSISTENCY',
@@ -313,6 +314,7 @@ def _load_all_dimension_counts(dates: list, conn=None) -> dict:
         WHERE business_date BETWEEN :lo AND :hi
           AND check_type IN (
               'NULL_SPIKE', 'MALFORMED_RECORDS', 'SCHEMA_CONFORMANCE',
+              'SCHEMA_DRIFT',
               'NUMERIC_RANGE', 'CATEGORICAL_DOMAIN',
               'CROSS_COLUMN_CONSISTENCY', 'CARDINALITY_DRIFT'
           )
@@ -497,108 +499,55 @@ def _compute_trends(history: list) -> dict:
 
 def _score_color(score: float) -> str:
     if score is None:
-        return "#aaaaaa"
+        return "#6b7280"
     if score >= 90:
-        return "#00c851"
+        return "#047857"
     if score >= 75:
-        return "#ffa500"
-    return "#ff6b6b"
+        return "#b45309"
+    return "#be123c"
 
 
 def _score_bg(score: float) -> str:
     if score is None:
-        return "#1a1a1a"
+        return "#f3f4f7"
     if score >= 90:
-        return "#002800"
+        return "#ecfdf5"
     if score >= 75:
-        return "#3d2000"
-    return "#3d0000"
+        return "#fffbeb"
+    return "#fef2f2"
 
 
 def _trend_element(label: str, delta) -> html.Span:
     if delta is None:
         return html.Span()
     arrow  = "↑" if delta >= 0 else "↓"
-    color  = "#00c851" if delta >= 0 else "#ff6b6b"
+    color  = "#047857" if delta >= 0 else "#be123c"
     sign   = "+" if delta >= 0 else ""
     return html.Span(
         f"{arrow} {sign}{delta} pts {label}",
         style={
             "color"      : color,
-            "fontSize"   : "15px",
-            "marginRight": "24px",
+            "fontSize"   : "13px",
+            "fontWeight" : "600",
+            "marginRight": "18px",
         }
     )
 
 
 def _dimension_row(key: str, score) -> html.Div:
-    label       = DIMENSION_LABELS[key]
-    description = DIMENSION_DESCRIPTIONS[key]
-    color       = _score_color(score)
-    bg          = _score_bg(score)
-    score_text  = f"{score}/100" if score is not None else "No data"
-
-    # Progress bar width
-    bar_width = f"{score}%" if score is not None else "0%"
-
+    """One compact dimension card: name, score, bar and a one-line description."""
+    color = _score_color(score)
+    score_text = f"{score}" if score is not None else "No data"
     return html.Div([
-        dbc.Row([
-            dbc.Col([
-                html.Div(
-                    label,
-                    style={
-                        "color"    : "#ffffff",
-                        "fontSize" : "16px",
-                        "fontWeight": "500",
-                    }
-                ),
-                html.Div(
-                    description,
-                    style={
-                        "color"   : "#888888",
-                        "fontSize": "13px",
-                        "marginTop": "2px",
-                    }
-                ),
-            ], md=6),
-            dbc.Col([
-                # Progress bar
-                html.Div([
-                    html.Div(
-                        style={
-                            "width"          : bar_width,
-                            "height"         : "6px",
-                            "backgroundColor": color,
-                            "borderRadius"   : "3px",
-                            "transition"     : "width 0.3s ease",
-                        }
-                    )
-                ], style={
-                    "backgroundColor": "#333333",
-                    "borderRadius"   : "3px",
-                    "marginTop"      : "8px",
-                    "marginBottom"   : "4px",
-                }),
-            ], md=4, className="d-flex align-items-center"),
-            dbc.Col([
-                html.Div(
-                    score_text,
-                    style={
-                        "color"    : color,
-                        "fontSize" : "16px",
-                        "fontWeight": "700",
-                        "textAlign": "right",
-                    }
-                )
-            ], md=2),
-        ], align="center"),
-    ], style={
-        "padding"        : "16px 20px",
-        "marginBottom"   : "8px",
-        "borderRadius"   : "8px",
-        "backgroundColor": bg,
-        "borderLeft"     : f"4px solid {color}",
-    })
+        html.Div([
+            html.Div(DIMENSION_LABELS[key], className="ds-dim-name"),
+            html.Div([html.Span(score_text, style={"color": color}),
+                      html.Span("/100", className="ds-dim-of") if score is not None else None],
+                     className="ds-dim-score"),
+        ], className="ds-dim-top"),
+        html.Div(html.Div(style={"width": f"{score or 0}%", "background": color}), className="ds-dim-bar"),
+        html.Div(DIMENSION_DESCRIPTIONS[key], className="ds-dim-desc", title=DIMENSION_DESCRIPTIONS[key]),
+    ], className="ds-dim", style={"--acc": color})
 
 
 def _build_chart(history: list) -> dcc.Graph:
@@ -606,7 +555,7 @@ def _build_chart(history: list) -> dcc.Graph:
     if not history:
         return html.P(
             "Not enough history to display trend chart.",
-            style={"color": "#aaaaaa", "fontSize": "14px",
+            style={"color": "#6b7280", "fontSize": "14px",
                    "textAlign": "center", "padding": "40px"}
         )
 
@@ -627,17 +576,17 @@ def _build_chart(history: list) -> dcc.Graph:
                   line_width=0, layer="below")
 
     # ── Reference lines ────────────────────────────────────────────────────
-    fig.add_hline(y=90, line_dash="dot", line_color="#00c851",
+    fig.add_hline(y=90, line_dash="dot", line_color="#047857",
                   line_width=1,
                   annotation_text="Good",
                   annotation_position="right",
-                  annotation_font_color="#00c851",
+                  annotation_font_color="#047857",
                   annotation_font_size=11)
-    fig.add_hline(y=75, line_dash="dot", line_color="#ffa500",
+    fig.add_hline(y=75, line_dash="dot", line_color="#b45309",
                   line_width=1,
                   annotation_text="Fair",
                   annotation_position="right",
-                  annotation_font_color="#ffa500",
+                  annotation_font_color="#b45309",
                   annotation_font_size=11)
 
     # ── Score line ─────────────────────────────────────────────────────────
@@ -646,34 +595,34 @@ def _build_chart(history: list) -> dcc.Graph:
         y    = scores,
         mode = "lines+markers",
         name = "Quality Score",
-        line = dict(color="#4a9edd", width=2.5),
+        line = dict(color="#2563eb", width=2.5),
         marker = dict(
             color = point_colors,
             size  = 7,
-            line  = dict(color="#ffffff", width=1)
+            line  = dict(color="#111827", width=1)
         ),
         hovertemplate = "<b>%{x}</b><br>Score: %{y}/100<extra></extra>",
     ))
 
     fig.update_layout(
         height         = 280,
-        paper_bgcolor  = "#2b2b2b",
-        plot_bgcolor   = "#2b2b2b",
-        font           = dict(color="#aaaaaa", size=12),
+        paper_bgcolor  = "#ffffff",
+        plot_bgcolor   = "#ffffff",
+        font           = dict(color="#6b7280", size=12),
         showlegend     = False,
         margin         = dict(l=50, r=80, t=20, b=40),
         yaxis          = dict(
             range      = [0, 105],
-            gridcolor  = "#333333",
-            tickcolor  = "#555555",
-            linecolor  = "#444444",
+            gridcolor  = "#eceef2",
+            tickcolor  = "#e5e7eb",
+            linecolor  = "#e5e7eb",
             ticksuffix = "",
             dtick      = 25,
         ),
         xaxis          = dict(
-            gridcolor  = "#333333",
-            tickcolor  = "#555555",
-            linecolor  = "#444444",
+            gridcolor  = "#eceef2",
+            tickcolor  = "#e5e7eb",
+            linecolor  = "#e5e7eb",
         ),
         hovermode = "x unified",
     )
@@ -695,114 +644,43 @@ def _build_page(today_dims: dict, history: list, trends: dict) -> html.Div:
     # Latest date with data
     latest_date = history[-1][0] if history else "—"
 
+    from components.layout_kit import gauge, page_head
+    verdict = ("Good" if overall is not None and overall >= 90 else
+               "Fair" if overall is not None and overall >= 75 else
+               "Needs attention" if overall is not None else "No data yet")
     return html.Div([
 
-        # ── Page title ─────────────────────────────────────────────────────
-        html.H2(
-            "Data Quality Score",
-            className="mt-4 mb-1",
-            style={"color": "#ffffff"}
-        ),
-        html.P(
-            "A single measure of overall data platform health, "
-            "computed from all four validation agents.",
-            className="text-muted mb-4",
-            style={"fontSize": "15px"}
-        ),
+        page_head("Data Quality Score",
+                  "One measure of platform health, computed from all four validation agents."),
 
-        dbc.Row([
-
-            # ── Left: Overall score ────────────────────────────────────────
-            dbc.Col([
+        html.Div([
+            html.Div([
+                gauge(overall, overall_color),
                 html.Div([
-                    # Big number
-                    html.Div(
-                        f"{overall}/100" if overall is not None else "—",
-                        style={
-                            "color"     : overall_color,
-                            "fontSize"  : "64px",
-                            "fontWeight": "800",
-                            "lineHeight": "1",
-                            "marginBottom": "8px",
-                        }
-                    ),
-                    html.Div(
-                        "Overall Score",
-                        style={
-                            "color"       : "#aaaaaa",
-                            "fontSize"    : "14px",
-                            "marginBottom": "20px",
-                        }
-                    ),
-                    # Trend line
-                    html.Div([
-                        _trend_element("vs last week",  trends.get("vs_week")),
-                    ], style={"marginBottom": "6px"}),
-                    html.Div([
-                        _trend_element("vs last month", trends.get("vs_month")),
-                    ]),
-                    html.Div(
-                        f"As of {latest_date}",
-                        style={
-                            "color"    : "#555555",
-                            "fontSize" : "12px",
-                            "marginTop": "20px",
-                        }
-                    ),
-                ], style={
-                    "backgroundColor": overall_bg,
-                    "borderLeft"     : f"4px solid {overall_color}",
-                    "borderRadius"   : "8px",
-                    "padding"        : "32px",
-                    "height"         : "100%",
-                })
-            ], md=4),
+                    html.Div("Overall score", className="ds-hero-kicker"),
+                    html.Div(verdict, className="ds-hero-title", style={"color": overall_color}),
+                    html.Div([_trend_element("vs last week", trends.get("vs_week")),
+                              _trend_element("vs last month", trends.get("vs_month"))], className="ds-trend-row"),
+                    html.Div(f"As of {latest_date}", className="ds-hero-sub"),
+                ], className="ds-hero-text"),
+                html.Div([html.Span("90-100 Good", style={"color": "#047857"}),
+                          html.Span("75-89 Fair", style={"color": "#b45309"}),
+                          html.Span("Below 75 Needs attention", style={"color": "#be123c"})], className="ds-legend-col"),
+            ], className="ds-hero-row"),
+        ], className="ds-hero", style={"paddingBottom": "18px"}),
 
-            # ── Right: Dimension breakdown ─────────────────────────────────
-            dbc.Col([
-                html.Div(
-                    "Score breakdown",
-                    style={
-                        "color"       : "#aaaaaa",
-                        "fontSize"    : "13px",
-                        "marginBottom": "12px",
-                        "fontWeight"  : "600",
-                        "letterSpacing": "1px",
-                        "textTransform": "uppercase",
-                    }
-                ),
-                *[
-                    _dimension_row(key, today_dims.get(key))
-                    for key in WEIGHTS.keys()
-                ],
-                # ── Scoring legend ─────────────────────────────────────────
-                html.Div([
-                    html.Span("90–100 Good  ",
-                              style={"color": "#00c851", "fontSize": "12px"}),
-                    html.Span("75–89 Fair  ",
-                              style={"color": "#ffa500", "fontSize": "12px"}),
-                    html.Span("0–74 Needs attention",
-                              style={"color": "#ff6b6b", "fontSize": "12px"}),
-                ], style={"marginTop": "12px", "paddingLeft": "4px"}),
-            ], md=8),
-
-        ], className="mb-4"),
+        html.Div("Score breakdown", className="ds-block-label"),
+        html.Div([_dimension_row(key, today_dims.get(key)) for key in WEIGHTS.keys()], className="ds-dim-grid"),
 
         # ── Historical chart ───────────────────────────────────────────────
         dbc.Card([
             dbc.CardHeader(
-                html.H6(
-                    "90-Day Score Trend",
-                    className="mb-0 text-white"
-                )
+                html.H5("90-Day Score Trend", className="mb-0")
             ),
             dbc.CardBody([
                 _build_chart(history)
             ])
-        ], style={
-            "backgroundColor": "#2b2b2b",
-            "border"         : "1px solid #444"
-        }),
+        ], className="mb-3"),
 
     ], style={"maxWidth": "1100px"})
 
@@ -830,13 +708,13 @@ layout = dbc.Container([
         dbc.Col([
             html.Div(
                 id    = "qs-refresh-indicator",
-                style = {"color": "#64748b", "fontSize": "12px",
+                style = {"color": "#6b7280", "fontSize": "12px",
                         "marginBottom": "8px"}
             )
         ], md=8),
         dbc.Col([
             dbc.Button(
-                "⏸ Pause Auto-Refresh",
+                "Pause Auto-Refresh",
                 id       = "qs-refresh-toggle",
                 color    = "secondary",
                 outline  = True,
@@ -850,7 +728,7 @@ layout = dbc.Container([
     dcc.Loading(
         id    = "qs-loading",
         type  = "circle",
-        color = "#00c851",
+        color = "#047857",
         children = html.Div(id="qs-page-content")
     )
 ], fluid=True)
@@ -895,14 +773,14 @@ def toggle_qs_refresh(n_clicks, is_paused):
     if new_paused:
         return (
             True,
-            "▶ Resume Auto-Refresh",
+            "Resume Auto-Refresh",
             "success",
             "Auto-refresh paused",
             True,
         )
     return (
         False,
-        "⏸ Pause Auto-Refresh",
+        "Pause Auto-Refresh",
         "secondary",
         "Auto-refreshing every 5 minutes",
         False,

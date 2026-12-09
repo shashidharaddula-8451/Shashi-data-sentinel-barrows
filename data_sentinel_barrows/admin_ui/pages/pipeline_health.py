@@ -9,7 +9,7 @@ import pandas as pd
 from datetime import date, datetime, timedelta
 import math
 import logging
-from db.connection import execute_query
+from utils.agent_domain_state import query_visible as execute_query
 from config.settings import TARGET_CATALOG, TARGET_SCHEMA
 import dash_ag_grid as dag
 from components.alerts import ag_grid_props, AG_STATUS_CELL_STYLE_JS
@@ -38,8 +38,8 @@ BASELINE_WINDOW_END   = "2026-06-17"
 # Fallback colour palette assigned by registration order, since colour is not
 # a registry attribute. Cycled if more pipelines are registered than colours.
 _COLOR_PALETTE = [
-    ("#375a7f", "#4a9edd"),
-    ("#2d6a4f", "#00c851"),
+    ("#375a7f", "#2563eb"),
+    ("#2d6a4f", "#047857"),
     ("#7c4a9e", "#b46eea"),
     ("#9e4a4a", "#ea6e6e"),
     ("#9e8a4a", "#eac86e"),
@@ -95,17 +95,17 @@ def _load_pipelines() -> dict:
     return pipelines
 
 STATUS_COLOR = {
-    "CRITICAL": "#ff6b6b",
-    "WARNING" : "#ffa500",
-    "PASS"    : "#00c851",
-    "UNKNOWN" : "#aaaaaa",
+    "CRITICAL": "#be123c",
+    "WARNING" : "#b45309",
+    "PASS"    : "#047857",
+    "UNKNOWN" : "#6b7280",
 }
 
 STATUS_BG = {
-    "CRITICAL": "#3d0000",
-    "WARNING" : "#3d2000",
-    "PASS"    : "#002800",
-    "UNKNOWN" : "#1a1a1a",
+    "CRITICAL": "#fef2f2",
+    "WARNING" : "#fffbeb",
+    "PASS"    : "#ecfdf5",
+    "UNKNOWN" : "#f3f4f7",
 }
 
 STATUS_EMOJI = {
@@ -116,6 +116,8 @@ STATUS_EMOJI = {
 }
 
 # ── Layout ─────────────────────────────────────────────────────────────────
+
+from components.layout_kit import page_head
 
 layout = dbc.Container([
 
@@ -128,27 +130,19 @@ layout = dbc.Container([
 
     dcc.Store(id="ph-refresh-paused", data=True),
 
-    html.H2(
-        "Pipeline Health",
-        className = "mt-4 mb-1"
-    ),
-    html.P(
-        "Daily ingestion pipeline status, reliability trends, "
-        "and failure history for all registered data pipelines.",
-        className = "text-muted mb-4",
-        style     = {"fontSize": "15px"}
-    ),
+    page_head("Pipeline Health",
+              "Daily ingestion status, reliability trends and failure history for every registered pipeline."),
     dbc.Row([
         dbc.Col([
             html.Div(
                 id    = "ph-refresh-indicator",
-                style = {"color": "#64748b", "fontSize": "12px",
+                style = {"color": "#6b7280", "fontSize": "12px",
                         "marginBottom": "8px"}
             )
         ], md=8),
         dbc.Col([
             dbc.Button(
-                "⏸ Pause Auto-Refresh",
+                "Pause Auto-Refresh",
                 id       = "ph-refresh-toggle",
                 color    = "secondary",
                 outline  = True,
@@ -162,7 +156,7 @@ layout = dbc.Container([
     dcc.Loading(
         id    = "ph-loading",
         type  = "circle",
-        color = "#00c851",
+        color = "#047857",
         children = html.Div(id="ph-page-content")
     )
 
@@ -229,6 +223,7 @@ def _load_check_detail(fqns: list, days: int = 60) -> pd.DataFrame:
             FROM {CATALOG}.{SCHEMA}.uc1_validation_results_b r
             JOIN {CATALOG}.{SCHEMA}.uc1_validation_run_b run
               ON r.validation_run_id = run.validation_run_id
+             AND r.fully_qualified_name = run.fully_qualified_name
             WHERE r.fully_qualified_name IN ({in_clause})
               AND r.check_status IN ('CRITICAL', 'WARNING')
               AND r.business_date >= :cutoff
@@ -238,6 +233,17 @@ def _load_check_detail(fqns: list, days: int = 60) -> pd.DataFrame:
     except Exception as e:
         logger.error(f"Check detail load failed: {e}")
         return pd.DataFrame()
+
+
+def _day(col: str) -> str:
+    """SQL for the calendar day of a business-date column, as an ISO 'YYYY-MM-DD' string.
+
+    Some registered tables use a timestamp column (for example __START_AT on SCD2 bronze
+    tables). Grouping on the raw timestamp gives one 'day' per micro-batch and values like
+    2026-12-08T07:01:02.208287 that the chart cannot parse. Plain dates and ISO date strings
+    come out unchanged; anything that is not a date keeps its original text.
+    """
+    return f"COALESCE(CAST(TRY_CAST({col} AS DATE) AS STRING), CAST({col} AS STRING))"
 
 
 def _load_volume_history(cfg: dict, days: int = 30) -> pd.DataFrame:
@@ -260,23 +266,23 @@ def _load_volume_history(cfg: dict, days: int = 30) -> pd.DataFrame:
                 COALESCE(raw.row_count, 0) AS row_count
             FROM (
                 -- Primary spine: actual dates in raw table
-                SELECT DISTINCT {date_col} AS business_date
+                SELECT DISTINCT {_day(date_col)} AS business_date
                 FROM {fqn}
 
                 UNION
 
                 -- Supplementary spine: dates where agent ran but
                 -- raw table had zero rows (e.g. July 19)
-                SELECT DISTINCT business_date
+                SELECT DISTINCT CAST(business_date AS STRING) AS business_date
                 FROM {CATALOG}.{SCHEMA}.uc1_validation_run_b
                 WHERE fully_qualified_name = :fqn
             ) all_dates
             LEFT JOIN (
                 SELECT
-                    {date_col}  AS business_date,
-                    COUNT(*)    AS row_count
+                    {_day(date_col)}  AS business_date,
+                    COUNT(*)          AS row_count
                 FROM {fqn}
-                GROUP BY {date_col}
+                GROUP BY {_day(date_col)}
             ) raw
               ON all_dates.business_date = raw.business_date
             ORDER BY all_dates.business_date DESC
@@ -443,6 +449,7 @@ def _build_status_card(
                 FROM {CATALOG}.{SCHEMA}.uc1_validation_results_b r
                 JOIN {CATALOG}.{SCHEMA}.uc1_validation_run_b run
                   ON r.validation_run_id = run.validation_run_id
+             AND r.fully_qualified_name = run.fully_qualified_name
                 WHERE run.fully_qualified_name = :fqn
                   AND run.business_date        = :latest_date
                   AND r.check_type             = 'VOLUME_ANOMALY'
@@ -480,7 +487,7 @@ def _build_status_card(
     sla_minutes = cfg["sla_minutes"]
     sla_badge   = html.Span(
         "—",
-        style={"color": "#555555", "fontSize": "13px"}
+        style={"color": "#6b7280", "fontSize": "13px"}
     )
 
     if not arrivals_df.empty:
@@ -515,20 +522,20 @@ def _build_status_card(
                         f"✅ completed in "
                         f"{int(ingestion_window_minutes)} min "
                         f"(SLA: {sla_minutes} min)",
-                        style={"color": "#00c851", "fontSize": "13px"}
+                        style={"color": "#047857", "fontSize": "13px"}
                     )
                 else:
                     sla_badge = html.Span(
                         f"⚠️ {int(ingestion_window_minutes)} min "
                         f"(SLA: {sla_minutes} min)",
-                        style={"color": "#ffa500", "fontSize": "13px"}
+                        style={"color": "#b45309", "fontSize": "13px"}
                     )
 
         except Exception as e:
             logger.error(f"SLA computation failed for {fqn}: {e}")
             sla_badge = html.Span(
                 "Could not compute",
-                style={"color": "#555555", "fontSize": "13px"}
+                style={"color": "#6b7280", "fontSize": "13px"}
             )
 
     # ── Metric row helper ──────────────────────────────────────────────────
@@ -537,7 +544,7 @@ def _build_status_card(
             html.Span(
                 label,
                 style={
-                    "color"  : "#888888",
+                    "color"  : "#6b7280",
                     "fontSize": "13px",
                     "display": "inline-block",
                     "width"  : "110px",
@@ -546,7 +553,7 @@ def _build_status_card(
             html.Span(
                 str(value) if value is not None else "—",
                 style={
-                    "color"    : "#ffffff",
+                    "color"    : "#111827",
                     "fontSize" : "13px",
                     "fontWeight": "500",
                 }
@@ -560,7 +567,7 @@ def _build_status_card(
                     html.Span(
                         cfg["label"],
                         style={
-                            "color"    : "#ffffff",
+                            "color"    : "#111827",
                             "fontSize" : "16px",
                             "fontWeight": "700",
                         }
@@ -571,7 +578,7 @@ def _build_status_card(
                         f"{cfg['pattern']} / "
                         f"{cfg['frequency']}",
                         style={
-                            "color"     : "#aaaaaa",
+                            "color"     : "#6b7280",
                             "fontSize"  : "11px",
                             "fontFamily": "monospace",
                         }
@@ -596,12 +603,12 @@ def _build_status_card(
                     ),
                     html.Span(
                         f"  Latest: {latest_date}",
-                        style={"color": "#aaaaaa", "fontSize": "13px"}
+                        style={"color": "#6b7280", "fontSize": "13px"}
                     ),
                 ], style={
                     "marginBottom": "16px",
                     "paddingBottom": "12px",
-                    "borderBottom": "1px solid #333",
+                    "borderBottom": "1px solid #eceef2",
                 }),
 
                 _metric_row(
@@ -621,7 +628,7 @@ def _build_status_card(
                     html.Span(
                         "SLA",
                         style={
-                            "color"  : "#888888",
+                            "color"  : "#6b7280",
                             "fontSize": "13px",
                             "display": "inline-block",
                             "width"  : "110px",
@@ -664,7 +671,7 @@ def _build_heatmap(
                     className="text-muted small mb-0"
                 )
             )
-        ], style={"backgroundColor": "#2b2b2b", "border": "1px solid #444"})
+        ], style={"backgroundColor": "#ffffff", "border": "1px solid #e5e7eb"})
 
     pipe_runs["business_date"] = pd.to_datetime(pipe_runs["business_date"])
     pipe_runs = pipe_runs.sort_values("business_date")
@@ -696,7 +703,7 @@ def _build_heatmap(
             symbol = "square",
             size   = 22,
             color  = point_colors,
-            line   = dict(color="#1a1a1a", width=2),
+            line   = dict(color="#ffffff", width=2),
         ),
         hoverinfo  = "text",
         hovertext  = hover,
@@ -705,25 +712,25 @@ def _build_heatmap(
 
     fig.update_layout(
         height        = 120,
-        paper_bgcolor = "#2b2b2b",
-        plot_bgcolor  = "#2b2b2b",
+        paper_bgcolor = "#ffffff",
+        plot_bgcolor  = "#ffffff",
         margin        = dict(l=10, r=10, t=10, b=60),
         showlegend    = False,
         xaxis = dict(
-            gridcolor  = "#333",
-            tickcolor  = "#555",
-            linecolor  = "#444",
+            gridcolor  = "#eceef2",
+            tickcolor  = "#e5e7eb",
+            linecolor  = "#e5e7eb",
             tickformat = "%b %-d",
             tickangle  = -60,
-            tickfont   = dict(color="#aaaaaa", size=10),
+            tickfont   = dict(color="#6b7280", size=10),
         ),
         yaxis      = dict(visible=False, fixedrange=True),
         hovermode  = "closest",
         hoverlabel = dict(
-            bgcolor     = "#2b2b2b",
-            bordercolor = "#555",
+            bgcolor     = "#ffffff",
+            bordercolor = "#e5e7eb",
             font_size   = 12,
-            font_color  = "#ffffff",
+            font_color  = "#111827",
         ),
     )
 
@@ -742,7 +749,7 @@ def _build_heatmap(
             )
         ])
     ], className="mb-3",
-    style={"backgroundColor": "#2b2b2b", "border": "1px solid #444"})
+    style={"backgroundColor": "#ffffff", "border": "1px solid #e5e7eb"})
 
 
 # ── Section 3: Reliability metrics table ──────────────────────────────────
@@ -766,7 +773,7 @@ def _build_reliability_table(
         # clean dates may not have had Agent 1 runs.
         avg_vol_str   = "—"
         anomaly_days  = 0
-        anomaly_color = "#aaaaaa"
+        anomaly_color = "#6b7280"
 
         try:
             date_col = cfg["date_col"]
@@ -776,12 +783,12 @@ def _build_reliability_table(
                     ROUND(STDDEV(daily_count), 0) AS std_vol
                 FROM (
                     SELECT
-                        {date_col}  AS business_date,
-                        COUNT(*)    AS daily_count
+                        {_day(date_col)}  AS business_date,
+                        COUNT(*)          AS daily_count
                     FROM {fqn}
-                    WHERE {date_col} BETWEEN
+                    WHERE {_day(date_col)} BETWEEN
                         :window_start AND :window_end
-                    GROUP BY {date_col}
+                    GROUP BY {_day(date_col)}
                 )
             """, {
                 "window_start": BASELINE_WINDOW_START,
@@ -813,9 +820,9 @@ def _build_reliability_table(
             if not anom_df.empty:
                 anomaly_days  = int(anom_df.iloc[0]["anomaly_days"] or 0)
                 anomaly_color = (
-                    "#ff6b6b" if anomaly_days >= 3
-                    else "#ffa500" if anomaly_days >= 1
-                    else "#00c851"
+                    "#be123c" if anomaly_days >= 3
+                    else "#b45309" if anomaly_days >= 1
+                    else "#047857"
                 )
         except Exception as e:
             logger.error(f"Anomaly days query failed for {key}: {e}")
@@ -824,7 +831,7 @@ def _build_reliability_table(
         # Uses ALL failed checks not just WARNING/CRITICAL volume checks
         # so it reflects the most frequent problem type overall.
         most_common   = "—"
-        common_color  = "#aaaaaa"
+        common_color  = "#6b7280"
         try:
             cutoff = (date.today() - timedelta(days=60)).isoformat()
 
@@ -842,17 +849,17 @@ def _build_reliability_table(
             """, {"fqn": fqn, "cutoff": cutoff})
             if not common_df.empty:
                 most_common  = str(common_df.iloc[0]["check_type"])
-                common_color = "#ffa500"
+                common_color = "#b45309"
         except Exception as e:
             logger.error(f"Most common failure query failed for {key}: {e}")
 
         # ── Success rate colour ────────────────────────────────────────────
         sr = metrics.get("success_rate")
         success_color = (
-            "#00c851" if sr and sr >= 90
-            else "#ffa500" if sr and sr >= 75
-            else "#ff6b6b" if sr is not None
-            else "#aaaaaa"
+            "#047857" if sr and sr >= 90
+            else "#b45309" if sr and sr >= 75
+            else "#be123c" if sr is not None
+            else "#6b7280"
         )
 
         dur = metrics.get("avg_duration")
@@ -897,7 +904,7 @@ def _build_reliability_table(
             ),
         ], style={"padding": "0"}),
     ], className="mb-4",
-    style={"backgroundColor": "#2b2b2b", "border": "1px solid #444"})
+    style={"backgroundColor": "#ffffff", "border": "1px solid #e5e7eb"})
 
 # ── Section 4: Volume trend chart ─────────────────────────────────────────
 
@@ -965,22 +972,22 @@ def _build_volume_chart(
                 point_symbols.append("x")
             elif baseline_mean > 0 and c < crit_threshold:
                 # More than 40% below baseline — critical anomaly
-                point_colors.append("#ff6b6b")
+                point_colors.append("#be123c")
                 point_sizes.append(9)
                 point_symbols.append("circle")
             elif baseline_mean > 0 and c < warn_threshold:
                 # 20-40% below baseline — warning anomaly
-                point_colors.append("#ffa500")
+                point_colors.append("#b45309")
                 point_sizes.append(9)
                 point_symbols.append("circle")
             elif baseline_mean > 0 and c > baseline_mean * 1.40:
                 # More than 40% above baseline — spike anomaly
-                point_colors.append("#ff6b6b")
+                point_colors.append("#be123c")
                 point_sizes.append(9)
                 point_symbols.append("circle")
             elif baseline_mean > 0 and c > baseline_mean * 1.20:
                 # 20-40% above baseline — warning spike
-                point_colors.append("#ffa500")
+                point_colors.append("#b45309")
                 point_sizes.append(9)
                 point_symbols.append("circle")
             else:
@@ -1054,13 +1061,13 @@ def _build_volume_chart(
             fig.add_hline(
                 y               = baseline_mean,
                 line_dash       = "dash",
-                line_color      = "#4a9edd",
+                line_color      = "#2563eb",
                 line_width      = 1.5,
                 annotation_text = (
                     f"Baseline avg: {int(baseline_mean):,}"
                     f" ({BASELINE_START} to {BASELINE_END})"
                 ),
-                annotation_font_color = "#4a9edd",
+                annotation_font_color = "#2563eb",
                 annotation_font_size  = 10,
                 annotation_position   = "bottom right",
                 row=row_idx, col=1,
@@ -1070,10 +1077,10 @@ def _build_volume_chart(
             fig.add_hline(
                 y               = warn_threshold,
                 line_dash       = "dot",
-                line_color      = "#ffa500",
+                line_color      = "#b45309",
                 line_width      = 1,
                 annotation_text = f"−20%: {int(warn_threshold):,}",
-                annotation_font_color = "#ffa500",
+                annotation_font_color = "#b45309",
                 annotation_font_size  = 9,
                 annotation_position   = "bottom right",
                 row=row_idx, col=1,
@@ -1083,10 +1090,10 @@ def _build_volume_chart(
             fig.add_hline(
                 y               = crit_threshold,
                 line_dash       = "dot",
-                line_color      = "#ff6b6b",
+                line_color      = "#be123c",
                 line_width      = 1,
                 annotation_text = f"−40%: {int(crit_threshold):,}",
-                annotation_font_color = "#ff6b6b",
+                annotation_font_color = "#be123c",
                 annotation_font_size  = 9,
                 annotation_position   = "bottom right",
                 row=row_idx, col=1,
@@ -1113,7 +1120,7 @@ def _build_volume_chart(
                     color  = point_colors,
                     size   = point_sizes,
                     symbol = point_symbols,
-                    line   = dict(color="#1a1a1a", width=1),
+                    line   = dict(color="#ffffff", width=1),
                 ),
                 hoverinfo  = "text",
                 hovertext  = hover_texts,
@@ -1124,17 +1131,17 @@ def _build_volume_chart(
 
     fig.update_layout(
         height        = 250 * n_rows,
-        paper_bgcolor = "#2b2b2b",
-        plot_bgcolor  = "#2b2b2b",
-        font          = dict(color="#aaaaaa", size=11),
+        paper_bgcolor = "#ffffff",
+        plot_bgcolor  = "#ffffff",
+        font          = dict(color="#6b7280", size=11),
         margin        = dict(l=60, r=180, t=40, b=60),
         showlegend    = False,
         hovermode     = "closest",
         hoverlabel    = dict(
-            bgcolor     = "#2b2b2b",
-            bordercolor = "#555",
+            bgcolor     = "#ffffff",
+            bordercolor = "#e5e7eb",
             font_size   = 12,
-            font_color  = "#ffffff",
+            font_color  = "#111827",
         ),
     )
 
@@ -1143,14 +1150,14 @@ def _build_volume_chart(
     ]
     for ax in axis_names:
         fig.update_layout(**{ax: dict(
-            gridcolor = "#333333",
-            tickcolor = "#555555",
-            linecolor = "#444444",
-            tickfont  = dict(color="#aaaaaa", size=10),
+            gridcolor = "#eceef2",
+            tickcolor = "#e5e7eb",
+            linecolor = "#e5e7eb",
+            tickfont  = dict(color="#6b7280", size=10),
         )})
 
     for ann in fig["layout"]["annotations"]:
-        ann["font"] = dict(color="#888888", size=12)
+        ann["font"] = dict(color="#6b7280", size=12)
 
     # ── Legend card content ────────────────────────────────────────────────
     legend = html.Div([
@@ -1161,72 +1168,72 @@ def _build_volume_chart(
         ),
         html.Span(
             "Zero rows (pipeline failure)   ",
-            style={"color": "#aaaaaa", "fontSize": "11px",
+            style={"color": "#6b7280", "fontSize": "11px",
                    "marginRight": "16px"}
         ),
         html.Span(
             "● ",
-            style={"color": "#ff6b6b", "fontSize": "16px",
+            style={"color": "#be123c", "fontSize": "16px",
                    "marginRight": "4px"}
         ),
         html.Span(
             "Critical anomaly (>40% from baseline)   ",
-            style={"color": "#aaaaaa", "fontSize": "11px",
+            style={"color": "#6b7280", "fontSize": "11px",
                    "marginRight": "16px"}
         ),
         html.Span(
             "● ",
-            style={"color": "#ffa500", "fontSize": "16px",
+            style={"color": "#b45309", "fontSize": "16px",
                    "marginRight": "4px"}
         ),
         html.Span(
             "Warning anomaly (20-40% from baseline)   ",
-            style={"color": "#aaaaaa", "fontSize": "11px",
+            style={"color": "#6b7280", "fontSize": "11px",
                    "marginRight": "16px"}
         ),
         html.Span(
             "● ",
-            style={"color": "#4a9edd", "fontSize": "16px",
+            style={"color": "#2563eb", "fontSize": "16px",
                    "marginRight": "4px"}
         ),
         html.Span(
             "Normal   ",
-            style={"color": "#aaaaaa", "fontSize": "11px",
+            style={"color": "#6b7280", "fontSize": "11px",
                    "marginRight": "16px"}
         ),
         html.Br(),
         html.Span(
             "── ",
-            style={"color": "#4a9edd", "fontSize": "14px",
+            style={"color": "#2563eb", "fontSize": "14px",
                    "marginRight": "4px"}
         ),
         html.Span(
             "Baseline mean (clean historical window)   ",
-            style={"color": "#aaaaaa", "fontSize": "11px",
+            style={"color": "#6b7280", "fontSize": "11px",
                    "marginRight": "16px"}
         ),
         html.Span(
             "·· ",
-            style={"color": "#ffa500", "fontSize": "18px",
+            style={"color": "#b45309", "fontSize": "18px",
                    "marginRight": "4px"}
         ),
         html.Span(
             "±20% warning band   ",
-            style={"color": "#aaaaaa", "fontSize": "11px",
+            style={"color": "#6b7280", "fontSize": "11px",
                    "marginRight": "16px"}
         ),
         html.Span(
             "·· ",
-            style={"color": "#ff6b6b", "fontSize": "18px",
+            style={"color": "#be123c", "fontSize": "18px",
                    "marginRight": "4px"}
         ),
         html.Span(
             "±40% critical band",
-            style={"color": "#aaaaaa", "fontSize": "11px"}
+            style={"color": "#6b7280", "fontSize": "11px"}
         ),
     ], style={
         "padding"        : "10px 16px",
-        "backgroundColor": "#1a1a1a",
+        "backgroundColor": "#fafbfc",
         "borderRadius"   : "6px",
         "marginBottom"   : "12px",
         "lineHeight"     : "2",
@@ -1244,7 +1251,7 @@ def _build_volume_chart(
             )
         ])
     ], className="mb-4",
-    style={"backgroundColor": "#2b2b2b", "border": "1px solid #444"})
+    style={"backgroundColor": "#ffffff", "border": "1px solid #e5e7eb"})
 
 
 # ── Section 5: Failure drill-down ──────────────────────────────────────────
@@ -1262,7 +1269,7 @@ def _build_failure_table(pipelines: dict, checks_df: pd.DataFrame) -> dbc.Card:
                     className="text-muted small"
                 )
             )
-        ], style={"backgroundColor": "#2b2b2b", "border": "1px solid #444"})
+        ], style={"backgroundColor": "#ffffff", "border": "1px solid #e5e7eb"})
 
     grid_rows = []
     for _, row in checks_df.head(50).iterrows():
@@ -1317,7 +1324,7 @@ def _build_failure_table(pipelines: dict, checks_df: pd.DataFrame) -> dbc.Card:
             ),
         ], style={"padding": "0"}),
     ], className="mb-4",
-    style={"backgroundColor": "#2b2b2b", "border": "1px solid #444"})
+    style={"backgroundColor": "#ffffff", "border": "1px solid #e5e7eb"})
 
 
 # ── Main page builder ──────────────────────────────────────────────────────
@@ -1351,57 +1358,41 @@ def _build_page() -> html.Div:
             color="danger"
         )
 
+    from components.layout_kit import tabbed, stat_strip
+    _st = [str((_get_latest_run(runs_df, cfg["fqn"]) or {}).get("overall_status", "UNKNOWN")) for cfg in pipelines.values()]
+    _ok, _w, _c = _st.count("PASS"), _st.count("WARNING"), _st.count("CRITICAL")
+    summary = stat_strip([
+        ("Pipelines", len(_st), "info"),
+        ("Healthy", _ok, "ok" if _ok else None),
+        ("Warning", _w, "warn" if _w else None),
+        ("Critical", _c, "bad" if _c else None),
+        ("No recent run", len(_st) - _ok - _w - _c),
+    ])
+
     return html.Div([
-
-        # ── Section 1: Current status ──────────────────────────────────────
-        html.H5(
-            "Current Status",
-            style={
-                "color"       : "#ffffff",
-                "fontSize"    : "16px",
-                "fontWeight"  : "600",
-                "marginBottom": "16px",
-            }
-        ),
-        dbc.Row([
-            _build_status_card(cfg, runs_df, checks_df, arrivals[key])
-            for key, cfg in pipelines.items()
-        ], className="mb-4"),
-
-        # ── Section 2: Calendar heatmaps ───────────────────────────────────
-        html.H5(
-            "60-Day History",
-            style={
-                "color"       : "#ffffff",
-                "fontSize"    : "16px",
-                "fontWeight"  : "600",
-                "marginBottom": "16px",
-            }
-        ),
-        *[_build_heatmap(cfg, runs_df) for cfg in pipelines.values()],
-
-        html.Div(style={"marginBottom": "24px"}),
-
-        # ── Section 3: Reliability metrics ────────────────────────────────
-        _build_reliability_table(pipelines, runs_df, checks_df),
-
-        # ── Section 4: Volume trend ────────────────────────────────────────
-        _build_volume_chart(
-            [(cfg, volumes[key]) for key, cfg in pipelines.items()]
-        ),
-
-        # ── Section 5: Failure drill-down ──────────────────────────────────
-        html.H5(
-            "Failure History",
-            style={
-                "color"       : "#ffffff",
-                "fontSize"    : "16px",
-                "fontWeight"  : "600",
-                "marginBottom": "16px",
-            }
-        ),
-        _build_failure_table(pipelines, checks_df),
-
+        summary,
+        tabbed([
+            ("Current status", [
+                dbc.Row([
+                    _build_status_card(cfg, runs_df, checks_df, arrivals[key])
+                    for key, cfg in pipelines.items()
+                ], className="mb-2"),
+            ]),
+            ("60-day history", [
+                *[_build_heatmap(cfg, runs_df) for cfg in pipelines.values()],
+            ]),
+            ("Reliability", [
+                _build_reliability_table(pipelines, runs_df, checks_df),
+            ]),
+            ("Volume trend", [
+                _build_volume_chart(
+                    [(cfg, volumes[key]) for key, cfg in pipelines.items()]
+                ),
+            ]),
+            ("Failure history", [
+                _build_failure_table(pipelines, checks_df),
+            ]),
+        ]),
     ])
 
 
@@ -1429,14 +1420,14 @@ def toggle_ph_refresh(n_clicks, is_paused):
     if new_paused:
         return (
             True,
-            "▶ Resume Auto-Refresh",
+            "Resume Auto-Refresh",
             "success",
             "Auto-refresh paused",
             True,
         )
     return (
         False,
-        "⏸ Pause Auto-Refresh",
+        "Pause Auto-Refresh",
         "secondary",
         "Auto-refreshing every 5 minutes",
         False,

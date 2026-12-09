@@ -1,0 +1,114 @@
+{
+  "name": "agent2-reconciliation",
+  "description": "Data Sentinel Agent 2: reconcile Bronze/Silver/Gold of every registered table for one business day (default: 2 days ago, UTC), AI summary, Teams alerts. Managed from jobs/agent2_reconciliation_job.json.",
+  "max_concurrent_runs": 1,
+  "queue": {
+    "enabled": true
+  },
+  "email_notifications": {
+    "on_failure": [
+      "{{NOTIFY_EMAIL}}"
+    ],
+    "no_alert_for_skipped_runs": true
+  },
+  "tasks": [
+    {
+      "task_key": "reconciliation",
+      "notebook_task": {
+        "notebook_path": "{{NOTEBOOK_ROOT}}/agent2/pipeline/01_reconciliation_agent",
+        "source": "WORKSPACE",
+        "base_parameters": {
+          "catalog": "{{job.parameters.catalog}}",
+          "schema": "{{job.parameters.schema}}",
+          "business_date": "{{job.parameters.business_date}}",
+          "table_filter": "{{job.parameters.table_filter}}",
+          "triggered_by": "{{job.parameters.triggered_by}}",
+          "job_run_id": "{{job.run_id}}"
+        }
+      },
+      "environment_key": "serverless",
+      "timeout_seconds": 3600,
+      "max_retries": 1,
+      "min_retry_interval_millis": 120000,
+      "retry_on_timeout": false
+    },
+    {
+      "task_key": "ai_summary",
+      "depends_on": [
+        {
+          "task_key": "reconciliation"
+        }
+      ],
+      "notebook_task": {
+        "notebook_path": "{{NOTEBOOK_ROOT}}/agent2/pipeline/02_ai_summarization",
+        "source": "WORKSPACE",
+        "base_parameters": {
+          "catalog": "{{job.parameters.catalog}}",
+          "schema": "{{job.parameters.schema}}"
+        }
+      },
+      "environment_key": "serverless",
+      "timeout_seconds": 3600,
+      "max_retries": 1,
+      "min_retry_interval_millis": 120000,
+      "retry_on_timeout": false
+    },
+    {
+      "task_key": "alerts",
+      "depends_on": [
+        {
+          "task_key": "ai_summary"
+        }
+      ],
+      "run_if": "ALL_DONE",
+      "notebook_task": {
+        "notebook_path": "{{NOTEBOOK_ROOT}}/agent2/pipeline/03_alert_dispatcher",
+        "source": "WORKSPACE",
+        "base_parameters": {
+          "catalog": "{{job.parameters.catalog}}",
+          "schema": "{{job.parameters.schema}}"
+        }
+      },
+      "environment_key": "serverless",
+      "timeout_seconds": 3600,
+      "max_retries": 1,
+      "min_retry_interval_millis": 120000,
+      "retry_on_timeout": false
+    }
+  ],
+  "environments": [
+    {
+      "environment_key": "serverless",
+      "spec": {
+        "client": "1"
+      }
+    }
+  ],
+  "parameters": [
+    {
+      "name": "catalog",
+      "default": "learning_dev"
+    },
+    {
+      "name": "schema",
+      "default": "s819534"
+    },
+    {
+      "name": "business_date",
+      "default": ""
+    },
+    {
+      "name": "table_filter",
+      "default": ""
+    },
+    {
+      "name": "triggered_by",
+      "default": "SCHEDULED"
+    }
+  ],
+  "schedule": {
+    "quartz_cron_expression": "0 0 7 * * ?",
+    "timezone_id": "UTC",
+    "pause_status": "UNPAUSED"
+  }
+}

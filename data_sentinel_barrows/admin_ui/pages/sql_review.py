@@ -7,7 +7,11 @@ import dash_ag_grid as dag
 import uuid
 import json
 import logging
-from db.connection import execute_query, execute_write
+from db.connection import execute_write
+from utils.agent_domain_state import query_for
+
+# Hides Transformation review rows for domains where an admin switched it off.
+execute_query = query_for("TRANSFORMATION_REVIEW")
 from db.queries import (
     get_all_transformations,
     insert_transformation,
@@ -18,6 +22,7 @@ from db.queries import (
     TARGET_CATALOG,
     TARGET_SCHEMA
 )
+from components.layout_kit import stat_strip, empty_state, toolbar
 from components.alerts import (
     success_alert,
     error_alert,
@@ -69,7 +74,7 @@ layout = dbc.Container([
     html.Div(id="sql-review-alert"),
 
     # ── Summary Cards ──────────────────────────────────────────────────────
-    dbc.Row(id="agent3-summary-cards", className="mb-4"),
+    html.Div(id="agent3-summary-cards"),
 
     # ── Registered Transformations Grid ───────────────────────────────────
     dbc.Card([
@@ -108,6 +113,7 @@ layout = dbc.Container([
                         {"field": "last_review_status",     "headerName": "Last Review",   "minWidth": 150,
                          "cellStyle": {"function": AG_STATUS_CELL_STYLE_JS}},
                         {"field": "last_reviewed_timestamp","headerName": "Last Reviewed", "minWidth": 180},
+                        {"field": "registered_by",         "headerName": "Registered By", "minWidth": 170},
                         {"field": "is_active",              "headerName": "Active",        "width": 90},
                     ],
                     page_size=10,
@@ -155,7 +161,7 @@ layout = dbc.Container([
     dcc.Loading(
         id    = "sqlrev-history-loading",
         type  = "circle",
-        color = "#00c851",
+        color = "#047857",
         children =
             dbc.Card([
                 dbc.CardHeader(
@@ -169,7 +175,7 @@ layout = dbc.Container([
                     html.Div(id="review-history-container"),
             html.Div(
                 dbc.Button(
-                    "👁 Preview Teams Alert",
+                    "Preview Teams alert",
                     id="a3-preview-btn",
                     color="info",
                     outline=True,
@@ -187,12 +193,12 @@ layout = dbc.Container([
     dcc.Loading(
         id    = "sqlrev-detail-loading",
         type  = "circle",
-        color = "#00c851",
+        color = "#047857",
         children = [
             dbc.Card([
                 dbc.CardHeader(
                     html.H5(
-                        "🔍 Failed Check Detail",
+                        "Failed check detail",
                         className="mb-0"
                     )
                 ),
@@ -208,8 +214,8 @@ layout = dbc.Container([
                 ])
             ], className="mb-4",
             style={
-                "backgroundColor": "#2b2b2b",
-                "border"         : "1px solid #444"
+                "backgroundColor": "#ffffff",
+                "border"         : "1px solid #e5e7eb"
             }),
 
             # ── AI Summary Detail Panel ────────────────────────────────────
@@ -260,6 +266,7 @@ def _build_txfm_row(row) -> dict:
         "last_reviewed_timestamp": str(
             row.get("last_reviewed_timestamp", "Never")
         ),
+        "registered_by"          : str(row.get("registered_by", "unknown")),
         "is_active"              : str(row.get("is_active", True))
     }
 
@@ -294,7 +301,7 @@ def _parse_check_results(raw_cr) -> tuple:
 
         failed = [
             c for c in check_results
-            if c.get("check_status") in ("CRITICAL", "WARNING")
+            if c.get("check_status") in ("CRITICAL", "WARNING", "ERROR")
         ]
 
         if not failed:
@@ -309,7 +316,7 @@ def _parse_check_results(raw_cr) -> tuple:
             c_level   = c.get("check_level", "")
             findings  = c.get("findings", [])
             rec       = c.get("recommendation", "")
-            c_emoji   = "🔴" if c_status == "CRITICAL" else "🟡"
+            c_emoji   = "🔴" if c_status == "CRITICAL" else ("⚠️" if c_status == "ERROR" else "🟡")
 
             summary_parts.append(f"{c_emoji} {c_name}")
 
@@ -379,44 +386,17 @@ def load_transformations(n_clicks):
             passing  = safe_int(row.get("pass_last_review"))
             not_rev  = safe_int(row.get("not_reviewed"))
 
-            def make_card(value, label, bg_color, text_color):
-                return dbc.Col(dbc.Card([
-                    dbc.CardBody([
-                        html.H3(
-                            str(value),
-                            className="text-center fw-bold mb-0",
-                            style={"color": text_color}
-                        ),
-                        html.P(
-                            label,
-                            className="text-center small mb-0",
-                            style={"color": "#cccccc"}
-                        )
-                    ])
-                ], style={
-                    "backgroundColor": bg_color,
-                    "border"         : f"1px solid {text_color}"
-                }), md=2)
-
-            cards = dbc.Row([
-                make_card(total,   "Transformations", "#375a7f", "#ffffff"),
-                make_card(active,  "Active",          "#375a7f", "#87ceeb"),
-                make_card(critical, "Critical",
-                          "#3d0000" if critical > 0 else "#2b2b2b",
-                          "#ff6b6b" if critical > 0 else "#ffffff"),
-                make_card(warning,  "Warning",
-                          "#3d2600" if warning > 0 else "#2b2b2b",
-                          "#ffa500" if warning > 0 else "#ffffff"),
-                make_card(passing,  "Passing",
-                          "#003d00" if passing > 0 else "#2b2b2b",
-                          "#00c851" if passing > 0 else "#ffffff"),
-                make_card(not_rev,  "Not Reviewed", "#2b2b2b", "#aaaaaa"),
-            ])
+            cards = stat_strip([
+                ("Transformations", total, "info"),
+                ("Active",          active),
+                ("Critical",        critical, "bad" if critical > 0 else None),
+                ("Warning",         warning,  "warn" if warning > 0 else None),
+                ("Passing",         passing,  "ok" if passing > 0 else None),
+                ("Not reviewed",    not_rev),
+            ], health=(passing, passing + warning + critical))
         else:
-            cards = dbc.Alert(
-                "No transformations registered yet.",
-                color="info"
-            )
+            cards = empty_state("No transformations registered yet",
+                                "Register a Silver transformation notebook to start automated code reviews.")
 
     except Exception as e:
         logger.error(f"Failed to load Agent 3 summary: {str(e)}")
@@ -511,7 +491,7 @@ def on_transformation_selected(selected_rows):
                     )
                     failed = [
                         c for c in check_results_list
-                        if c.get("check_status") in ("CRITICAL", "WARNING")
+                        if c.get("check_status") in ("CRITICAL", "WARNING", "ERROR")
                     ]
 
                     if failed:
@@ -523,7 +503,7 @@ def on_transformation_selected(selected_rows):
                             c_name   = c.get("check_name", "")
                             c_level  = c.get("check_level", "")
                             findings = c.get("findings", [])
-                            c_emoji  = "🔴" if c_status == "CRITICAL" else "🟡"
+                            c_emoji  = "🔴" if c_status == "CRITICAL" else ("⚠️" if c_status == "ERROR" else "🟡")
 
                             summary_parts.append(f"{c_emoji} {c_name}")
 
@@ -679,8 +659,8 @@ def show_review_detail(selected_rows):
             all_finds = c.get("all_findings", [])
 
             is_crit    = c_status == "CRITICAL"
-            bg_color   = "#3d0000" if is_crit else "#3d2600"
-            text_color = "#ff6b6b" if is_crit else "#ffa500"
+            bg_color   = "#fef2f2" if is_crit else "#fffbeb"
+            text_color = "#be123c" if is_crit else "#b45309"
 
             # Show all findings not just the top one
             findings_content = []
@@ -690,7 +670,7 @@ def show_review_detail(selected_rows):
                         html.Li(
                             f.strip(),
                             className="small",
-                            style={"color": "#cccccc"}
+                            style={"color": "#374151"}
                         )
                     )
 
@@ -730,7 +710,7 @@ def show_review_detail(selected_rows):
                         html.P(
                             "Findings:",
                             className="small fw-bold mb-1",
-                            style={"color": "#aaaaaa"}
+                            style={"color": "#6b7280"}
                         ),
                         html.Ul(
                             findings_content,
@@ -739,29 +719,29 @@ def show_review_detail(selected_rows):
 
                         # Recommendation
                         html.Hr(
-                            style={"borderColor": "#444"}
+                            style={"borderColor": "#e5e7eb"}
                         ) if rec else html.Div(),
                         html.P(
                             [
                                 html.Strong(
                                     "Recommendation: ",
-                                    style={"color": "#87ceeb"}
+                                    style={"color": "#542082"}
                                 ),
                                 html.Span(
                                     rec,
-                                    style={"color": "#cccccc"}
+                                    style={"color": "#374151"}
                                 )
                             ],
                             className="small mb-0"
                         ) if rec else html.Div()
                     ], style={
-                        "backgroundColor": "#2b2b2b",
+                        "backgroundColor": "#ffffff",
                         "padding"        : "10px 12px"
                     })
                 ], className="mb-3",
                 style={
                     "border"         : f"1px solid {text_color}",
-                    "backgroundColor": "#2b2b2b"
+                    "backgroundColor": "#ffffff"
                 })
             )
 
@@ -967,66 +947,35 @@ def register_transformation(
     if not n_clicks:
         return "", []
 
-    required = {
-        "Target Table"  : target_fqn,
-        "Source Table"  : source_fqn,
-        "Notebook Path" : notebook_path,
-        "Survival Rate" : survival_rate,
-        "Registered By" : registered_by
-    }
-
-    missing = [k for k, v in required.items() if not v]
-    if missing:
-        return error_alert(
-            f"Please fill in: {', '.join(missing)}"
-        ), []
-
-    if not checks_enabled:
-        return error_alert(
-            "Please select at least one check to enable."
-        ), []
+    # Shared Agent 3 validation (same as the wizard and Transformation
+    # Registry page): workspace path + notebook/function exist, survival 92
+    # or 0.92, duplicate guard, date columns, signed-in user as registered_by.
+    from utils.transformation_registration import RegistrationRequest, register_in_app
 
     try:
-        survival = float(survival_rate)
-        if survival > 1.0:
-            survival = survival / 100.0
-    except (TypeError, ValueError):
-        return error_alert(
-            "Survival rate must be a number (e.g. 92 or 0.92)"
-        ), []
-
-    txfm_id     = str(uuid.uuid4())[:13]
-    checks_json = json.dumps(checks_enabled)
-
-    try:
-        query = insert_transformation(
-            transformation_id           = txfm_id,
-            target_fully_qualified_name = target_fqn,
-            target_layer                = "SILVER",
-            notebook_path               = notebook_path.strip(),
-            notebook_language           = language or "PYTHON",
-            function_name               = (function_name or "").strip(),
-            source_fully_qualified_name = source_fqn,
-            transformation_description  = (description or "").strip(),
-            checks_enabled              = checks_json,
-            expected_survival_rate      = survival,
-            registered_by               = registered_by.strip()
-        )
-        execute_write(*query)
-
-        df   = execute_query(get_all_transformations())
-        rows = [_build_txfm_row(row) for _, row in df.iterrows()]
-
-        return (
-            success_alert(
-                f"Transformation registered successfully. ID: {txfm_id}"
-            ),
-            rows
-        )
-
+        result = register_in_app(RegistrationRequest(
+            target_fqn             = target_fqn,
+            source_fqn             = source_fqn,
+            notebook_path          = notebook_path,
+            checks_enabled         = checks_enabled or [],
+            expected_survival_rate = survival_rate,
+            target_layer           = "SILVER",
+            notebook_language      = language or "PYTHON",
+            function_name          = function_name or "",
+            description            = description or "",
+            registered_by_hint     = registered_by,
+        ))
     except Exception as e:
         logger.error(f"Failed to register transformation: {str(e)}")
-        return error_alert(f"Registration failed: {str(e)}"), []
+        return error_alert(f"Registration failed: {str(e)}"), dash.no_update
+
+    if not result.ok:
+        # Keep the grid as it is; only show why the registration was refused.
+        return error_alert(result.message), dash.no_update
+
+    df   = execute_query(get_all_transformations())
+    rows = [_build_txfm_row(row) for _, row in df.iterrows()]
+    return success_alert(result.message), rows
 
 
 # ── Toggle Transformation Active Status ────────────────────────────────────

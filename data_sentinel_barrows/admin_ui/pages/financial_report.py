@@ -3,6 +3,7 @@
 import dash
 from dash import html, dcc, Input, Output, State, callback
 import dash_bootstrap_components as dbc
+from components.layout_kit import toolbar
 import pandas as pd
 import math
 import logging
@@ -15,6 +16,7 @@ from components.report_helpers import (
     format_analyst_body,
     format_missed,
 )
+from common.check_catalog import LABELS as CHECK_LABELS, canonical_check_name
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +29,11 @@ dash.register_page(
 CATALOG  = TARGET_CATALOG
 SCHEMA   = TARGET_SCHEMA
 CURRENCY = "$"
+
+
+def _check_type_label(check_type: str) -> str:
+    check_name = canonical_check_name(check_type)
+    return CHECK_LABELS.get(check_name, check_name.replace("_", " ").title())
 
 # ── Analyst narratives — Gold data only ───────────────────────────────────
 # Each narrative is written from the perspective of a finance analyst
@@ -242,9 +249,9 @@ layout = dbc.Container([
 
     html.Div([
         html.H2(
-            "📊 Daily Financial Report",
+            "Daily Financial Report",
             className = "mt-4 mb-1",
-            style     = {"color": "#ffffff"}
+            style     = {"color": "#111827"}
         ),
         html.P(
             "Simulating the morning report your finance team reviews "
@@ -254,51 +261,21 @@ layout = dbc.Container([
         ),
     ]),
 
-    dbc.Card([
-        dbc.CardBody([
-            dbc.Row([
-                dbc.Col([
-                    dbc.Label(
-                        "Select Business Date",
-                        className="text-white fw-bold"
-                    ),
-                    dcc.Dropdown(
-                        id          = "fr-date-dropdown",
-                        options     = [],
-                        value       = None,
-                        clearable   = False,
-                        placeholder = "Select a date...",
-                        style={
-                            "backgroundColor": "#2b2b2b",
-                            "color"          : "#ffffff",
-                        }
-                    ),
-                ], md=5),
-                dbc.Col([
-                    dbc.Label("\u00a0", className="text-white"),
-                    dbc.Button(
-                        "Generate Report",
-                        id        = "fr-generate-btn",
-                        color     = "primary",
-                        size      = "lg",
-                        className = "d-block w-100",
-                        n_clicks  = 0
-                    )
-                ], md=3),
-                dbc.Col([
-                    dbc.Label("\u00a0", className="text-white"),
-                    dbc.Alert(
-                        "This report shows Gold layer data exactly as "
-                        "a finance analyst would see it — no data "
-                        "quality context included.",
-                        color     = "info",
-                        className = "mb-0 small"
-                    )
-                ], md=4),
-            ])
-        ])
-    ], className="mb-4",
-    style={"backgroundColor": "#2b2b2b", "border": "1px solid #444"}),
+    toolbar([
+        html.Div([
+            dbc.Label("Business date"),
+            dcc.Dropdown(
+                id          = "fr-date-dropdown",
+                options     = [],
+                value       = None,
+                clearable   = False,
+                placeholder = "Select a date...",
+                style={"backgroundColor": "#ffffff", "color": "#111827", "minWidth": "260px"}
+            ),
+        ]),
+        dbc.Button("Generate report", id="fr-generate-btn", color="primary", n_clicks=0),
+        html.Div("This report shows Gold layer data exactly as a finance analyst would see it, with no data quality context included.", className="text-muted small ds-tb-grow", style={"alignSelf": "center", "minWidth": "240px"}),
+    ]),
 
     html.Div(id="fr-alert"),
 
@@ -429,17 +406,17 @@ def _trend_indicator(observed, baseline) -> html.Span:
     if abs(pct) < 2:
         return html.Span(
             "  → vs baseline",
-            style={"color": "#aaaaaa", "fontSize": "13px"}
+            style={"color": "#6b7280", "fontSize": "13px"}
         )
     elif pct > 0:
         return html.Span(
             f"  ↑ {pct:+.1f}% vs baseline",
-            style={"color": "#00c851", "fontSize": "13px"}
+            style={"color": "#047857", "fontSize": "13px"}
         )
     else:
         return html.Span(
             f"  ↓ {pct:+.1f}% vs baseline",
-            style={"color": "#ff6b6b", "fontSize": "13px"}
+            style={"color": "#be123c", "fontSize": "13px"}
         )
 
 
@@ -450,14 +427,14 @@ def _kpi_card(
     icon     : str  = "📊",
     highlight: bool = False,
 ) -> dbc.Col:
-    border = "#ffa500" if highlight else "#1e3a5f"
-    bg     = "#2a1a00" if highlight else "#0f2035"
+    border = "#b45309" if highlight else "#1e3a5f"
+    bg     = "#fffbeb" if highlight else "#fafbfc"
     return dbc.Col(
         html.Div([
             html.Div(
                 f"{icon}  {label}",
                 style={
-                    "color"        : "#64748b",
+                    "color"        : "#6b7280",
                     "fontSize"     : "12px",
                     "fontWeight"   : "600",
                     "textTransform": "uppercase",
@@ -468,7 +445,7 @@ def _kpi_card(
             html.Div(
                 value,
                 style={
-                    "color"     : "#ffffff",
+                    "color"     : "#111827",
                     "fontSize"  : "28px",
                     "fontWeight": "800",
                     "lineHeight": "1",
@@ -492,7 +469,7 @@ def _section_header(title: str, subtitle: str = None) -> html.Div:
         html.H5(
             title,
             style={
-                "color"       : "#ffffff",
+                "color"       : "#111827",
                 "fontSize"    : "16px",
                 "fontWeight"  : "700",
                 "marginBottom": "4px" if subtitle else "16px",
@@ -501,7 +478,7 @@ def _section_header(title: str, subtitle: str = None) -> html.Div:
         html.P(
             subtitle,
             style={
-                "color"       : "#64748b",
+                "color"       : "#6b7280",
                 "fontSize"    : "13px",
                 "marginBottom": "16px",
             }
@@ -541,7 +518,7 @@ def _store_table(
             "return_rate" : ret_display,
         })
 
-    color = "#00c851" if top else "#ffa500"
+    color = "#047857" if top else "#b45309"
     icon  = "🏆" if top else "⚠️"
     grid_id_suffix = "top" if top else "bottom"
 
@@ -568,7 +545,7 @@ def _store_table(
             )
         ),
     ], style={
-        "backgroundColor": "#0a1520",
+        "backgroundColor": "#fafbfc",
         "border"         : f"1px solid {color}30",
         "borderRadius"   : "8px",
         "padding"        : "16px",
@@ -717,6 +694,7 @@ def _load_datasentinel_findings(business_date: str) -> dict:
                             'FORMULA','CROSS_KPI',
                             'CATEGORICAL_DOMAIN',
                             'SCHEMA_CONFORMANCE',
+                            'SCHEMA_DRIFT',
                             'MALFORMED_RECORDS',
                             'NUMERIC_RANGE',
                             'CROSS_COLUMN_CONSISTENCY'
@@ -733,6 +711,7 @@ def _load_datasentinel_findings(business_date: str) -> dict:
             FROM {CATALOG}.{SCHEMA}.uc1_validation_results_b r
             JOIN {CATALOG}.{SCHEMA}.uc1_validation_run_b run
               ON r.validation_run_id = run.validation_run_id
+             AND r.fully_qualified_name = run.fully_qualified_name
             WHERE run.business_date = :business_date
               AND run.fully_qualified_name LIKE '%store_transactions'
               AND r.check_status IN ('CRITICAL', 'WARNING')
@@ -740,6 +719,8 @@ def _load_datasentinel_findings(business_date: str) -> dict:
                 CASE r.check_status WHEN 'CRITICAL' THEN 1 ELSE 2 END,
                 ABS(r.deviation_percentage) DESC
         """, {"business_date": business_date})
+        if not failed_df.empty and "check_type" in failed_df.columns:
+            failed_df["check_type"] = failed_df["check_type"].map(canonical_check_name)
 
         # A2 findings
         a2_df = execute_query(f"""
@@ -870,18 +851,18 @@ def _build_datasentinel_panel(
                 html.Span("✅  ", style={"fontSize": "18px"}),
                 html.Span(
                     "DataSentinel: No issues detected for this date",
-                    style={"color": "#00c851", "fontSize": "14px",
+                    style={"color": "#047857", "fontSize": "14px",
                            "fontWeight": "700"}
                 ),
                 html.P(
                     "All validation checks passed. "
                     "This report's data is trustworthy.",
-                    style={"color": "#64748b", "fontSize": "13px",
+                    style={"color": "#6b7280", "fontSize": "13px",
                            "marginTop": "6px", "marginBottom": "0"}
                 ),
             ], style={
-                "backgroundColor": "#002800",
-                "border"         : "1px solid #00c851",
+                "backgroundColor": "#ecfdf5",
+                "border"         : "1px solid #047857",
                 "borderRadius"   : "10px",
                 "padding"        : "16px 20px",
                 "marginBottom"   : "24px",
@@ -894,8 +875,8 @@ def _build_datasentinel_panel(
     a4_status      = findings.get("a4_status")
     ai_text        = findings.get("ai_summary", "")
 
-    status_color = "#ff6b6b" if overall_status == "CRITICAL" else "#ffa500"
-    status_bg    = "#3d0000" if overall_status == "CRITICAL" else "#3d2000"
+    status_color = "#be123c" if overall_status == "CRITICAL" else "#b45309"
+    status_bg    = "#fef2f2" if overall_status == "CRITICAL" else "#fffbeb"
     status_emoji = "🔴" if overall_status == "CRITICAL" else "🟡"
 
     # ── Agent status pills ─────────────────────────────────────────────────
@@ -903,14 +884,14 @@ def _build_datasentinel_panel(
         if status is None:
             return html.Span()
         clr = (
-            "#ff6b6b" if status == "CRITICAL"
-            else "#ffa500" if status == "WARNING"
-            else "#00c851"
+            "#be123c" if status == "CRITICAL"
+            else "#b45309" if status == "WARNING"
+            else "#047857"
         )
         bg = (
-            "#3d0000" if status == "CRITICAL"
-            else "#3d2000" if status == "WARNING"
-            else "#002800"
+            "#fef2f2" if status == "CRITICAL"
+            else "#fffbeb" if status == "WARNING"
+            else "#ecfdf5"
         )
         emj = (
             "🔴" if status == "CRITICAL"
@@ -936,11 +917,11 @@ def _build_datasentinel_panel(
     if not failed.empty:
         for _, chk in failed.iterrows():
             cs  = str(chk.get("check_status", ""))
-            ct  = str(chk.get("check_type", ""))
+            ct  = canonical_check_name(chk.get("check_type"))
             col = str(chk.get("column_name") or "table-level")
             obs = _safe_float(chk.get("observed_value"))
             dev = _safe_float(chk.get("deviation_pct"))
-            clr = "#ff6b6b" if cs == "CRITICAL" else "#ffa500"
+            clr = "#be123c" if cs == "CRITICAL" else "#b45309"
             emj = "🔴" if cs == "CRITICAL" else "🟡"
 
             if ct == "NULL_SPIKE" and obs is not None:
@@ -955,14 +936,14 @@ def _build_datasentinel_panel(
             check_rows.append(
                 html.Div([
                     html.Span(
-                        f"{emj} {ct}",
+                        f"{emj} {_check_type_label(ct)}",
                         style={"color": clr, "fontSize": "12px",
                                "fontWeight": "700", "fontFamily": "monospace",
                                "marginRight": "10px"}
                     ),
                     html.Span(
                         f"on {col}",
-                        style={"color": "#64748b", "fontSize": "12px",
+                        style={"color": "#6b7280", "fontSize": "12px",
                                "marginRight": "10px"}
                     ),
                     html.Span(
@@ -982,13 +963,13 @@ def _build_datasentinel_panel(
 
     # ── Panel body ─────────────────────────────────────────────────────────
     panel_body = html.Div([
-        html.Hr(style={"borderColor": "#1e3a5f", "margin": "14px 0"}),
+        html.Hr(style={"borderColor": "#cfd8ea", "margin": "14px 0"}),
 
         # Agent status summary
         html.Div([
             html.Span(
                 "Agent status:  ",
-                style={"color": "#64748b", "fontSize": "12px",
+                style={"color": "#6b7280", "fontSize": "12px",
                        "marginRight": "8px"}
             ),
             _agent_pill("Validation Agent", overall_status),
@@ -1000,7 +981,7 @@ def _build_datasentinel_panel(
         html.Div([
             html.Span(
                 "What was detected:",
-                style={"color": "#64748b", "fontSize": "12px",
+                style={"color": "#6b7280", "fontSize": "12px",
                        "fontWeight": "600", "display": "block",
                        "marginBottom": "8px"}
             ),
@@ -1011,19 +992,19 @@ def _build_datasentinel_panel(
         html.Div([
             html.Span(
                 "🤖 AI Explanation:",
-                style={"color": "#4a9edd", "fontSize": "12px",
+                style={"color": "#2563eb", "fontSize": "12px",
                        "fontWeight": "700", "display": "block",
                        "marginBottom": "8px", "marginTop": "12px"}
             ),
             format_ai_explanation(ai_text),
         ], style={
-            "backgroundColor": "#070d14",
-            "borderLeft"     : "3px solid #1e3a5f",
+            "backgroundColor": "#fcfcfd",
+            "borderLeft"     : "3px solid #cfd8ea",
             "padding"        : "12px 16px",
             "marginTop"      : "4px",
         }) if ai_text else html.Div(),
 
-        html.Hr(style={"borderColor": "#1e3a5f", "margin": "14px 0"}),
+        html.Hr(style={"borderColor": "#cfd8ea", "margin": "14px 0"}),
 
         # Investigation link
         html.A(
@@ -1057,7 +1038,7 @@ def _build_datasentinel_panel(
                         html.Span(
                             "▼ Click to expand",
                             id    = "fr-ds-chevron",
-                            style = {"color": "#475569", "fontSize": "12px",
+                            style = {"color": "#4b5563", "fontSize": "12px",
                                      "float": "right"}
                         ),
                     ], md=3),
@@ -1119,22 +1100,22 @@ def _build_analyst_panel(
 
     # Panel body
     panel_body = html.Div([
-        html.Hr(style={"borderColor": "#1e3a5f", "margin": "14px 0"}),
+        html.Hr(style={"borderColor": "#cfd8ea", "margin": "14px 0"}),
 
         html.H6(
             f"\"{headline}\"",
-            style={"color": "#ffa500", "fontSize": "14px",
+            style={"color": "#b45309", "fontSize": "14px",
                    "fontStyle": "italic", "fontWeight": "600",
                    "marginBottom": "12px"}
         ),
 
         format_analyst_body(narrative.get("body_sentences", [])),
 
-        html.Hr(style={"borderColor": "#1e3a5f", "margin": "16px 0"}),
+        html.Hr(style={"borderColor": "#cfd8ea", "margin": "16px 0"}),
 
         html.Span(
             "⚠️ What they missed: ",
-            style={"color": "#ff6b6b", "fontWeight": "700",
+            style={"color": "#be123c", "fontWeight": "700",
                    "fontSize": "13px", "display": "block",
                    "marginBottom": "8px"}
         ),
@@ -1151,7 +1132,7 @@ def _build_analyst_panel(
                     dbc.Col([
                         html.Span(
                             "💭  What a finance analyst would conclude",
-                            style={"color": "#ffffff", "fontSize": "15px",
+                            style={"color": "#111827", "fontSize": "15px",
                                    "fontWeight": "700"}
                         ),
                     ], md=9),
@@ -1159,7 +1140,7 @@ def _build_analyst_panel(
                         html.Span(
                             "▼ Click to expand",
                             id    = "fr-analyst-chevron",
-                            style = {"color": "#475569", "fontSize": "12px",
+                            style = {"color": "#4b5563", "fontSize": "12px",
                                      "float": "right"}
                         ),
                     ], md=3),
@@ -1173,8 +1154,8 @@ def _build_analyst_panel(
             is_open = False,
         ),
     ], style={
-        "backgroundColor": "#0a1520",
-        "border"         : "1px solid #1e3a5f",
+        "backgroundColor": "#fafbfc",
+        "border"         : "1px solid #cfd8ea",
         "borderRadius"   : "10px",
         "padding"        : "20px 24px",
         "marginBottom"   : "24px",
@@ -1242,7 +1223,7 @@ def _build_report(business_date: str) -> html.Div:
         ret_display   = "N/A"
         ret_trend     = html.Span(
             "  low transaction volume — rate not reliable",
-            style={"color": "#555555", "fontSize": "12px",
+            style={"color": "#6b7280", "fontSize": "12px",
                    "fontStyle": "italic"}
         )
         ret_highlight = False
@@ -1264,33 +1245,33 @@ def _build_report(business_date: str) -> html.Div:
                 dbc.Col([
                     html.H4(
                         "Good morning",
-                        style={"color": "#ffffff", "fontWeight": "800",
+                        style={"color": "#111827", "fontWeight": "800",
                                "marginBottom": "4px", "fontSize": "22px"}
                     ),
                     html.P(
                         f"Here is your data summary for {day}",
-                        style={"color": "#64748b", "fontSize": "14px",
+                        style={"color": "#6b7280", "fontSize": "14px",
                                "marginBottom": "0"}
                     ),
                 ], md=8),
                 dbc.Col([
                     html.Div(
                         f"📅 {business_date}",
-                        style={"color": "#4a9edd", "fontSize": "13px",
+                        style={"color": "#2563eb", "fontSize": "13px",
                                "fontFamily": "monospace",
                                "textAlign": "right", "paddingTop": "8px"}
                     ),
                     html.Div(
                         f"{store_count} stores reporting"
                         if store_count > 0 else "No store data",
-                        style={"color": "#475569", "fontSize": "12px",
+                        style={"color": "#4b5563", "fontSize": "12px",
                                "textAlign": "right"}
                     ),
                 ], md=4),
             ]),
         ], style={
-            "backgroundColor": "#070d14",
-            "border"         : "1px solid #1e3a5f",
+            "backgroundColor": "#fcfcfd",
+            "border"         : "1px solid #cfd8ea",
             "borderRadius"   : "10px",
             "padding"        : "24px 28px",
             "marginBottom"   : "24px",
@@ -1308,7 +1289,7 @@ def _build_report(business_date: str) -> html.Div:
                         html.Div([
                             html.H5(
                                 "No store data available for this date",
-                                style={"color": "#ff6b6b", "fontWeight": "700",
+                                style={"color": "#be123c", "fontWeight": "700",
                                        "marginBottom": "6px"}
                             ),
                             html.P(
@@ -1316,19 +1297,19 @@ def _build_report(business_date: str) -> html.Div:
                                 f"records for {business_date}. The "
                                 f"transaction pipeline may have failed "
                                 f"to produce output.",
-                                style={"color": "#cbd5e1", "fontSize": "14px",
+                                style={"color": "#d1d5db", "fontSize": "14px",
                                        "marginBottom": "12px"}
                             ),
                             html.P(
                                 "💭 \"The report hasn't loaded yet. "
                                 "I'll check again after lunch.\"",
-                                style={"color": "#ffa500", "fontSize": "14px",
+                                style={"color": "#b45309", "fontSize": "14px",
                                        "fontStyle": "italic"}
                             ),
                         ])
                     ], style={"display": "flex", "alignItems": "flex-start"}),
                 ], style={
-                    "backgroundColor": "#1a0000",
+                    "backgroundColor": "#fef2f2",
                     "border"         : "1px solid #ff6b6b40",
                     "borderRadius"   : "10px",
                     "padding"        : "24px",
@@ -1414,7 +1395,7 @@ def _build_report(business_date: str) -> html.Div:
                     _fmt_number(net_qty),
                     html.Span(
                         "  total units moved today",
-                        style={"color": "#aaaaaa", "fontSize": "13px"}
+                        style={"color": "#6b7280", "fontSize": "13px"}
                     ),
                     icon = "📦",
                 ),
@@ -1452,7 +1433,7 @@ def _build_report(business_date: str) -> html.Div:
         )
     )
 
-    return html.Div(elements)
+    return html.Div([html.Div(e, className="ds-report-block") for e in elements])
 
 
 # ── Collapse callbacks ─────────────────────────────────────────────────────

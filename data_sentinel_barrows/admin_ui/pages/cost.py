@@ -51,7 +51,7 @@ AGENTS = [
         "label"       : "Validation Agent — Raw Ingestion",
         "icon"        : "🔍",
         "color"       : "#375a7f",
-        "color_light" : "#4a9edd",
+        "color_light" : "#2563eb",
         "table"       : f"{CATALOG}.{SCHEMA}.uc1_validation_run_b",
         "date_col"    : "business_date",
         "duration_col": "validation_duration_seconds",
@@ -64,7 +64,7 @@ AGENTS = [
         "label"       : "Reconciliation Agent — Reconciliation",
         "icon"        : "🔄",
         "color"       : "#2d6a4f",
-        "color_light" : "#00c851",
+        "color_light" : "#047857",
         "table"       : f"{CATALOG}.{SCHEMA}.uc2_reconciliation_run_b",
         "date_col"    : "business_date",
         "duration_col": "reconciliation_duration_seconds",
@@ -90,7 +90,7 @@ AGENTS = [
         "label"       : "KPI Assurance Agent — KPI Validation",
         "icon"        : "📊",
         "color"       : "#7d4a1a",
-        "color_light" : "#ffa500",
+        "color_light" : "#b45309",
         "table"       : f"{CATALOG}.{SCHEMA}.uc4_kpi_validation_run_b",
         "date_col"    : "business_date",
         "duration_col": "validation_duration_seconds",
@@ -148,9 +148,9 @@ layout = dbc.Container([
                         max   = 10.0,
                         step  = 0.01,
                         style = {
-                            "backgroundColor": "#2b2b2b",
-                            "color"          : "#ffffff",
-                            "borderColor"    : "#555"
+                            "backgroundColor": "#ffffff",
+                            "color"          : "#111827",
+                            "borderColor"    : "#e5e7eb"
                         }
                     ),
                     dbc.FormText(
@@ -173,9 +173,9 @@ layout = dbc.Container([
                         max   = 32.0,
                         step  = 0.5,
                         style = {
-                            "backgroundColor": "#2b2b2b",
-                            "color"          : "#ffffff",
-                            "borderColor"    : "#555"
+                            "backgroundColor": "#ffffff",
+                            "color"          : "#111827",
+                            "borderColor"    : "#e5e7eb"
                         }
                     ),
                     dbc.FormText(
@@ -198,9 +198,9 @@ layout = dbc.Container([
                         max   = 100.0,
                         step  = 0.01,
                         style = {
-                            "backgroundColor": "#2b2b2b",
-                            "color"          : "#ffffff",
-                            "borderColor"    : "#555"
+                            "backgroundColor": "#ffffff",
+                            "color"          : "#111827",
+                            "borderColor"    : "#e5e7eb"
                         }
                     ),
                     dbc.FormText(
@@ -237,7 +237,7 @@ layout = dbc.Container([
 
         ])
     ], className="mb-4",
-    style={"backgroundColor": "#2b2b2b", "border": "1px solid #444"}),
+    style={"backgroundColor": "#ffffff", "border": "1px solid #e5e7eb"}),
 
     html.Div(id="cost-alert"),
 
@@ -245,7 +245,7 @@ layout = dbc.Container([
     dcc.Loading(
         id    = "cost-loading",
         type  = "circle",
-        color = "#00c851",
+        color = "#047857",
         children = html.Div(id="cost-main-content")
     ),
 
@@ -496,7 +496,7 @@ def _summary_card(
     dbus       : float,
     cost       : float,
     border_color: str,
-    bg_color   : str = "#0a1520",
+    bg_color   : str = "#fafbfc",
 ) -> dbc.Col:
     return dbc.Col(
         html.Div([
@@ -505,7 +505,7 @@ def _summary_card(
                 html.Span(
                     label,
                     style={
-                        "color"    : "#ffffff",
+                        "color"    : "#111827",
                         "fontSize" : "13px",
                         "fontWeight": "600",
                     }
@@ -516,7 +516,7 @@ def _summary_card(
             html.Div(
                 _fmt_currency(cost),
                 style={
-                    "color"     : "#ffffff",
+                    "color"     : "#111827",
                     "fontSize"  : "28px",
                     "fontWeight": "800",
                     "fontFamily": "monospace",
@@ -529,34 +529,34 @@ def _summary_card(
                 html.Div([
                     html.Span(
                         str(runs),
-                        style={"color": "#4a9edd", "fontWeight": "700",
+                        style={"color": "#2563eb", "fontWeight": "700",
                                "fontSize": "14px"}
                     ),
                     html.Span(
                         " runs",
-                        style={"color": "#64748b", "fontSize": "12px"}
+                        style={"color": "#6b7280", "fontSize": "12px"}
                     ),
                 ], style={"marginBottom": "4px"}),
                 html.Div([
                     html.Span(
                         f"{hours:,.2f}",
-                        style={"color": "#aaaaaa", "fontSize": "12px",
+                        style={"color": "#6b7280", "fontSize": "12px",
                                "fontFamily": "monospace"}
                     ),
                     html.Span(
                         " hrs",
-                        style={"color": "#64748b", "fontSize": "12px"}
+                        style={"color": "#6b7280", "fontSize": "12px"}
                     ),
                 ], style={"marginBottom": "4px"}),
                 html.Div([
                     html.Span(
                         f"{dbus:,.2f}",
-                        style={"color": "#aaaaaa", "fontSize": "12px",
+                        style={"color": "#6b7280", "fontSize": "12px",
                                "fontFamily": "monospace"}
                     ),
                     html.Span(
                         " DBUs",
-                        style={"color": "#64748b", "fontSize": "12px"}
+                        style={"color": "#6b7280", "fontSize": "12px"}
                     ),
                 ]),
             ]),
@@ -666,7 +666,7 @@ def _build_trend_chart(
                 name          = "⚡ DataSentinel App",
                 x             = all_dates,
                 y             = app_costs,
-                marker_color  = "#87ceeb",
+                marker_color  = "#542082",
                 hovertemplate = (
                     "<b>⚡ DataSentinel App</b><br>"
                     "Date: %{x}<br>"
@@ -677,9 +677,9 @@ def _build_trend_chart(
     fig.update_layout(
         barmode       = "stack",
         height        = 320,
-        paper_bgcolor = "#2b2b2b",
-        plot_bgcolor  = "#2b2b2b",
-        font          = dict(color="#aaaaaa", size=12),
+        paper_bgcolor = "#ffffff",
+        plot_bgcolor  = "#ffffff",
+        font          = dict(color="#6b7280", size=12),
         legend        = dict(
             orientation = "h",
             yanchor     = "bottom",
@@ -690,20 +690,20 @@ def _build_trend_chart(
         ),
         margin        = dict(l=60, r=20, t=60, b=60),
         xaxis         = dict(
-            gridcolor = "#333333",
-            tickcolor = "#555555",
-            linecolor = "#444444",
+            gridcolor = "#eceef2",
+            tickcolor = "#e5e7eb",
+            linecolor = "#e5e7eb",
             tickangle = -45,
-            tickfont  = dict(color="#aaaaaa", size=10),
+            tickfont  = dict(color="#6b7280", size=10),
             type      = "category",   # treat dates as categories
                                       # avoids gaps for missing dates
         ),
         yaxis         = dict(
-            gridcolor  = "#333333",
-            tickcolor  = "#555555",
-            linecolor  = "#444444",
+            gridcolor  = "#eceef2",
+            tickcolor  = "#e5e7eb",
+            linecolor  = "#e5e7eb",
             tickprefix = "$",
-            tickfont   = dict(color="#aaaaaa", size=10),
+            tickfont   = dict(color="#6b7280", size=10),
             title_text = "Cost (USD)"
         ),
         hovermode = "x unified",
@@ -799,7 +799,7 @@ def _build_efficiency_chart(all_runs: pd.DataFrame) -> dcc.Graph:
         text         = labels,
         textposition = "outside",
         textfont     = dict(
-            color  = "#ffffff",
+            color  = "#111827",
             size   = 13,
             family = "monospace"
         ),
@@ -812,17 +812,17 @@ def _build_efficiency_chart(all_runs: pd.DataFrame) -> dcc.Graph:
 
     fig.update_layout(
         height        = 240,
-        paper_bgcolor = "#2b2b2b",
-        plot_bgcolor  = "#2b2b2b",
-        font          = dict(color="#aaaaaa", size=12),
+        paper_bgcolor = "#ffffff",
+        plot_bgcolor  = "#ffffff",
+        font          = dict(color="#6b7280", size=12),
         margin        = dict(l=220, r=140, t=20, b=60),
         xaxis         = dict(
-            gridcolor    = "#333333",
-            tickcolor    = "#555555",
-            linecolor    = "#444444",
-            tickfont     = dict(color="#aaaaaa", size=11),
+            gridcolor    = "#eceef2",
+            tickcolor    = "#e5e7eb",
+            linecolor    = "#e5e7eb",
+            tickfont     = dict(color="#6b7280", size=11),
             title_text   = f"Cost per Check ({unit_label})",
-            title_font   = dict(color="#aaaaaa", size=12),
+            title_font   = dict(color="#6b7280", size=12),
             range        = [0, max_scaled * 1.3],
             tickvals     = [
                 round(max_scaled * i / 5, 2)
@@ -834,11 +834,11 @@ def _build_efficiency_chart(all_runs: pd.DataFrame) -> dcc.Graph:
             ],
             showgrid     = True,
             zeroline     = True,
-            zerolinecolor= "#444444",
+            zerolinecolor= "#e5e7eb",
         ),
         yaxis = dict(
-            tickfont  = dict(color="#ffffff", size=13),
-            linecolor = "#444444",
+            tickfont  = dict(color="#111827", size=13),
+            linecolor = "#e5e7eb",
             autorange = "reversed",
         ),
         bargap    = 0.3,
@@ -915,7 +915,7 @@ def _build_page(
             html.Span(
                 f"📅 {date_from}  →  {date_to}",
                 style={
-                    "color"    : "#4a9edd",
+                    "color"    : "#2563eb",
                     "fontSize" : "13px",
                     "fontFamily": "monospace"
                 }
@@ -924,7 +924,7 @@ def _build_page(
                 f"  ·  DBU price ${dbu_price}/DBU  ·  "
                 f"{dbu_per_hour} DBU/hr  ·  "
                 f"App ${app_per_hour}/hr",
-                style={"color": "#64748b", "fontSize": "12px"}
+                style={"color": "#6b7280", "fontSize": "12px"}
             ),
         ], style={"marginBottom": "20px"})
     )
@@ -1006,7 +1006,7 @@ def _build_page(
             dbus         = total_dbus,
             cost         = total_cost,
             border_color = "#ffffff",
-            bg_color     = "#0f2035",
+            bg_color     = "#fafbfc",
         )
     )
 
@@ -1014,7 +1014,7 @@ def _build_page(
         html.H5(
             "Cost Summary",
             style={
-                "color"       : "#ffffff",
+                "color"       : "#111827",
                 "fontSize"    : "16px",
                 "fontWeight"  : "700",
                 "marginBottom": "12px",
@@ -1035,7 +1035,7 @@ def _build_page(
                 _build_trend_chart(all_runs, app_cost)
             ])
         ], className="mb-4",
-        style={"backgroundColor": "#2b2b2b", "border": "1px solid #444"})
+        style={"backgroundColor": "#ffffff", "border": "1px solid #e5e7eb"})
     )
 
     # ── Efficiency chart ───────────────────────────────────────────────────
@@ -1057,7 +1057,7 @@ def _build_page(
                 _build_efficiency_chart(all_runs)
             ])
         ], className="mb-4",
-        style={"backgroundColor": "#2b2b2b", "border": "1px solid #444"})
+        style={"backgroundColor": "#ffffff", "border": "1px solid #e5e7eb"})
     )
 
     # ── Run detail table ───────────────────────────────────────────────────
@@ -1078,7 +1078,7 @@ def _build_page(
                 _build_run_table(all_runs)
             ])
         ], className="mb-4",
-        style={"backgroundColor": "#2b2b2b", "border": "1px solid #444"})
+        style={"backgroundColor": "#ffffff", "border": "1px solid #e5e7eb"})
     )
 
     # ── Assumptions footnote ───────────────────────────────────────────────
@@ -1094,15 +1094,15 @@ def _build_page(
 
     elements.append(
         html.Div([
-            html.Hr(style={"borderColor": "#333"}),
+            html.Hr(style={"borderColor": "#eceef2"}),
             html.P([
-                html.Strong("Assumptions: ", style={"color": "#aaaaaa"}),
+                html.Strong("Assumptions: ", style={"color": "#6b7280"}),
                 html.Span(
                     f"Pipeline costs calculated as: (duration_seconds ÷ 3600) × "
                     f"{dbu_per_hour} DBU/hr × ${dbu_price}/DBU. "
                     f"Cluster node type: Standard_E8as_v4. "
                     f"{app_source_note}",
-                    style={"color": "#64748b", "fontSize": "12px"}
+                    style={"color": "#6b7280", "fontSize": "12px"}
                 )
             ])
         ])

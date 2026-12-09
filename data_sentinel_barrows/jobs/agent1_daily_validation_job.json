@@ -1,0 +1,96 @@
+{
+  "name": "agent1-daily-validation",
+  "max_concurrent_runs": 1,
+  "email_notifications": {
+    "on_failure": [
+      "{{NOTIFY_EMAIL}}"
+    ]
+  },
+  "tasks": [
+    {
+      "task_key": "ensure_baselines",
+      "notebook_task": {
+        "notebook_path": "{{NOTEBOOK_ROOT}}/agent1/pipeline/05_daily_validation_ensure_baselines",
+        "base_parameters": {
+          "catalog": "{{job.parameters.catalog}}",
+          "schema": "{{job.parameters.schema}}",
+          "validation_date": "{{job.parameters.validation_date}}",
+          "run_type": "{{job.parameters.run_type}}"
+        }
+      },
+      "environment_key": "serverless",
+      "max_retries": 1,
+      "min_retry_interval_millis": 120000,
+      "retry_on_timeout": false
+    },
+    {
+      "task_key": "validate_all",
+      "depends_on": [
+        {
+          "task_key": "ensure_baselines"
+        }
+      ],
+      "notebook_task": {
+        "notebook_path": "{{NOTEBOOK_ROOT}}/agent1/pipeline/06_daily_validation_validate_all",
+        "base_parameters": {
+          "catalog": "{{job.parameters.catalog}}",
+          "schema": "{{job.parameters.schema}}"
+        }
+      },
+      "environment_key": "serverless",
+      "max_retries": 1,
+      "min_retry_interval_millis": 120000,
+      "retry_on_timeout": false
+    },
+    {
+      "task_key": "ai_summary",
+      "depends_on": [
+        {
+          "task_key": "validate_all"
+        }
+      ],
+      "notebook_task": {
+        "notebook_path": "{{NOTEBOOK_ROOT}}/agent1/pipeline/07_daily_validation_ai_summary",
+        "base_parameters": {
+          "catalog": "{{job.parameters.catalog}}",
+          "schema": "{{job.parameters.schema}}"
+        }
+      },
+      "environment_key": "serverless",
+      "max_retries": 1,
+      "min_retry_interval_millis": 120000,
+      "retry_on_timeout": false
+    }
+  ],
+  "environments": [
+    {
+      "environment_key": "serverless",
+      "spec": {
+        "client": "1"
+      }
+    }
+  ],
+  "parameters": [
+    {
+      "name": "catalog",
+      "default": "learning_dev"
+    },
+    {
+      "name": "schema",
+      "default": "s819534"
+    },
+    {
+      "name": "run_type",
+      "default": "SCHEDULED"
+    },
+    {
+      "name": "validation_date",
+      "default": ""
+    }
+  ],
+  "schedule": {
+    "quartz_cron_expression": "0 0 2 * * ?",
+    "timezone_id": "America/New_York",
+    "pause_status": "PAUSED"
+  }
+}

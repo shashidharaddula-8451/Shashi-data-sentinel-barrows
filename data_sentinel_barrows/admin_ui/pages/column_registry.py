@@ -13,7 +13,6 @@ from db.queries import (
     insert_column_registry
 )
 from components.alerts import success_alert, error_alert, ag_grid_props
-from components.nested_columns import explode_describe_rows
 
 logger = logging.getLogger(__name__)
 
@@ -57,7 +56,7 @@ layout = dbc.Container([
     ], className="mb-4"),
 
     # ── Enrolled Columns ──
-    dcc.Loading(id="enrolled-cols-loading", type="circle", color="#00c851", children=[
+    dcc.Loading(id="enrolled-cols-loading", type="circle", color="#047857", children=[
     dbc.Card([
         dbc.CardHeader(html.H5("Currently Enrolled Columns", className="mb-0")),
         dbc.CardBody([
@@ -82,7 +81,7 @@ layout = dbc.Container([
     ]),  # end Loading
 
     # ── Enroll from Unity Catalog ──
-    dcc.Loading(id="uc-cols-loading", type="circle", color="#00c851", children=[
+    dcc.Loading(id="uc-cols-loading", type="circle", color="#047857", children=[
     dbc.Card([
         dbc.CardHeader(
             html.H5("Step 2: Enroll Columns from Unity Catalog", className="mb-0")
@@ -90,9 +89,6 @@ layout = dbc.Container([
         dbc.CardBody([
             html.P(
                 "Columns below are fetched live from the table schema in Unity Catalog. "
-                "STRUCT / ARRAY columns are exploded into their nested leaf fields "
-                "(e.g. touchpoint.id, accounts[].brands[].name) so each field can be "
-                "enrolled and validated individually. "
                 "Select the columns you want to enroll for validation.",
                 className="text-muted"
             ),
@@ -100,11 +96,9 @@ layout = dbc.Container([
                 **ag_grid_props(
                     grid_id="uc-columns-grid",
                     col_defs=[
-                        {"field": "col_name",      "headerName": "Column Name", "flex": 2, "minWidth": 260},
-                        {"field": "data_type",     "headerName": "Data Type",   "minWidth": 150},
-                        {"field": "field_level",   "headerName": "Level",       "width": 110},
-                        {"field": "parent_column", "headerName": "Parent",      "minWidth": 140},
-                        {"field": "comment",       "headerName": "Comment",     "flex": 3, "minWidth": 240},
+                        {"field": "col_name",  "headerName": "Column Name", "flex": 2, "minWidth": 220},
+                        {"field": "data_type", "headerName": "Data Type",   "minWidth": 150},
+                        {"field": "comment",   "headerName": "Comment",     "flex": 3, "minWidth": 280},
                     ],
                     page_size=15,
                     selection="multiple",
@@ -156,13 +150,9 @@ def load_table_options(_):
         # Only show active tables
         active = df[df["is_active"] == True]
 
-        options = [
-            {
-                "label": row["fully_qualified_name"],
-                "value": row["fully_qualified_name"]
-            }
-            for _, row in active.iterrows()
-        ]
+        from utils.table_options import table_options
+
+        options = table_options(active["fully_qualified_name"].tolist())
 
         logger.info(f"Active tables for column registry: {len(options)}")
         return options
@@ -197,16 +187,11 @@ def load_column_data(n_clicks, fqn):
         validate_identifier(fqn)
         uc_df = execute_query(f"DESCRIBE TABLE {fqn}")
         col_field = "col_name" if "col_name" in uc_df.columns else uc_df.columns[0]
-        # DESCRIBE output: stop at the first '#' section (partition info etc.)
-        # so partition columns are not listed twice.
-        top_rows = []
-        for rec in uc_df.to_dict("records"):
-            name = str(rec.get(col_field, "")).strip()
-            if name.startswith("#"):
-                break
-            if name:
-                top_rows.append(rec)
-        uc_columns = explode_describe_rows(top_rows, name_key=col_field)
+        uc_columns = uc_df[
+            uc_df[col_field].apply(
+                lambda x: not str(x).startswith("#") and str(x).strip() != ""
+            )
+        ].to_dict("records")
     except Exception as e:
         logger.error(f"Failed to load UC columns: {str(e)}")
 

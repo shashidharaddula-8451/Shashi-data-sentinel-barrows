@@ -1,8 +1,11 @@
-dash[diskcache]>=2.17.0
+# Dash 4 replaced dcc.Dropdown / dcc.DatePicker* and drops the class names
+# assets/custom.css styles (.Select-*, .SingleDatePickerInput, ...). Stay on 2.x/3.x.
+dash[diskcache]>=2.17.0,<4
 dash-bootstrap-components
 dash-mantine-components>=0.14.4
 dash-ag-grid>=31.0.0
 databricks-sql-connector
+requests
 pandas
 plotly
 databricks-sdk

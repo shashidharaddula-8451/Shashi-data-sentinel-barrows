@@ -3,6 +3,7 @@
 import dash
 from dash import html, dcc, Input, Output, State, callback, ALL
 import dash_bootstrap_components as dbc
+from components.layout_kit import toolbar
 import pandas as pd
 import math
 import logging
@@ -10,6 +11,7 @@ from db.connection import execute_query
 from config.settings import TARGET_CATALOG, TARGET_SCHEMA
 import dash_ag_grid as dag
 from components.alerts import ag_grid_props
+from common.check_catalog import LABELS as CHECK_LABELS, canonical_check_name
 
 logger = logging.getLogger(__name__)
 
@@ -23,15 +25,20 @@ CATALOG  = TARGET_CATALOG
 SCHEMA   = TARGET_SCHEMA
 CURRENCY = "$"
 
+
+def _check_type_label(check_type: str) -> str:
+    check_name = canonical_check_name(check_type)
+    return CHECK_LABELS.get(check_name, check_name.replace("_", " ").title())
+
 # ── Layout ─────────────────────────────────────────────────────────────────
 
 layout = dbc.Container([
 
     html.Div([
         html.H2(
-            "📈 Weekly Store Performance Report",
+            "Weekly Store Performance Report",
             className = "mt-4 mb-1",
-            style     = {"color": "#ffffff"}
+            style     = {"color": "#111827"}
         ),
         html.P(
             "The weekly pack finance reviews every Monday — "
@@ -42,51 +49,21 @@ layout = dbc.Container([
         ),
     ]),
 
-    dbc.Card([
-        dbc.CardBody([
-            dbc.Row([
-                dbc.Col([
-                    dbc.Label(
-                        "Select Week Ending",
-                        className="text-white fw-bold"
-                    ),
-                    dcc.Dropdown(
-                        id          = "wr-week-dropdown",
-                        options     = [],
-                        value       = None,
-                        clearable   = False,
-                        placeholder = "Select a week ending date...",
-                        style={
-                            "backgroundColor": "#2b2b2b",
-                            "color"          : "#ffffff",
-                        }
-                    ),
-                ], md=5),
-                dbc.Col([
-                    dbc.Label("\u00a0", className="text-white"),
-                    dbc.Button(
-                        "Generate Report",
-                        id        = "wr-generate-btn",
-                        color     = "primary",
-                        size      = "lg",
-                        className = "d-block w-100",
-                        n_clicks  = 0
-                    )
-                ], md=3),
-                dbc.Col([
-                    dbc.Label("\u00a0", className="text-white"),
-                    dbc.Alert(
-                        "Shows 7-day performance ending on the "
-                        "selected date. DataSentinel findings for "
-                        "the week are surfaced automatically.",
-                        color     = "info",
-                        className = "mb-0 small"
-                    )
-                ], md=4),
-            ])
-        ])
-    ], className="mb-4",
-    style={"backgroundColor": "#2b2b2b", "border": "1px solid #444"}),
+    toolbar([
+        html.Div([
+            dbc.Label("Week ending"),
+            dcc.Dropdown(
+                id          = "wr-week-dropdown",
+                options     = [],
+                value       = None,
+                clearable   = False,
+                placeholder = "Select a week ending date...",
+                style={"backgroundColor": "#ffffff", "color": "#111827", "minWidth": "260px"}
+            ),
+        ]),
+        dbc.Button("Generate report", id="wr-generate-btn", color="primary", n_clicks=0),
+        html.Div("Shows 7-day performance ending on the selected date. DataSentinel findings for the week are surfaced automatically.", className="text-muted small ds-tb-grow", style={"alignSelf": "center", "minWidth": "240px"}),
+    ]),
 
     html.Div(id="wr-alert"),
 
@@ -216,17 +193,17 @@ def _trend(current, prior) -> html.Span:
     if abs(pct) < 1:
         return html.Span(
             "  → flat",
-            style={"color": "#aaaaaa", "fontSize": "12px"}
+            style={"color": "#6b7280", "fontSize": "12px"}
         )
     elif pct > 0:
         return html.Span(
             f"  ↑ +{pct:.1f}% vs prior week",
-            style={"color": "#00c851", "fontSize": "12px"}
+            style={"color": "#047857", "fontSize": "12px"}
         )
     else:
         return html.Span(
             f"  ↓ {pct:.1f}% vs prior week",
-            style={"color": "#ff6b6b", "fontSize": "12px"}
+            style={"color": "#be123c", "fontSize": "12px"}
         )
 
 
@@ -235,7 +212,7 @@ def _section_header(title: str, subtitle: str = None) -> html.Div:
         html.H5(
             title,
             style={
-                "color"       : "#ffffff",
+                "color"       : "#111827",
                 "fontSize"    : "16px",
                 "fontWeight"  : "700",
                 "marginBottom": "4px" if subtitle else "16px",
@@ -244,7 +221,7 @@ def _section_header(title: str, subtitle: str = None) -> html.Div:
         html.P(
             subtitle,
             style={
-                "color"       : "#64748b",
+                "color"       : "#6b7280",
                 "fontSize"    : "13px",
                 "marginBottom": "16px",
             }
@@ -410,6 +387,7 @@ def _load_datasentinel_findings(week_ending: str) -> dict:
                         WHEN r.check_type IN (
                             'FORMULA','CROSS_KPI','CATEGORICAL_DOMAIN',
                             'SCHEMA_CONFORMANCE','MALFORMED_RECORDS',
+                            'SCHEMA_DRIFT','DUPLICATE_CHECK',
                             'DUPLICATE_INGESTION','NUMERIC_RANGE',
                             'CROSS_COLUMN_CONSISTENCY'
                         )
@@ -426,6 +404,7 @@ def _load_datasentinel_findings(week_ending: str) -> dict:
             FROM {CATALOG}.{SCHEMA}.uc1_validation_results_b r
             JOIN {CATALOG}.{SCHEMA}.uc1_validation_run_b run
             ON r.validation_run_id = run.validation_run_id
+           AND r.fully_qualified_name = run.fully_qualified_name
             WHERE run.business_date IN {crit_dates_in}
             AND run.fully_qualified_name LIKE '%store_transactions'
             AND r.check_status IN ('CRITICAL', 'WARNING')
@@ -434,6 +413,8 @@ def _load_datasentinel_findings(week_ending: str) -> dict:
                 CASE r.check_status WHEN 'CRITICAL' THEN 1 ELSE 2 END,
                 ABS(r.deviation_percentage) DESC
         """, crit_date_params)
+        if not failed_df.empty and "check_type" in failed_df.columns:
+            failed_df["check_type"] = failed_df["check_type"].map(canonical_check_name)
 
 
         # ── AI summary — transaction-focused priority chain ────────────────
@@ -450,6 +431,7 @@ def _load_datasentinel_findings(week_ending: str) -> dict:
                 FROM {CATALOG}.{SCHEMA}.uc1_validation_results_b r
                 JOIN {CATALOG}.{SCHEMA}.uc1_validation_run_b run
                   ON r.validation_run_id = run.validation_run_id
+                 AND r.fully_qualified_name = run.fully_qualified_name
                 WHERE run.business_date = :worst_date
                   AND run.fully_qualified_name LIKE '%store_transactions'
                   AND r.ai_summary IS NOT NULL
@@ -488,7 +470,7 @@ def _load_datasentinel_findings(week_ending: str) -> dict:
                     ]
 
                     for _, chk in group.iterrows():
-                        ct  = str(chk.get("check_type", ""))
+                        ct  = canonical_check_name(chk.get("check_type"))
                         col = str(chk.get("column_name") or "table-level")
                         obs = _safe_float(chk.get("observed_value"))
                         base= _safe_float(chk.get("baseline_value"))
@@ -521,7 +503,7 @@ def _load_datasentinel_findings(week_ending: str) -> dict:
                         else:
                             dev_str = f"{dev:+.1f}%" if dev is not None else "—"
                             paragraphs.append(
-                                f"On {bdate}, {ct} on {col} deviated {dev_str} "
+                                f"On {bdate}, {_check_type_label(ct)} on {col} deviated {dev_str} "
                                 f"from baseline."
                             )
 
@@ -660,7 +642,7 @@ def _build_week_header(
                 html.H4(
                     "Weekly Performance Pack",
                     style={
-                        "color"       : "#ffffff",
+                        "color"       : "#111827",
                         "fontWeight"  : "800",
                         "marginBottom": "4px",
                         "fontSize"    : "20px",
@@ -669,7 +651,7 @@ def _build_week_header(
                 html.P(
                     f"Week of {week_label}",
                     style={
-                        "color"       : "#64748b",
+                        "color"       : "#6b7280",
                         "fontSize"    : "14px",
                         "marginBottom": "0",
                     }
@@ -679,7 +661,7 @@ def _build_week_header(
                 html.Div(
                     f"📅 {days_count} trading days  ·  {store_count} stores",
                     style={
-                        "color"    : "#4a9edd",
+                        "color"    : "#2563eb",
                         "fontSize" : "13px",
                         "textAlign": "right",
                     }
@@ -687,7 +669,7 @@ def _build_week_header(
             ], md=5, className="d-flex align-items-center justify-content-end"),
         ]),
 
-        html.Hr(style={"borderColor": "#1e3a5f", "margin": "16px 0"}),
+        html.Hr(style={"borderColor": "#cfd8ea", "margin": "16px 0"}),
 
         # Top-line KPIs
         dbc.Row([
@@ -695,19 +677,19 @@ def _build_week_header(
                 html.Div([
                     html.Div(
                         "Weekly Revenue",
-                        style={"color": "#64748b", "fontSize": "11px",
+                        style={"color": "#6b7280", "fontSize": "11px",
                                "textTransform": "uppercase",
                                "letterSpacing": "1px", "marginBottom": "6px"}
                     ),
                     html.Div(
                         _fmt_currency(total_net),
-                        style={"color": "#ffffff", "fontSize": "26px",
+                        style={"color": "#111827", "fontSize": "26px",
                                "fontWeight": "800", "fontFamily": "monospace"}
                     ),
                     _trend(total_net, prior_net),
                 ], style={
-                    "backgroundColor": "#0f2035",
-                    "border"         : "1px solid #1e3a5f",
+                    "backgroundColor": "#fafbfc",
+                    "border"         : "1px solid #cfd8ea",
                     "borderRadius"   : "8px",
                     "padding"        : "16px 20px",
                 })
@@ -716,19 +698,19 @@ def _build_week_header(
                 html.Div([
                     html.Div(
                         "Total Transactions",
-                        style={"color": "#64748b", "fontSize": "11px",
+                        style={"color": "#6b7280", "fontSize": "11px",
                                "textTransform": "uppercase",
                                "letterSpacing": "1px", "marginBottom": "6px"}
                     ),
                     html.Div(
                         _fmt_number(total_txns),
-                        style={"color": "#ffffff", "fontSize": "26px",
+                        style={"color": "#111827", "fontSize": "26px",
                                "fontWeight": "800", "fontFamily": "monospace"}
                     ),
                     _trend(total_txns, prior_txns),
                 ], style={
-                    "backgroundColor": "#0f2035",
-                    "border"         : "1px solid #1e3a5f",
+                    "backgroundColor": "#fafbfc",
+                    "border"         : "1px solid #cfd8ea",
                     "borderRadius"   : "8px",
                     "padding"        : "16px 20px",
                 })
@@ -737,22 +719,22 @@ def _build_week_header(
                 html.Div([
                     html.Div(
                         "Avg Basket Value",
-                        style={"color": "#64748b", "fontSize": "11px",
+                        style={"color": "#6b7280", "fontSize": "11px",
                                "textTransform": "uppercase",
                                "letterSpacing": "1px", "marginBottom": "6px"}
                     ),
                     html.Div(
                         _fmt_currency(avg_basket),
-                        style={"color": "#ffffff", "fontSize": "26px",
+                        style={"color": "#111827", "fontSize": "26px",
                                "fontWeight": "800", "fontFamily": "monospace"}
                     ),
                     html.Span(
                         "per transaction",
-                        style={"color": "#475569", "fontSize": "12px"}
+                        style={"color": "#4b5563", "fontSize": "12px"}
                     ),
                 ], style={
-                    "backgroundColor": "#0f2035",
-                    "border"         : "1px solid #1e3a5f",
+                    "backgroundColor": "#fafbfc",
+                    "border"         : "1px solid #cfd8ea",
                     "borderRadius"   : "8px",
                     "padding"        : "16px 20px",
                 })
@@ -761,16 +743,16 @@ def _build_week_header(
                 html.Div([
                     html.Div(
                         "Return Rate",
-                        style={"color": "#64748b", "fontSize": "11px",
+                        style={"color": "#6b7280", "fontSize": "11px",
                                "textTransform": "uppercase",
                                "letterSpacing": "1px", "marginBottom": "6px"}
                     ),
                     html.Div(
                         _fmt_pct(ret_rate * 100 if ret_rate else None),
                         style={
-                            "color"     : "#ff6b6b"
+                            "color"     : "#be123c"
                             if ret_rate and ret_rate > 0.12
-                            else "#ffffff",
+                            else "#111827",
                             "fontSize"  : "26px",
                             "fontWeight": "800",
                             "fontFamily": "monospace",
@@ -778,19 +760,19 @@ def _build_week_header(
                     ),
                     html.Span(
                         f"{_fmt_number(total_returns)} returns",
-                        style={"color": "#475569", "fontSize": "12px"}
+                        style={"color": "#4b5563", "fontSize": "12px"}
                     ),
                 ], style={
-                    "backgroundColor": "#0f2035",
-                    "border"         : "1px solid #1e3a5f",
+                    "backgroundColor": "#fafbfc",
+                    "border"         : "1px solid #cfd8ea",
                     "borderRadius"   : "8px",
                     "padding"        : "16px 20px",
                 })
             ], md=3),
         ], className="g-3"),
     ], style={
-        "backgroundColor": "#070d14",
-        "border"         : "1px solid #1e3a5f",
+        "backgroundColor": "#fcfcfd",
+        "border"         : "1px solid #cfd8ea",
         "borderRadius"   : "10px",
         "padding"        : "24px 28px",
         "marginBottom"   : "24px",
@@ -874,8 +856,8 @@ def _build_regional_summary(
             )
         ),
     ], style={
-        "backgroundColor": "#0a1520",
-        "border"         : "1px solid #1e3a5f",
+        "backgroundColor": "#fafbfc",
+        "border"         : "1px solid #cfd8ea",
         "borderRadius"   : "10px",
         "padding"        : "20px",
         "marginBottom"   : "24px",
@@ -902,7 +884,7 @@ def _build_store_league(week_df: pd.DataFrame) -> html.Div:
     )
 
     def _store_table(df_subset, title, top=True):
-        color = "#00c851" if top else "#ffa500"
+        color = "#047857" if top else "#b45309"
         icon  = "🏆" if top else "⚠️"
         grid_rows = []
 
@@ -952,7 +934,7 @@ def _build_store_league(week_df: pd.DataFrame) -> html.Div:
                 )
             ),
         ], style={
-            "backgroundColor": "#0a1520",
+            "backgroundColor": "#fafbfc",
             "border"         : f"1px solid {color}30",
             "borderRadius"   : "8px",
             "padding"        : "16px",
@@ -1017,7 +999,7 @@ def _format_ai_explanation(ai_text: str, worst_date: str) -> html.Div:
             html.Div(
                 "What was found:",
                 style={
-                    "color"       : "#64748b",
+                    "color"       : "#6b7280",
                     "fontSize"    : "11px",
                     "fontWeight"  : "700",
                     "textTransform": "uppercase",
@@ -1031,31 +1013,31 @@ def _format_ai_explanation(ai_text: str, worst_date: str) -> html.Div:
                 html.Div([
                     html.Span(
                         "→ ",
-                        style={"color": "#4a9edd", "fontWeight": "700",
+                        style={"color": "#2563eb", "fontWeight": "700",
                                "marginRight": "6px"}
                     ),
                     html.Span(
                         bullet,
-                        style={"color": "#94a3b8", "fontSize": "13px",
+                        style={"color": "#6b7280", "fontSize": "13px",
                                "lineHeight": "1.6"}
                     ),
                 ], style={"marginBottom": "8px", "paddingLeft": "4px"})
             )
 
     if summary_bullets:
-        elements.append(html.Hr(style={"borderColor": "#1e3a5f",
+        elements.append(html.Hr(style={"borderColor": "#cfd8ea",
                                         "margin": "10px 0"}))
         for bullet in summary_bullets:
             elements.append(
                 html.Div([
                     html.Span(
                         "▸ ",
-                        style={"color": "#ffa500", "fontWeight": "700",
+                        style={"color": "#b45309", "fontWeight": "700",
                                "marginRight": "6px"}
                     ),
                     html.Span(
                         bullet,
-                        style={"color": "#cbd5e1", "fontSize": "13px",
+                        style={"color": "#d1d5db", "fontSize": "13px",
                                "lineHeight": "1.6"}
                     ),
                 ], style={"marginBottom": "6px", "paddingLeft": "4px"})
@@ -1083,7 +1065,7 @@ def _format_analyst_body(body: str) -> html.Div:
                 html.P(
                     sentence,
                     style={
-                        "color"       : "#ffffff",
+                        "color"       : "#111827",
                         "fontSize"    : "15px",
                         "fontWeight"  : "500",
                         "marginBottom": "10px",
@@ -1096,7 +1078,7 @@ def _format_analyst_body(body: str) -> html.Div:
                 html.P(
                     sentence,
                     style={
-                        "color"       : "#cbd5e1",
+                        "color"       : "#d1d5db",
                         "fontSize"    : "14px",
                         "marginBottom": "8px",
                         "lineHeight"  : "1.7",
@@ -1122,12 +1104,12 @@ def _format_missed(missed: str) -> html.Div:
         html.Div([
             html.Span(
                 "• ",
-                style={"color": "#ff6b6b", "fontWeight": "700",
+                style={"color": "#be123c", "fontWeight": "700",
                        "marginRight": "6px"}
             ),
             html.Span(
                 sentence,
-                style={"color": "#94a3b8", "fontSize": "13px",
+                style={"color": "#6b7280", "fontSize": "13px",
                        "lineHeight": "1.6"}
             ),
         ], style={"marginBottom": "6px", "paddingLeft": "4px"})
@@ -1241,7 +1223,7 @@ def _build_analyst_view(
                     failed["business_date"].astype(str).str[:10] == bdate
                 ]
                 for _, chk in group.iterrows():
-                    ct  = str(chk.get("check_type", ""))
+                    ct  = canonical_check_name(chk.get("check_type"))
                     obs = _safe_float(chk.get("observed_value"))
                     dev = _safe_float(chk.get("deviation_pct"))
                     if ct == "VOLUME_ANOMALY":
@@ -1278,12 +1260,12 @@ def _build_analyst_view(
 
     # ── Panel body ─────────────────────────────────────────────────────────
     panel_body = html.Div([
-        html.Hr(style={"borderColor": "#1e3a5f", "margin": "14px 0"}),
+        html.Hr(style={"borderColor": "#cfd8ea", "margin": "14px 0"}),
 
         html.H6(
             f"\"{headline}\"",
             style={
-                "color"       : "#ffa500",
+                "color"       : "#b45309",
                 "fontSize"    : "14px",
                 "fontStyle"   : "italic",
                 "fontWeight"  : "600",
@@ -1292,7 +1274,7 @@ def _build_analyst_view(
         ),
         _format_analyst_body(body),
 
-        html.Hr(style={"borderColor": "#1e3a5f", "margin": "16px 0"}),
+        html.Hr(style={"borderColor": "#cfd8ea", "margin": "16px 0"}),
 
         # html.Div([
         #     html.Span(
@@ -1300,9 +1282,9 @@ def _build_analyst_view(
         #         if findings.get("has_issues")
         #         else "✅ DataSentinel confirms: ",
         #         style={
-        #             "color"    : "#ff6b6b"
+        #             "color"    : "#be123c"
         #             if findings.get("has_issues")
-        #             else "#00c851",
+        #             else "#047857",
         #             "fontWeight": "700",
         #             "fontSize" : "13px",
         #         }
@@ -1310,7 +1292,7 @@ def _build_analyst_view(
         #     html.Span(
         #         missed,
         #         style={
-        #             "color"    : "#94a3b8",
+        #             "color"    : "#6b7280",
         #             "fontSize" : "13px",
         #             "lineHeight": "1.6",
         #         }
@@ -1323,9 +1305,9 @@ def _build_analyst_view(
                 if findings.get("has_issues")
                 else "✅ DataSentinel confirms: ",
                 style={
-                    "color"    : "#ff6b6b"
+                    "color"    : "#be123c"
                     if findings.get("has_issues")
-                    else "#00c851",
+                    else "#047857",
                     "fontWeight": "700",
                     "fontSize" : "13px",
                     "display"  : "block",
@@ -1348,7 +1330,7 @@ def _build_analyst_view(
                         html.Span(
                             "💭  What a finance analyst would conclude",
                             style={
-                                "color"    : "#ffffff",
+                                "color"    : "#111827",
                                 "fontSize" : "15px",
                                 "fontWeight": "700",
                             }
@@ -1359,7 +1341,7 @@ def _build_analyst_view(
                             "▼ Click to expand",
                             id    = "wr-analyst-chevron",
                             style = {
-                                "color"   : "#475569",
+                                "color"   : "#4b5563",
                                 "fontSize": "12px",
                                 "float"   : "right",
                             }
@@ -1381,8 +1363,8 @@ def _build_analyst_view(
         ),
 
     ], style={
-        "backgroundColor": "#0a1520",
-        "border"         : "1px solid #1e3a5f",
+        "backgroundColor": "#fafbfc",
+        "border"         : "1px solid #cfd8ea",
         "borderRadius"   : "10px",
         "padding"        : "20px 24px",
         "marginBottom"   : "24px",
@@ -1403,19 +1385,19 @@ def _build_datasentinel_panel(findings: dict) -> html.Div:
                 html.Span("✅  ", style={"fontSize": "20px"}),
                 html.Span(
                     "DataSentinel: No issues detected this week",
-                    style={"color": "#00c851", "fontSize": "15px",
+                    style={"color": "#047857", "fontSize": "15px",
                            "fontWeight": "700"}
                 ),
                 html.P(
                     "All validation checks passed for every date "
                     "in this week. The data powering this report "
                     "is trustworthy.",
-                    style={"color": "#64748b", "fontSize": "13px",
+                    style={"color": "#6b7280", "fontSize": "13px",
                            "marginTop": "8px", "marginBottom": "0"}
                 ),
             ], style={
-                "backgroundColor": "#002800",
-                "border"         : "1px solid #00c851",
+                "backgroundColor": "#ecfdf5",
+                "border"         : "1px solid #047857",
                 "borderRadius"   : "10px",
                 "padding"        : "20px 24px",
                 "marginBottom"   : "24px",
@@ -1429,8 +1411,8 @@ def _build_datasentinel_panel(findings: dict) -> html.Div:
     ai_text      = findings.get("ai_summary", "")
     inv_date     = findings.get("investigation_date", worst_date)
 
-    status_color = "#ff6b6b" if worst_status == "CRITICAL" else "#ffa500"
-    status_bg    = "#3d0000" if worst_status == "CRITICAL" else "#3d2000"
+    status_color = "#be123c" if worst_status == "CRITICAL" else "#b45309"
+    status_bg    = "#fef2f2" if worst_status == "CRITICAL" else "#fffbeb"
     status_emoji = "🔴" if worst_status == "CRITICAL" else "🟡"
 
     # ── Failed check rows grouped by date ─────────────────────────────────
@@ -1451,7 +1433,7 @@ def _build_datasentinel_panel(findings: dict) -> html.Div:
                 html.Div(
                     bdate,
                     style={
-                        "color"        : "#475569",
+                        "color"        : "#4b5563",
                         "fontSize"     : "11px",
                         "fontWeight"   : "600",
                         "textTransform": "uppercase",
@@ -1464,11 +1446,11 @@ def _build_datasentinel_panel(findings: dict) -> html.Div:
 
             for _, chk in group.iterrows():
                 cs  = str(chk.get("check_status", ""))
-                ct  = str(chk.get("check_type", ""))
+                ct  = canonical_check_name(chk.get("check_type"))
                 col = str(chk.get("column_name") or "table-level")
                 obs = _safe_float(chk.get("observed_value"))
                 dev = _safe_float(chk.get("deviation_pct"))
-                clr = "#ff6b6b" if cs == "CRITICAL" else "#ffa500"
+                clr = "#be123c" if cs == "CRITICAL" else "#b45309"
                 emj = "🔴" if cs == "CRITICAL" else "🟡"
 
                 if ct == "NULL_SPIKE" and obs is not None:
@@ -1483,7 +1465,7 @@ def _build_datasentinel_panel(findings: dict) -> html.Div:
                 check_rows.append(
                     html.Div([
                         html.Span(
-                            f"{emj} {ct}",
+                            f"{emj} {_check_type_label(ct)}",
                             style={
                                 "color"     : clr,
                                 "fontSize"  : "12px",
@@ -1495,7 +1477,7 @@ def _build_datasentinel_panel(findings: dict) -> html.Div:
                         html.Span(
                             f"on {col}",
                             style={
-                                "color"     : "#64748b",
+                                "color"     : "#6b7280",
                                 "fontSize"  : "12px",
                                 "marginRight": "10px",
                             }
@@ -1527,7 +1509,7 @@ def _build_datasentinel_panel(findings: dict) -> html.Div:
             html.Span(
                 "🤖 AI Explanation:",
                 style={
-                    "color"       : "#4a9edd",
+                    "color"       : "#2563eb",
                     "fontSize"    : "12px",
                     "fontWeight"  : "700",
                     "display"     : "block",
@@ -1537,8 +1519,8 @@ def _build_datasentinel_panel(findings: dict) -> html.Div:
             ),
             _format_ai_explanation(ai_text, worst_date),
         ], style={
-            "backgroundColor": "#070d14",
-            "borderLeft"     : "3px solid #1e3a5f",
+            "backgroundColor": "#fcfcfd",
+            "borderLeft"     : "3px solid #cfd8ea",
             "padding"        : "12px 16px",
             "marginTop"      : "12px",
         })
@@ -1546,17 +1528,17 @@ def _build_datasentinel_panel(findings: dict) -> html.Div:
         ai_block = html.Div([
             html.Span(
                 "🤖 AI Explanation: ",
-                style={"color": "#4a9edd", "fontSize": "12px",
+                style={"color": "#2563eb", "fontSize": "12px",
                        "fontWeight": "700"}
             ),
             html.Span(
                 f"Open the investigation for {worst_date} "
                 "to see full details.",
-                style={"color": "#64748b", "fontSize": "13px"}
+                style={"color": "#6b7280", "fontSize": "13px"}
             ),
         ], style={
-            "backgroundColor": "#070d14",
-            "borderLeft"     : "3px solid #1e3a5f",
+            "backgroundColor": "#fcfcfd",
+            "borderLeft"     : "3px solid #cfd8ea",
             "padding"        : "12px 16px",
             "marginTop"      : "12px",
         })
@@ -1564,14 +1546,14 @@ def _build_datasentinel_panel(findings: dict) -> html.Div:
     # ── Collapsible panel body ─────────────────────────────────────────────
     panel_body = html.Div([
 
-        html.Hr(style={"borderColor": "#1e3a5f", "margin": "14px 0"}),
+        html.Hr(style={"borderColor": "#cfd8ea", "margin": "14px 0"}),
 
         # Dates
         html.P([
             html.Span(
                 "Dates with issues: ",
                 style={
-                    "color"   : "#64748b",
+                    "color"   : "#6b7280",
                     "fontSize": "12px",
                 }
             ),
@@ -1579,8 +1561,8 @@ def _build_datasentinel_panel(findings: dict) -> html.Div:
                 html.Code(
                     f" {d} ",
                     style={
-                        "backgroundColor": "#3d0000",
-                        "color"          : "#ff6b6b",
+                        "backgroundColor": "#fef2f2",
+                        "color"          : "#be123c",
                         "fontSize"       : "12px",
                         "padding"        : "2px 10px",
                         "borderRadius"   : "4px",
@@ -1597,7 +1579,7 @@ def _build_datasentinel_panel(findings: dict) -> html.Div:
             html.Span(
                 "What DataSentinel detected:",
                 style={
-                    "color"       : "#64748b",
+                    "color"       : "#6b7280",
                     "fontSize"    : "12px",
                     "display"     : "block",
                     "marginBottom": "4px",
@@ -1609,7 +1591,7 @@ def _build_datasentinel_panel(findings: dict) -> html.Div:
         # AI explanation
         ai_block,
 
-        html.Hr(style={"borderColor": "#1e3a5f", "margin": "14px 0"}),
+        html.Hr(style={"borderColor": "#cfd8ea", "margin": "14px 0"}),
 
         # Investigation link
         html.A(
@@ -1649,7 +1631,7 @@ def _build_datasentinel_panel(findings: dict) -> html.Div:
                             "▼ Click to expand",
                             id    = "wr-ds-chevron",
                             style = {
-                                "color"   : "#475569",
+                                "color"   : "#4b5563",
                                 "fontSize": "12px",
                                 "float"   : "right",
                             }
@@ -1704,23 +1686,24 @@ def _build_report(week_ending: str) -> html.Div:
             color="warning", className="mt-4"
         )
 
+    _blk = lambda x: html.Div(x, className="ds-report-block")
     return html.Div([
-        _build_week_header(week_ending, week_df, prior_df),
-        _build_regional_summary(week_df, prior_df),
-        _build_store_league(week_df),
-        _build_datasentinel_panel(findings),
-        _build_analyst_view(week_ending, week_df, prior_df, findings),
+        _blk(_build_week_header(week_ending, week_df, prior_df)),
+        _blk(_build_regional_summary(week_df, prior_df)),
+        _blk(_build_store_league(week_df)),
+        _blk(_build_datasentinel_panel(findings)),
+        _blk(_build_analyst_view(week_ending, week_df, prior_df, findings)),
 
         # Footer navigation
         html.Div([
-            html.Hr(style={"borderColor": "#1e3a5f",
+            html.Hr(style={"borderColor": "#cfd8ea",
                            "margin"     : "8px 0 20px"}),
             dbc.Row([
                 dbc.Col([
                     html.A(
                         "📊 View Daily Report →",
                         href  = f"/financial-report",
-                        style = {"color": "#4a9edd", "fontSize": "13px",
+                        style = {"color": "#2563eb", "fontSize": "13px",
                                  "textDecoration": "none"}
                     ),
                 ], md=4),
@@ -1731,7 +1714,7 @@ def _build_report(week_ending: str) -> html.Div:
                             f"/ai-insights?date="
                             f"{findings.get('investigation_date', week_ending)}"
                         ),
-                        style = {"color": "#87ceeb", "fontSize": "13px",
+                        style = {"color": "#542082", "fontSize": "13px",
                                  "textDecoration": "none",
                                  "display"       : "block",
                                  "textAlign"     : "right"}

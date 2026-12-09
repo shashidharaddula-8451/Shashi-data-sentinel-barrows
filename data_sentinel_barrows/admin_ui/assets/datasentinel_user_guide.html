@@ -1816,6 +1816,21 @@ flowchart TD
                 </li>
             </ol>
 
+            <p>
+                <strong>Tables not registered with Agent 1 or 2.</strong>
+                In the <strong>Transformation Onboarding</strong> wizard,
+                choose <strong>Type the table names</strong> instead of
+                picking from the Layer Registry, then type the target table,
+                its layer, the source table and both business-date columns
+                (catalog.schema.table). Agent 3 reads these tables as the
+                person who runs it, so the app itself does not need access:
+                if the app cannot read a table or the notebook, the details
+                are saved as typed with a warning, and Agent 3 checks them
+                when it runs. Typed tables are only used by Agent 3; they are
+                not added to the Layer Registry and Agents 1, 2 and 4 do not
+                check them.
+            </p>
+
             <h3 class="subsection-title" id="agent3-checks">
                 What Agent 3 Checks
                 <span class="tag tag-engineer"

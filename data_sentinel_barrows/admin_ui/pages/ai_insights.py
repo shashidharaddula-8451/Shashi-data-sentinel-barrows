@@ -11,6 +11,7 @@ from datetime import date, timedelta
 from db.connection import execute_query
 from config.settings import TARGET_CATALOG, TARGET_SCHEMA
 from components.alerts import error_alert, info_alert, status_badge
+from utils.agent_domain_state import filter_visible
 
 logger = logging.getLogger(__name__)
 
@@ -31,17 +32,12 @@ TEMPERATURE    = 0.2
 
 layout = dbc.Container([
 
-    html.Div([
-        html.Span("🤖", style={"fontSize": "28px", "marginRight": "12px"}),
-        html.Div([
-            html.H2("AI Pipeline Insights", className="mb-0 text-white"),
-            html.P(
-                "Select a business date and let the AI analyse what happened "
-                "across all four agents.",
-                className="text-muted mb-0 small",
-            ),
-        ]),
-    ], className="d-flex align-items-center mt-4 mb-4"),
+    html.H2("AI Pipeline Insights", className="mt-4 mb-1"),
+    html.P(
+        "Select a business date and let the AI analyse what happened "
+        "across all four agents.",
+        className="text-muted mb-3",
+    ),
 
     dcc.Location(id="ai-insights-location", refresh=False),
 
@@ -49,16 +45,16 @@ layout = dbc.Container([
         dbc.CardBody([
             dbc.Row([
                 dbc.Col([
-                    dbc.Label("Business Date", className="text-white fw-bold"),
+                    dbc.Label("Business Date"),
                     dbc.Input(
                         id          = "insights-date-input",
                         type        = "text",
                         placeholder = "YYYY-MM-DD  e.g. 2026-06-21",
                         value       = "2026-06-21",
                         style={
-                            "backgroundColor": "#2b2b2b",
-                            "color"          : "#ffffff",
-                            "borderColor"    : "#555",
+                            "backgroundColor": "#ffffff",
+                            "color"          : "#111827",
+                            "borderColor"    : "#e5e7eb",
                             "fontSize"       : "16px"
                         }
                     ),
@@ -68,18 +64,17 @@ layout = dbc.Container([
                     )
                 ], md=4),
                 dbc.Col([
-                    dbc.Label("\u00a0", className="text-white"),
+                    dbc.Label("\u00a0"),
                     dbc.Button(
-                        "🔍 Generate Insights",
+                        "Generate Insights",
                         id        = "generate-insights-btn",
                         color     = "primary",
-                        size      = "lg",
                         className = "d-block w-100",
                         n_clicks  = 0
                     )
                 ], md=3),
                 dbc.Col([
-                    dbc.Label("\u00a0", className="text-white"),
+                    dbc.Label("\u00a0"),
                     dbc.Alert(
                         [
                             html.Strong("Note: "),
@@ -99,14 +94,14 @@ layout = dbc.Container([
     dcc.Loading(
         id    = "ai-summary-loading",
         type  = "circle",
-        color = "#00c851",
+        color = "#047857",
         children = html.Div(id="insights-summary-section"),
     ),
 
     dcc.Loading(
         id    = "ai-insights-loading",
         type  = "circle",
-        color = "#00c851",
+        color = "#047857",
         children = html.Div(id="insights-narrative-section"),
     ),
 
@@ -135,6 +130,7 @@ def load_agent1_data(business_date: str) -> dict:
             WHERE business_date = :business_date
             ORDER BY fully_qualified_name
         """, {"business_date": business_date})
+        runs_df = filter_visible(runs_df, "VALIDATION")  # Agents per Domain switches
 
         if runs_df.empty:
             return {"available": False, "runs": [], "failed_checks": []}
@@ -167,11 +163,12 @@ def load_agent1_data(business_date: str) -> dict:
                     ai_summary, ai_failure_category
                 FROM {CATALOG}.{SCHEMA}.uc1_validation_results_b
                 WHERE validation_run_id = :run_id
+                  AND fully_qualified_name = :fqn
                   AND check_status IN ('CRITICAL', 'WARNING')
                 ORDER BY
                     CASE check_status WHEN 'CRITICAL' THEN 1 ELSE 2 END,
                     check_type
-            """, {"run_id": run_id})
+            """, {"run_id": run_id, "fqn": run_dict["fully_qualified_name"]})
 
             for _, chk in failed_df.iterrows():
                 all_failed.append({
@@ -211,6 +208,7 @@ def load_agent2_data(business_date: str) -> dict:
             WHERE business_date = :business_date
             ORDER BY source_fully_qualified_name
         """, {"business_date": business_date})
+        runs_df = filter_visible(runs_df, "RECONCILIATION")  # Agents per Domain switches
 
         if runs_df.empty:
             return {"available": False, "runs": [], "failed_checks": []}
@@ -304,6 +302,7 @@ def load_agent3_data() -> dict:
             ORDER BY review_timestamp DESC
             LIMIT 10
         """)
+        df = filter_visible(df, "TRANSFORMATION_REVIEW")  # Agents per Domain switches
 
         if df.empty:
             return {"available": False, "reviews": []}
@@ -316,7 +315,7 @@ def load_agent3_data() -> dict:
                 failed_check_names = [
                     c.get("check_name", "")
                     for c in cr
-                    if c.get("check_status") in ("CRITICAL", "WARNING")
+                    if c.get("check_status") in ("CRITICAL", "WARNING", "ERROR")
                 ]
             except Exception:
                 pass
@@ -362,6 +361,7 @@ def load_agent4_data(business_date: str) -> dict:
             WHERE business_date = :business_date
             ORDER BY gold_fully_qualified_name
         """, {"business_date": business_date})
+        runs_df = filter_visible(runs_df, "KPI_ASSURANCE")  # Agents per Domain switches
 
         if runs_df.empty:
             return {"available": False, "runs": [], "failed_kpis": []}
@@ -443,22 +443,29 @@ def build_summary_section(
         )
         return dbc.Badge(f"{emoji} {status}", color=color, className="ms-1")
 
+    def _more(block):
+        # keep the first few rows visible, fold the rest behind "Show more"
+        if block is None:
+            return None
+        from components.layout_kit import show_more
+        return show_more(block.children, n=4, noun="more tables")
+
     def agent_card(agent_label, icon, description, runs_info, available, border_color):
         body = (
             html.Div(runs_info)
             if available
-            else dbc.Alert("No data for this date.", color="secondary", className="mb-0 small")
+            else html.Div("No data for this date.", className="text-muted small")
         )
         return dbc.Card([
             dbc.CardHeader(
-                html.H6(f"{icon} {agent_label}", className="mb-0 text-white"),
-                style={"backgroundColor": border_color}
+                html.H6(agent_label, className="mb-0"),
+                style={"borderLeft": f"4px solid {border_color}"}
             ),
             dbc.CardBody([
                 html.P(description, className="text-muted small mb-2"),
                 body
             ])
-        ], style={"backgroundColor": "#2b2b2b", "border": f"1px solid {border_color}"})
+        ])
 
     a1_runs_info = html.Div([
         html.Div([
@@ -471,6 +478,7 @@ def build_summary_section(
         ], className="mb-1")
         for r in a1["runs"]
     ]) if a1.get("available") else None
+    a1_runs_info = _more(a1_runs_info)
 
     a2_runs_info = html.Div([
         html.Div([
@@ -483,6 +491,7 @@ def build_summary_section(
         ], className="mb-1")
         for r in a2["runs"]
     ]) if a2.get("available") else None
+    a2_runs_info = _more(a2_runs_info)
 
     a3_runs_info = html.Div([
         html.Div([
@@ -504,19 +513,22 @@ def build_summary_section(
         ], className="mb-1")
         for r in a4["runs"]
     ]) if a4.get("available") else None
+    a4_runs_info = _more(a4_runs_info)
 
+    # Agents switched off for the Viewing domain get no card at all.
+    cards = [
+        (a, agent_card(label, icon, desc, info, a.get("available", False), color))
+        for a, label, icon, desc, info, color in [
+            (a1, "Validation Agent", "🔍", "Raw ingestion validation", a1_runs_info, "#375a7f"),
+            (a2, "Reconciliation Agent", "🔄", "Cross-layer reconciliation", a2_runs_info, "#2d6a4f"),
+            (a3, "Transformation Agent", "🧪", "Silver SQL review (latest)", a3_runs_info, "#6b3a7d"),
+            (a4, "KPI Assurance Agent", "📊", "Gold KPI validation", a4_runs_info, "#7d4a1a"),
+        ] if not a.get("hidden")
+    ]
+    width = max(3, 12 // max(1, len(cards)))
     return html.Div([
-        html.H5(f"📊 Data Summary for {business_date}", className="mb-3 text-white"),
-        dbc.Row([
-            dbc.Col(agent_card("Validation Agent", "🔍", "Raw ingestion validation",
-                               a1_runs_info, a1.get("available", False), "#375a7f"), md=3),
-            dbc.Col(agent_card("Reconciliation Agent", "🔄", "Cross-layer reconciliation",
-                               a2_runs_info, a2.get("available", False), "#2d6a4f"), md=3),
-            dbc.Col(agent_card("Transformation Agent", "🧪", "Silver SQL review (latest)",
-                               a3_runs_info, a3.get("available", False), "#6b3a7d"), md=3),
-            dbc.Col(agent_card("KPI Assurance Agent", "📊", "Gold KPI validation",
-                               a4_runs_info, a4.get("available", False), "#7d4a1a"), md=3),
-        ], className="mb-4")
+        html.H5(f"Data summary for {business_date}", className="mb-3"),
+        dbc.Row([dbc.Col(card, md=width) for _, card in cards], className="mb-3 g-3")
     ])
 
 
@@ -527,7 +539,8 @@ def build_insights_prompt(
     a1: dict, a2: dict, a3: dict, a4: dict
 ) -> str:
 
-    a1_text = "NOT RUN for this date.\n"
+    _off = "SWITCHED OFF by an admin for this domain. Do not mention this agent.\n"
+    a1_text = _off if a1.get("hidden") else "NOT RUN for this date.\n"
     if a1.get("available"):
         a1_text = ""
         for run in a1["runs"]:
@@ -551,7 +564,7 @@ def build_insights_prompt(
         else:
             a1_text += "  No failed checks.\n"
 
-    a2_text = "NOT RUN for this date.\n"
+    a2_text = _off if a2.get("hidden") else "NOT RUN for this date.\n"
     if a2.get("available"):
         a2_text = ""
         for run in a2["runs"]:
@@ -584,7 +597,7 @@ def build_insights_prompt(
         else:
             a2_text += "  No failed reconciliation checks.\n"
 
-    a3_text = "NOT AVAILABLE.\n"
+    a3_text = _off if a3.get("hidden") else "NOT AVAILABLE.\n"
     if a3.get("available"):
         a3_text = "Note: Transformation Agent runs code reviews — not date-specific. Latest reviews:\n"
         for rev in a3["reviews"][:4]:
@@ -620,7 +633,7 @@ def build_insights_prompt(
                 pass
             a3_text += "\n"
 
-    a4_text = "NOT RUN for this date.\n"
+    a4_text = _off if a4.get("hidden") else "NOT RUN for this date.\n"
     if a4.get("available"):
         a4_text = ""
         for run in a4["runs"]:
@@ -834,7 +847,8 @@ def extract_content(response_data: dict) -> str:
 
 # ── Section card ───────────────────────────────────────────────────────────
 
-def section_card(icon, title, content, border_color, text_color="#ffffff"):
+def section_card(icon, title, content, border_color, text_color="#111827"):
+    text_color = "#1f2937"  # always dark: the card body is white (older callers passed pale colours)
     if content is None:
         content = "Not available."
     elif isinstance(content, list):
@@ -894,12 +908,11 @@ def section_card(icon, title, content, border_color, text_color="#ffffff"):
 
     return dbc.Card([
         dbc.CardHeader(
-            html.H5(f"{icon} {title}", className="mb-0 text-white"),
-            style={"backgroundColor": border_color}
+            html.H5(title, className="mb-0"),
+            style={"borderLeft": f"4px solid {border_color}"}
         ),
         dbc.CardBody(final_content)
-    ], className="mb-4",
-    style={"backgroundColor": "#2b2b2b", "border": f"1px solid {border_color}"})
+    ], className="mb-3")
 
 
 # ── Phrase extractor ───────────────────────────────────────────────────────
@@ -938,6 +951,7 @@ def _render_executive_summary(
     business_date : str,
     gold_tables   : list = None,
     overall_status: str  = None,
+    affected_layers: list = None,
 ) -> html.Div:
     """
     Renders the executive summary in a structured scannable format.
@@ -951,7 +965,7 @@ def _render_executive_summary(
     if not text or not text.strip():
         return html.P(
             "No executive summary available.",
-            style={"color": "#aaaaaa", "fontSize": "15px"}
+            style={"color": "#6b7280", "fontSize": "15px"}
         )
 
     text_lower = text.lower()
@@ -963,34 +977,34 @@ def _render_executive_summary(
 
     if overall_status == "CRITICAL" or "critical" in text_lower:
         severity        = "CRITICAL"
-        severity_color  = "#ff6b6b"
-        severity_bg     = "#3d0000"
-        severity_border = "#ff6b6b"
+        severity_color  = "#be123c"
+        severity_bg     = "#fef2f2"
+        severity_border = "#be123c"
         severity_emoji  = "🔴"
     elif overall_status == "WARNING" or "warning" in text_lower:
         severity        = "WARNING"
-        severity_color  = "#ffa500"
-        severity_bg     = "#3d2000"
-        severity_border = "#ffa500"
+        severity_color  = "#b45309"
+        severity_bg     = "#fffbeb"
+        severity_border = "#b45309"
         severity_emoji  = "🟡"
     elif overall_status == "PASS":
         severity        = "PASS"
-        severity_color  = "#00c851"
-        severity_bg     = "#002800"
-        severity_border = "#00c851"
+        severity_color  = "#047857"
+        severity_bg     = "#ecfdf5"
+        severity_border = "#047857"
         severity_emoji  = "🟢"
     else:
         severity        = "DETECTED"
-        severity_color  = "#4a9edd"
-        severity_bg     = "#0f2035"
-        severity_border = "#4a9edd"
+        severity_color  = "#2563eb"
+        severity_bg     = "#fafbfc"
+        severity_border = "#2563eb"
         severity_emoji  = "🔵"
 
     # ── Layers affected ────────────────────────────────────────────────────
-    layers_found = []
-    for layer in ["raw", "silver", "gold"]:
-        if layer in text_lower:
-            layers_found.append(layer.upper())
+    # Layers come from what the agents actually found (affected_layers).
+    # Searching the AI wording for "raw"/"silver"/"gold" showed layers that
+    # were only mentioned in passing, so that is no longer used.
+    layers_found = [l.upper() for l in (affected_layers or [])]
 
     seen_layers   = set()
     layers_unique = []
@@ -1095,7 +1109,7 @@ def _render_executive_summary(
             html.Span(
                 f"Business Date: {business_date}",
                 style={
-                    "color"   : "#aaaaaa",
+                    "color"   : "#6b7280",
                     "fontSize": "13px",
                 }
             ),
@@ -1104,11 +1118,11 @@ def _render_executive_summary(
                 f"{'s' if len(layers_unique) != 1 else ''} affected"
                 if layers_unique else "",
                 style={
-                    "color"   : "#666666",
+                    "color"   : "#6b7280",
                     "fontSize": "13px",
                 }
             ),
-        ], style={"marginBottom": "16px"})
+        ], style={"marginBottom": "6px"})
     )
 
     # ── What happened ──────────────────────────────────────────────────────
@@ -1117,7 +1131,7 @@ def _render_executive_summary(
             html.Span(
                 "What happened",
                 style={
-                    "color"        : "#64748b",
+                    "color"        : "#6b7280",
                     "fontSize"     : "11px",
                     "fontWeight"   : "700",
                     "textTransform": "uppercase",
@@ -1129,7 +1143,7 @@ def _render_executive_summary(
             html.P(
                 what_happened,
                 style={
-                    "color"       : "#ffffff",
+                    "color"       : "#111827",
                     "fontSize"    : "15px",
                     "lineHeight"  : "1.5",
                     "marginBottom": "0",
@@ -1145,12 +1159,12 @@ def _render_executive_summary(
             try:
                 val   = float(d["value"])
                 color = (
-                    "#ff6b6b" if abs(val) >= 40
-                    else "#ffa500" if abs(val) >= 20
-                    else "#4a9edd"
+                    "#be123c" if abs(val) >= 40
+                    else "#b45309" if abs(val) >= 20
+                    else "#2563eb"
                 )
             except (ValueError, TypeError):
-                color = "#4a9edd"
+                color = "#2563eb"
                 val   = 0
 
             # Position 0 = largest deviation = always pipeline/volume issue
@@ -1210,7 +1224,7 @@ def _render_executive_summary(
                 html.Span(
                     "Key deviations",
                     style={
-                        "color"        : "#64748b",
+                        "color"        : "#6b7280",
                         "fontSize"     : "11px",
                         "fontWeight"   : "700",
                         "textTransform": "uppercase",
@@ -1226,6 +1240,7 @@ def _render_executive_summary(
     # ── Layers affected ────────────────────────────────────────────────────
     if layers_unique:
         layer_colors = {
+            "RAW"   : "#375a7f",
             "BRONZE": "#375a7f",
             "SILVER": "#2d6a4f",
             "GOLD"  : "#7d4a1a",
@@ -1236,7 +1251,7 @@ def _render_executive_summary(
                 html.Span(
                     layer,
                     style={
-                        "backgroundColor": layer_colors.get(layer, "#333"),
+                        "backgroundColor": layer_colors.get(layer, "#6b7280"),
                         "color"          : "#ffffff",
                         "fontSize"       : "12px",
                         "fontWeight"     : "700",
@@ -1264,7 +1279,7 @@ def _render_executive_summary(
                 html.Span(
                     "Layers affected",
                     style={
-                        "color"        : "#64748b",
+                        "color"        : "#6b7280",
                         "fontSize"     : "11px",
                         "fontWeight"   : "700",
                         "textTransform": "uppercase",
@@ -1284,7 +1299,7 @@ def _render_executive_summary(
                 html.Span(
                     "Tables involved",
                     style={
-                        "color"        : "#64748b",
+                        "color"        : "#6b7280",
                         "fontSize"     : "11px",
                         "fontWeight"   : "700",
                         "textTransform": "uppercase",
@@ -1297,8 +1312,8 @@ def _render_executive_summary(
                     html.Span(
                         t,
                         style={
-                            "backgroundColor": "#0a1520",
-                            "color"          : "#4a9edd",
+                            "backgroundColor": "#fafbfc",
+                            "color"          : "#2563eb",
                             "fontSize"       : "11px",
                             "padding"        : "3px 8px",
                             "borderRadius"   : "4px",
@@ -1306,7 +1321,7 @@ def _render_executive_summary(
                             "marginBottom"   : "4px",
                             "display"        : "inline-block",
                             "fontFamily"     : "monospace",
-                            "border"         : "1px solid #1e3a5f",
+                            "border"         : "1px solid #cfd8ea",
                         }
                     )
                     for t in tables_found[:6]
@@ -1316,11 +1331,13 @@ def _render_executive_summary(
 
     return html.Div(
         elements,
+        className="ds-sum",
         style={
-            "backgroundColor": severity_bg,
-            "border"         : f"1px solid {severity_border}",
-            "borderRadius"   : "8px",
-            "padding"        : "20px 24px",
+            "backgroundColor": "#ffffff",
+            "border"         : "1px solid #e5e7eb",
+            "borderLeft"     : f"4px solid {severity_color}",
+            "borderRadius"   : "12px",
+            "padding"        : "14px 18px",
         }
     )
 
@@ -1332,6 +1349,7 @@ def render_narrative(
     business_date : str,
     gold_tables   : list = None,
     overall_status: str  = None,
+    affected_layers: list = None,
 ) -> html.Div:
     """
     Renders the parsed AI narrative as a structured UI.
@@ -1355,44 +1373,43 @@ def render_narrative(
     recommended_actions     = safe_str(parsed.get("recommended_actions"))
     watch_tomorrow          = safe_str(parsed.get("watch_tomorrow"))
 
+    from components.layout_kit import tabbed
+
     return html.Div([
 
-        dbc.Alert([
-            html.H4(f"🤖 AI Pipeline Narrative — {business_date}", className="mb-1"),
-            html.P(
-                "Generated by databricks-gpt-oss-20b based on "
-                "live data from all four validation agents.",
-                className="mb-0 small"
-            )
-        ], color="dark", className="mb-4"),
+        tabbed([
+            ("Summary", [
+                html.Div([
+                    html.H5(
+                        "Executive Summary",
+                        style={"color": "#111827", "fontWeight": "600", "marginBottom": "12px"}
+                    ),
+                    _render_executive_summary(
+                        executive_summary,
+                        business_date,
+                        gold_tables=gold_tables or [],
+                        overall_status = overall_status,
+                        affected_layers = affected_layers,
+                    ),
+                ], className="mb-2"),
+            ]),
+            ("What went wrong", [
+                section_card("", "What Went Wrong",     what_went_wrong,         "#be123c", "#ffcccc"),
+                section_card("", "Root Cause",          root_cause,              "#b45309", "#ffd9a0"),
+                section_card("", "Cross-Agent Correlation", cross_agent_correlation, "#2d6a4f"),
+            ]),
+            ("Actions", [
+                section_card("", "Recommended Actions", recommended_actions,     "#1a5276", "#a9cce3"),
+                section_card("", "Watch Tomorrow",      watch_tomorrow,          "#542082"),
+            ]),
+        ]),
 
-        html.Div([
-            html.H5(
-                "📋 Executive Summary",
-                style={"color": "#ffffff", "fontSize": "16px",
-                       "fontWeight": "600", "marginBottom": "12px"}
-            ),
-            _render_executive_summary(
-                executive_summary,
-                business_date,
-                gold_tables=gold_tables or [],
-                overall_status = overall_status,
-            ),
-        ], className="mb-4"),
-
-        section_card("❌", "What Went Wrong",     what_went_wrong,         "#5a0000", "#ffcccc"),
-        section_card("🔍", "Root Cause",          root_cause,              "#5a3000", "#ffd9a0"),
-        section_card("🔗", "Cross-Agent Correlation", cross_agent_correlation, "#2d6a4f"),
-        section_card("✅", "Recommended Actions", recommended_actions,     "#1a5276", "#a9cce3"),
-        section_card("👁", "Watch Tomorrow",      watch_tomorrow,          "#4a235a"),
-
-        html.Hr(style={"borderColor": "#444"}),
         html.Small(
             f"Generated for business date {business_date}. "
             "This narrative is AI-generated from deterministic "
             "check results and should be reviewed by the "
             "data engineering team before acting.",
-            className="text-muted"
+            className="text-muted d-block mt-3"
         )
     ])
 
@@ -1435,10 +1452,25 @@ def generate_insights(n_clicks, business_date):
         )
 
     # ── Load agent data ────────────────────────────────────────────────────
-    a1 = load_agent1_data(business_date)
-    a2 = load_agent2_data(business_date)
-    a3 = load_agent3_data()
-    a4 = load_agent4_data(business_date)
+    # Agents switched off for the Viewing domain are left out completely
+    # (not loaded, no card, not in the AI prompt).
+    try:
+        from utils import agent_domain_state as _ads
+        _state = _ads.load_state()
+        _scope = _ads.current_scope(_state)
+        _hidden = {a for a in _ads.AGENT_KEYS if not _ads.agent_visible(a, _scope, _state)}
+    except Exception:
+        _hidden = set()
+
+    def _load(agent_key, loader, *args):
+        if agent_key in _hidden:
+            return {"available": False, "hidden": True, "runs": [], "reviews": []}
+        return loader(*args)
+
+    a1 = _load("VALIDATION", load_agent1_data, business_date)
+    a2 = _load("RECONCILIATION", load_agent2_data, business_date)
+    a3 = _load("TRANSFORMATION_REVIEW", load_agent3_data)
+    a4 = _load("KPI_ASSURANCE", load_agent4_data, business_date)
 
     any_data = (
         a1.get("available") or
@@ -1502,6 +1534,30 @@ def generate_insights(n_clicks, business_date):
         for run in a4.get("runs", [])
         if run.get("gold_fully_qualified_name")
     ]
+
+    # ── Layers that actually have a problem on this date ───────────────────
+    def _bad(r, *keys):
+        return any((r.get(k) or 0) > 0 for k in keys)
+
+    affected_layers = []
+    if a1.get("available") and any(_bad(r, "total_checks_critical", "total_checks_warned") for r in a1.get("runs", [])):
+        affected_layers.append("RAW")
+    if a2.get("available") and any(_bad(r, "total_checks_critical", "total_checks_warned") for r in a2.get("runs", [])):
+        for l in ("RAW", "SILVER", "GOLD"):
+            if l not in affected_layers:
+                affected_layers.append(l)
+    # Silver reviews are "latest", so count only those for the chosen date
+    if a3.get("available") and any(
+        str(r.get("business_date", ""))[:10] == str(business_date)[:10]
+        and r.get("overall_status") in ("CRITICAL", "WARNING", "ERROR")
+        for r in a3.get("reviews", [])
+    ):
+        if "SILVER" not in affected_layers:
+            affected_layers.append("SILVER")
+    if a4.get("available") and any(_bad(r, "total_kpis_critical", "total_kpis_warned") for r in a4.get("runs", [])):
+        if "GOLD" not in affected_layers:
+            affected_layers.append("GOLD")
+    affected_layers = [l for l in ("RAW", "SILVER", "GOLD") if l in affected_layers]
 
     # ── Build summary section ──────────────────────────────────────────────
     summary = build_summary_section(business_date, a1, a2, a3, a4)
@@ -1684,6 +1740,7 @@ def generate_insights(n_clicks, business_date):
             business_date,
             gold_tables    = gold_table_fqns,
             overall_status = overall_status,
+            affected_layers = affected_layers,
         )
         return "", summary, narrative
 

@@ -1,0 +1,79 @@
+{
+  "name": "agent3-sql-review",
+  "description": "Data Sentinel Agent 3: SQL review of registered transformations, then Teams alerts. On demand (no schedule). Managed from jobs/agent3_sql_review_job.json.",
+  "max_concurrent_runs": 3,
+  "email_notifications": {
+    "on_failure": [
+      "{{NOTIFY_EMAIL}}"
+    ],
+    "no_alert_for_skipped_runs": true
+  },
+  "tasks": [
+    {
+      "task_key": "run_sql_review_agent",
+      "notebook_task": {
+        "notebook_path": "{{NOTEBOOK_ROOT}}/agent3/pipeline/01_sql_review_agent",
+        "source": "WORKSPACE",
+        "base_parameters": {
+          "catalog": "{{job.parameters.catalog}}",
+          "schema": "{{job.parameters.schema}}",
+          "transformation_id": "{{job.parameters.transformation_id}}",
+          "business_date": "{{job.parameters.business_date}}"
+        }
+      },
+      "environment_key": "serverless",
+      "timeout_seconds": 2400,
+      "max_retries": 1,
+      "min_retry_interval_millis": 120000,
+      "retry_on_timeout": false
+    },
+    {
+      "task_key": "run_alert_dispatcher",
+      "depends_on": [
+        {
+          "task_key": "run_sql_review_agent"
+        }
+      ],
+      "run_if": "ALL_DONE",
+      "notebook_task": {
+        "notebook_path": "{{NOTEBOOK_ROOT}}/agent3/pipeline/02_alert_dispatcher",
+        "source": "WORKSPACE",
+        "base_parameters": {
+          "catalog": "{{job.parameters.catalog}}",
+          "schema": "{{job.parameters.schema}}"
+        }
+      },
+      "environment_key": "serverless",
+      "timeout_seconds": 900,
+      "max_retries": 2,
+      "min_retry_interval_millis": 60000,
+      "retry_on_timeout": false
+    }
+  ],
+  "environments": [
+    {
+      "environment_key": "serverless",
+      "spec": {
+        "client": "1"
+      }
+    }
+  ],
+  "parameters": [
+    {
+      "name": "catalog",
+      "default": "learning_dev"
+    },
+    {
+      "name": "schema",
+      "default": "s819534"
+    },
+    {
+      "name": "transformation_id",
+      "default": ""
+    },
+    {
+      "name": "business_date",
+      "default": ""
+    }
+  ]
+}

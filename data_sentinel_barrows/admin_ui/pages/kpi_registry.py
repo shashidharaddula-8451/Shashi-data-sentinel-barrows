@@ -110,7 +110,7 @@ layout = dbc.Container([
     html.Div(id="kpi-registry-alert"),
 
     # ── Registered KPIs Grid ──────────────────────────────────────────────
-    dcc.Loading(id="kpi-reg-loading", type="circle", color="#00c851", children=[
+    dcc.Loading(id="kpi-reg-loading", type="circle", color="#047857", children=[
     dbc.Card([
         dbc.CardHeader(
             dbc.Row([
@@ -149,8 +149,8 @@ layout = dbc.Container([
                          "cellStyle": {"function": """
                              function(params) {
                                  var v = (params.value || '').toUpperCase();
-                                 if (v === 'YES') return {color: '#00c851', fontWeight: 'bold'};
-                                 if (v === 'NO')  return {color: '#ffa500', fontWeight: 'bold'};
+                                 if (v === 'YES') return {color: '#047857', fontWeight: 'bold'};
+                                 if (v === 'NO')  return {color: '#b45309', fontWeight: 'bold'};
                                  return null;
                              }
                          """}},
@@ -160,8 +160,8 @@ layout = dbc.Container([
                          "cellStyle": {"function": """
                              function(params) {
                                  var v = (params.value || '').toUpperCase();
-                                 if (v === 'VALID')             return {color: '#00c851'};
-                                 if (v === 'INSUFFICIENT_DATA') return {color: '#ffa500'};
+                                 if (v === 'VALID')             return {color: '#047857'};
+                                 if (v === 'INSUFFICIENT_DATA') return {color: '#b45309'};
                                  return null;
                              }
                          """}},
@@ -236,8 +236,8 @@ layout = dbc.Container([
                         placeholder="Select Gold table...",
                         clearable=False,
                         style={
-                            "backgroundColor": "#2b2b2b",
-                            "color"          : "#ffffff"
+                            "backgroundColor": "#ffffff",
+                            "color"          : "#111827"
                         }
                     )
                 ], md=6),
@@ -252,9 +252,9 @@ layout = dbc.Container([
                         placeholder="e.g. business_date",
                         value="business_date",
                         style={
-                            "backgroundColor": "#2b2b2b",
-                            "color"          : "#ffffff",
-                            "borderColor"    : "#555"
+                            "backgroundColor": "#ffffff",
+                            "color"          : "#111827",
+                            "borderColor"    : "#e5e7eb"
                         }
                     )
                 ], md=6),
@@ -268,9 +268,9 @@ layout = dbc.Container([
                         type="text",
                         placeholder="e.g. return_rate",
                         style={
-                            "backgroundColor": "#2b2b2b",
-                            "color"          : "#ffffff",
-                            "borderColor"    : "#555"
+                            "backgroundColor": "#ffffff",
+                            "color"          : "#111827",
+                            "borderColor"    : "#e5e7eb"
                         }
                     )
                 ], md=6),
@@ -281,9 +281,9 @@ layout = dbc.Container([
                         type="text",
                         placeholder="e.g. return_rate",
                         style={
-                            "backgroundColor": "#2b2b2b",
-                            "color"          : "#ffffff",
-                            "borderColor"    : "#555"
+                            "backgroundColor": "#ffffff",
+                            "color"          : "#111827",
+                            "borderColor"    : "#e5e7eb"
                         }
                     )
                 ], md=6),
@@ -297,9 +297,9 @@ layout = dbc.Container([
                         placeholder="Describe what this KPI measures...",
                         rows=2,
                         style={
-                            "backgroundColor": "#2b2b2b",
-                            "color"          : "#ffffff",
-                            "borderColor"    : "#555"
+                            "backgroundColor": "#ffffff",
+                            "color"          : "#111827",
+                            "borderColor"    : "#e5e7eb"
                         }
                     )
                 ], md=12),
@@ -319,9 +319,9 @@ layout = dbc.Container([
                             "e.g. return_count / total_transactions"
                         ),
                         style={
-                            "backgroundColor": "#2b2b2b",
-                            "color"          : "#ffffff",
-                            "borderColor"    : "#555"
+                            "backgroundColor": "#ffffff",
+                            "color"          : "#111827",
+                            "borderColor"    : "#e5e7eb"
                         }
                     ),
                     dbc.FormText(
@@ -342,9 +342,9 @@ layout = dbc.Container([
                             '["return_count", "total_transactions"]'
                         ),
                         style={
-                            "backgroundColor": "#2b2b2b",
-                            "color"          : "#ffffff",
-                            "borderColor"    : "#555"
+                            "backgroundColor": "#ffffff",
+                            "color"          : "#111827",
+                            "borderColor"    : "#e5e7eb"
                         }
                     )
                 ], md=4),
@@ -361,9 +361,9 @@ layout = dbc.Container([
                         type="number",
                         placeholder="e.g. 0.0",
                         style={
-                            "backgroundColor": "#2b2b2b",
-                            "color"          : "#ffffff",
-                            "borderColor"    : "#555"
+                            "backgroundColor": "#ffffff",
+                            "color"          : "#111827",
+                            "borderColor"    : "#e5e7eb"
                         }
                     )
                 ], md=3),
@@ -377,9 +377,9 @@ layout = dbc.Container([
                         type="number",
                         placeholder="e.g. 1.0",
                         style={
-                            "backgroundColor": "#2b2b2b",
-                            "color"          : "#ffffff",
-                            "borderColor"    : "#555"
+                            "backgroundColor": "#ffffff",
+                            "color"          : "#111827",
+                            "borderColor"    : "#e5e7eb"
                         }
                     )
                 ], md=3),
@@ -395,9 +395,9 @@ layout = dbc.Container([
                         min=0,
                         max=100,
                         style={
-                            "backgroundColor": "#2b2b2b",
-                            "color"          : "#ffffff",
-                            "borderColor"    : "#555"
+                            "backgroundColor": "#ffffff",
+                            "color"          : "#111827",
+                            "borderColor"    : "#e5e7eb"
                         }
                     ),
                     dbc.FormText(
@@ -417,9 +417,9 @@ layout = dbc.Container([
                         min=0,
                         max=100,
                         style={
-                            "backgroundColor": "#2b2b2b",
-                            "color"          : "#ffffff",
-                            "borderColor"    : "#555"
+                            "backgroundColor": "#ffffff",
+                            "color"          : "#111827",
+                            "borderColor"    : "#e5e7eb"
                         }
                     ),
                     dbc.FormText(
@@ -442,9 +442,9 @@ layout = dbc.Container([
                         value=30,
                         min=7,
                         style={
-                            "backgroundColor": "#2b2b2b",
-                            "color"          : "#ffffff",
-                            "borderColor"    : "#555"
+                            "backgroundColor": "#ffffff",
+                            "color"          : "#111827",
+                            "borderColor"    : "#e5e7eb"
                         }
                     )
                 ], md=3),
@@ -455,9 +455,9 @@ layout = dbc.Container([
                         type="text",
                         placeholder="Your name or email...",
                         style={
-                            "backgroundColor": "#2b2b2b",
-                            "color"          : "#ffffff",
-                            "borderColor"    : "#555"
+                            "backgroundColor": "#ffffff",
+                            "color"          : "#111827",
+                            "borderColor"    : "#e5e7eb"
                         }
                     )
                 ], md=3),
@@ -473,7 +473,7 @@ layout = dbc.Container([
                         inputStyle={"marginRight": "8px"},
                         labelStyle={
                             "display"     : "block",
-                            "color"       : "#ffffff",
+                            "color"       : "#111827",
                             "marginBottom": "4px"
                         }
                     )

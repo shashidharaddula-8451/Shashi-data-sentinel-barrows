@@ -7,7 +7,10 @@ import dash_ag_grid as dag
 import dash_bootstrap_components as dbc
 import json
 import logging
-from db.connection import execute_query
+from utils.agent_domain_state import query_for
+
+# Hides KPI Assurance rows for domains where an admin switched KPI Assurance off.
+execute_query = query_for("KPI_ASSURANCE")
 from config.settings import TARGET_CATALOG, TARGET_SCHEMA
 from db.queries import (
     get_all_kpis,
@@ -15,6 +18,7 @@ from db.queries import (
     get_kpi_validation_results_for_run,
     get_agent4_dashboard_summary
 )
+from components.layout_kit import stat_strip, empty_state, toolbar
 from components.alerts import (
     error_alert,
     info_alert,
@@ -58,14 +62,14 @@ layout = dbc.Container([
     dcc.Loading(
         id    = "kpiv-summary-loading",
         type  = "circle",
-        color = "#00c851",
-        children = dbc.Row(id="agent4-summary-cards", className="mb-4"),
+        color = "#047857",
+        children = html.Div(id="agent4-summary-cards"),
     ),
 
     dcc.Loading(
         id    = "kpiv-tabs-loading",
         type  = "circle",
-        color = "#00c851",
+        color = "#047857",
         children =
             dbc.Tabs([
 
@@ -76,35 +80,24 @@ layout = dbc.Container([
                 dbc.Card([
                     dbc.CardBody([
 
-                        dbc.Row([
-                            dbc.Col([
-                                dbc.Label("Filter by Status", className="text-white"),
+                        toolbar([
+                            html.Div([
+                                dbc.Label("Filter by status"),
                                 dcc.Dropdown(
                                     id="kpi-status-filter",
                                     options=[
-                                        {"label": "All",        "value": "ALL"},
-                                        {"label": "🔴 Critical","value": "CRITICAL"},
-                                        {"label": "🟡 Warning", "value": "WARNING"},
-                                        {"label": "🟢 Pass",    "value": "PASS"}
+                                        {"label": "All",      "value": "ALL"},
+                                        {"label": "Critical", "value": "CRITICAL"},
+                                        {"label": "Warning",  "value": "WARNING"},
+                                        {"label": "Pass",     "value": "PASS"}
                                     ],
                                     value="ALL",
                                     clearable=False,
-                                    style={
-                                        "backgroundColor": "#2b2b2b",
-                                        "color"          : "#ffffff"
-                                    }
+                                    style={"backgroundColor": "#ffffff", "color": "#111827"}
                                 )
-                            ], md=3),
-                            dbc.Col([
-                                dbc.Label("\u00a0", className="text-white"),
-                                dbc.Button(
-                                    "Refresh",
-                                    id="refresh-kpi-runs-btn",
-                                    color="secondary",
-                                    className="d-block w-100"
-                                )
-                            ], md=2)
-                        ], className="mb-3"),
+                            ]),
+                            dbc.Button("Refresh", id="refresh-kpi-runs-btn", color="secondary"),
+                        ]),
 
                         dag.AgGrid(
                             **ag_grid_props(
@@ -144,7 +137,7 @@ layout = dbc.Container([
         ),
 
         dbc.Tab(
-            label="🤖 AI Analysis",
+            label="AI Analysis",
             tab_id="tab-ai",
             children=[
                 dbc.Card([
@@ -168,7 +161,7 @@ layout = dbc.Container([
         ),
 
         dbc.Tab(
-            label="🔗 Lineage",
+            label="Lineage",
             tab_id="tab-lineage",
             children=[
                 dbc.Card([
@@ -198,7 +191,7 @@ def load_summary(_):
     try:
         df = execute_query(get_agent4_dashboard_summary())
         if df.empty:
-            return dbc.Alert("No KPI validation runs yet.", color="info")
+            return empty_state("No KPI validation runs yet", "Run the KPI Assurance Agent notebook and results will appear here.")
 
         row      = df.iloc[0]
         tables   = int(row.get("kpis_tables_monitored") or 0)
@@ -208,35 +201,14 @@ def load_summary(_):
         passing  = int(row.get("pass_runs") or 0)
         latest   = str(row.get("latest_date", "N/A"))
 
-        def card(title, value, color_style=None):
-            return dbc.Col(dbc.Card([
-                dbc.CardBody([
-                    html.H3(
-                        str(value),
-                        className="text-center fw-bold mb-0",
-                        style=color_style or {"color": "#ffffff"}
-                    ),
-                    html.P(
-                        title,
-                        className="text-center small mb-0",
-                        style={"color": "#aaaaaa"}
-                    )
-                ])
-            ], style={
-                "backgroundColor": "#2b2b2b",
-                "border"         : "1px solid #444"
-            }), md=2)
-
-        return dbc.Row([
-            card("Gold Tables",   tables),
-            card("Dates Checked", dates),
-            card("KPI Checks",    checks),
-            card("Critical Runs", critical,
-                 {"color": "#ff6b6b"} if critical > 0 else None),
-            card("Pass Runs",     passing,
-                 {"color": "#00c851"} if passing > 0 else None),
-            card("Latest Date",   latest),
-        ])
+        return stat_strip([
+            ("Gold tables",   tables, "info"),
+            ("Dates checked", dates),
+            ("KPI checks",    checks),
+            ("Critical runs", critical, "bad" if critical > 0 else None),
+            ("Pass runs",     passing, "ok" if passing > 0 else None),
+            ("Latest date",   latest),
+        ], health=(passing, passing + critical))
 
     except Exception as e:
         logger.error(f"Failed to load Agent 4 summary: {str(e)}")
@@ -854,27 +826,27 @@ def _load_lineage_data(
 
 _NODE_COLORS = {
     "CRITICAL": {
-        "bg"    : "#3d0000",
-        "border": "#ff6b6b",
-        "text"  : "#ff6b6b",
+        "bg"    : "#fef2f2",
+        "border": "#be123c",
+        "text"  : "#be123c",
         "badge" : "#ff4444",
     },
     "WARNING": {
-        "bg"    : "#3d2000",
-        "border": "#ffa500",
-        "text"  : "#ffa500",
-        "badge" : "#ffa500",
+        "bg"    : "#fffbeb",
+        "border": "#b45309",
+        "text"  : "#b45309",
+        "badge" : "#b45309",
     },
     "PASS": {
-        "bg"    : "#002800",
-        "border": "#00c851",
-        "text"  : "#00c851",
-        "badge" : "#00c851",
+        "bg"    : "#ecfdf5",
+        "border": "#047857",
+        "text"  : "#047857",
+        "badge" : "#047857",
     },
     "UNKNOWN": {
-        "bg"    : "#1a1a1a",
-        "border": "#555555",
-        "text"  : "#aaaaaa",
+        "bg"    : "#fafbfc",
+        "border": "#e5e7eb",
+        "text"  : "#6b7280",
         "badge" : "#666666",
     },
 }
@@ -1032,8 +1004,8 @@ def _build_lineage_figure(
 
     fig.update_layout(
         height        = 620,
-        paper_bgcolor = "#1a1a1a",
-        plot_bgcolor  = "#1a1a1a",
+        paper_bgcolor = "#fafbfc",
+        plot_bgcolor  = "#fafbfc",
         margin        = dict(l=10, r=10, t=10, b=10),
         showlegend    = False,
         xaxis = dict(
@@ -1048,10 +1020,10 @@ def _build_lineage_figure(
         ),
         hovermode = "closest",
             hoverlabel = dict(
-            bgcolor   = "#2b2b2b",
-            bordercolor = "#555555",
+            bgcolor   = "#ffffff",
+            bordercolor = "#e5e7eb",
             font_size = 13,
-            font_color = "#ffffff",
+            font_color = "#111827",
         ),
         # Plotly respects this for cursor
         dragmode = False,
@@ -1130,7 +1102,7 @@ def _build_lineage_figure(
             type      = "rect",
             x0=X_LEFT, y0=y0,
             x1=X_RIGHT, y1=y1,
-            fillcolor = "#252525",
+            fillcolor = "#fafbfc",
             line      = dict(color="#3a3a3a", width=1),
             layer     = "above",
         ))
@@ -1179,7 +1151,7 @@ def _build_lineage_figure(
             text      = f"<b>{main_label}</b>",
             showarrow = False,
             font      = dict(
-                color  = "#ffffff",
+                color  = "#111827",
                 size   = 13,
                 family = "sans-serif",
             ),
@@ -1222,7 +1194,7 @@ def _build_lineage_figure(
             text      = "↓  Click a card below to navigate to that agent's page",
             showarrow = False,
             font      = dict(
-                color  = "#555555",
+                color  = "#6b7280",
                 size   = 11,
                 family = "monospace",
             ),
@@ -1315,29 +1287,29 @@ def _build_lineage_diagram_area(
     status_strip = html.Div([
         html.Span(
             "Pipeline health: ",
-            style={"color": "#aaaaaa", "fontSize": "12px",
+            style={"color": "#6b7280", "fontSize": "12px",
                    "marginRight": "8px"}
         ),
         _status_pill("Raw",    raw_status),
-        html.Span("→", style={"color": "#555", "marginRight": "8px",
+        html.Span("→", style={"color": "#6b7280", "marginRight": "8px",
                                "fontSize": "12px"}),
         _status_pill("Silver", silver_status),
-        html.Span("→", style={"color": "#555", "marginRight": "8px",
+        html.Span("→", style={"color": "#6b7280", "marginRight": "8px",
                                "fontSize": "12px"}),
         _status_pill("Gold",   gold_status),
     ], style={"marginBottom": "16px"})
 
     legend = html.Div([
         html.Span("Legend: ",
-                  style={"color": "#aaaaaa", "fontSize": "12px"}),
+                  style={"color": "#6b7280", "fontSize": "12px"}),
         html.Span("🔴 Critical  ",
-                  style={"color": "#ff6b6b", "fontSize": "12px"}),
+                  style={"color": "#be123c", "fontSize": "12px"}),
         html.Span("🟡 Warning  ",
-                  style={"color": "#ffa500", "fontSize": "12px"}),
+                  style={"color": "#b45309", "fontSize": "12px"}),
         html.Span("🟢 Pass  ",
-                  style={"color": "#00c851", "fontSize": "12px"}),
+                  style={"color": "#047857", "fontSize": "12px"}),
         html.Span("⚪ No data",
-                  style={"color": "#aaaaaa", "fontSize": "12px"}),
+                  style={"color": "#6b7280", "fontSize": "12px"}),
     ], style={"marginBottom": "8px"})
 
     fig = _build_lineage_figure(lineage, gold_fqn, business_date)
@@ -1363,16 +1335,16 @@ def _build_lineage_diagram_area(
             "The diagram above shows data flow. "
             "Use the cards below to navigate to each agent's results.",
             style={
-                "color"    : "#555555",
+                "color"    : "#6b7280",
                 "fontSize" : "12px",
                 "textAlign": "center",
                 "marginTop": "8px",
             }
         ),
-        html.Hr(style={"borderColor": "#333", "margin": "20px 0"}),
+        html.Hr(style={"borderColor": "#eceef2", "margin": "20px 0"}),
         html.H6(
             "Layer-by-Layer Detail",
-            style={"color": "#ffffff", "fontSize": "14px",
+            style={"color": "#111827", "fontSize": "14px",
                    "fontWeight": "600", "marginBottom": "12px"}
         ),
         *summary_rows,
@@ -1423,7 +1395,7 @@ def render_lineage_tab(active_tab, selected_rows, active_cell, data):
     try:
         df_kpi = execute_query("""
             SELECT kpi_name
-            FROM learning_dev.s819534.uc4_kpi_validation_results_b
+            FROM learning_dev.s115118.uc4_kpi_validation_results_b
             WHERE validation_run_id = :validation_run_id
             ORDER BY
                 CASE check_status
@@ -1446,7 +1418,7 @@ def render_lineage_tab(active_tab, selected_rows, active_cell, data):
     try:
         df_kpis = execute_query("""
             SELECT DISTINCT kpi_name, check_status
-            FROM learning_dev.s819534.uc4_kpi_validation_results_b
+            FROM learning_dev.s115118.uc4_kpi_validation_results_b
             WHERE validation_run_id = :validation_run_id
             ORDER BY
                 CASE check_status
@@ -1470,15 +1442,15 @@ def render_lineage_tab(active_tab, selected_rows, active_cell, data):
 
     # ── Legend ─────────────────────────────────────────────────────────────
     legend = html.Div([
-        html.Span("Legend: ", style={"color": "#aaaaaa", "fontSize": "12px"}),
+        html.Span("Legend: ", style={"color": "#6b7280", "fontSize": "12px"}),
         html.Span("🔴 Critical  ",
-                  style={"color": "#ff6b6b", "fontSize": "12px"}),
+                  style={"color": "#be123c", "fontSize": "12px"}),
         html.Span("🟡 Warning  ",
-                  style={"color": "#ffa500", "fontSize": "12px"}),
+                  style={"color": "#b45309", "fontSize": "12px"}),
         html.Span("🟢 Pass  ",
-                  style={"color": "#00c851", "fontSize": "12px"}),
+                  style={"color": "#047857", "fontSize": "12px"}),
         html.Span("⚪ No data",
-                  style={"color": "#aaaaaa", "fontSize": "12px"}),
+                  style={"color": "#6b7280", "fontSize": "12px"}),
     ], style={"marginBottom": "8px"})
 
     # ── Status summary strip ───────────────────────────────────────────────
@@ -1509,18 +1481,18 @@ def render_lineage_tab(active_tab, selected_rows, active_cell, data):
     status_strip = html.Div([
         html.Span(
             "Pipeline health: ",
-            style={"color": "#aaaaaa", "fontSize": "12px",
+            style={"color": "#6b7280", "fontSize": "12px",
                    "marginRight": "8px"}
         ),
         _status_pill("Raw",    raw_status),
         html.Span(
             "→",
-            style={"color": "#555", "marginRight": "8px", "fontSize": "12px"}
+            style={"color": "#6b7280", "marginRight": "8px", "fontSize": "12px"}
         ),
         _status_pill("Silver", silver_status),
         html.Span(
             "→",
-            style={"color": "#555", "marginRight": "8px", "fontSize": "12px"}
+            style={"color": "#6b7280", "marginRight": "8px", "fontSize": "12px"}
         ),
         _status_pill("Gold",   gold_status),
     ], style={"marginBottom": "16px"})
@@ -1532,7 +1504,7 @@ def render_lineage_tab(active_tab, selected_rows, active_cell, data):
         kpi_selector = html.Div([
             html.Label(
                 "Select KPI to trace:",
-                style={"color": "#aaaaaa", "fontSize": "13px",
+                style={"color": "#6b7280", "fontSize": "13px",
                        "marginBottom": "4px", "display": "block"}
             ),
             _dcc.Dropdown(
@@ -1541,8 +1513,8 @@ def render_lineage_tab(active_tab, selected_rows, active_cell, data):
                 value   = anchor_kpi,
                 clearable   = False,
                 style={
-                    "backgroundColor": "#2b2b2b",
-                    "color"          : "#ffffff",
+                    "backgroundColor": "#ffffff",
+                    "color"          : "#111827",
                     "fontSize"       : "13px",
                     "marginBottom"   : "16px",
                     "maxWidth"       : "400px",
@@ -1553,7 +1525,7 @@ def render_lineage_tab(active_tab, selected_rows, active_cell, data):
     # ── Navigation hint ────────────────────────────────────────────────────
     nav_hint = html.P(
         "Click any node to navigate to that agent's results page.",
-        style={"color": "#555555", "fontSize": "12px",
+        style={"color": "#6b7280", "fontSize": "12px",
                "textAlign": "center", "marginTop": "8px"}
     )
 
@@ -1565,7 +1537,7 @@ def render_lineage_tab(active_tab, selected_rows, active_cell, data):
         html.Div([
             html.H6(
                 f"Data Lineage — {gold_table} on {business_date}",
-                style={"color": "#ffffff", "fontSize": "15px",
+                style={"color": "#111827", "fontSize": "15px",
                     "fontWeight": "600", "marginBottom": "4px"}
             ),
             html.P(
@@ -1573,7 +1545,7 @@ def render_lineage_tab(active_tab, selected_rows, active_cell, data):
                 "Silver transformation and Raw ingestion to the "
                 "source system. Click any node to navigate to that "
                 "agent's results page.",
-                style={"color": "#888888", "fontSize": "13px",
+                style={"color": "#6b7280", "fontSize": "13px",
                     "marginBottom": "16px"}
             ),
         ]),
@@ -1680,7 +1652,7 @@ def _build_lineage_summary(
                     dbc.Col(
                         html.Small(
                             name,
-                            style={"color": "#888888"}
+                            style={"color": "#6b7280"}
                         ),
                         width=5
                     ),
@@ -1713,7 +1685,7 @@ def _build_lineage_summary(
                 html.Span(
                     f"{emoji}  {table_name}",
                     style={
-                        "color"     : "#ffffff",
+                        "color"     : "#111827",
                         "fontSize"  : "14px",
                         "fontWeight": "600",
                     }
@@ -1725,13 +1697,13 @@ def _build_lineage_summary(
                     "Open →",
                     style={
                         "fontSize"       : "13px",
-                        "color"          : "#4a9edd",
+                        "color"          : "#2563eb",
                         "fontWeight"     : "600",
                         "textAlign"      : "center",
                         "padding"        : "6px 12px",
                         "borderRadius"   : "6px",
-                        "backgroundColor": "#1a1a1a",
-                        "border"         : "1px solid #3a3a3a",
+                        "backgroundColor": "#fafbfc",
+                        "border"         : "1px solid #e5e7eb",
                         "whiteSpace"     : "nowrap",
                     }
                 ),
@@ -1739,7 +1711,7 @@ def _build_lineage_summary(
                     nav_label,
                     style={
                         "fontSize" : "11px",
-                        "color"    : "#aaaaaa",
+                        "color"    : "#6b7280",
                         "textAlign": "center",
                         "marginTop": "2px",
                     }

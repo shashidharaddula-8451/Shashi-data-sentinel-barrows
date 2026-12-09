@@ -95,8 +95,8 @@ layout = dbc.Container([
                         placeholder="Select source table...",
                         clearable=True,
                         style={
-                            "backgroundColor": "#2b2b2b",
-                            "color"          : "#ffffff"
+                            "backgroundColor": "#ffffff",
+                            "color"          : "#111827"
                         }
                     )
                 ], md=6),
@@ -151,9 +151,9 @@ layout = dbc.Container([
                             type="number",
                             min=0,
                             style={
-                                "backgroundColor": "#2b2b2b",
-                                "color"          : "#ffffff",
-                                "borderColor"    : "#555"
+                                "backgroundColor": "#ffffff",
+                                "color"          : "#111827",
+                                "borderColor"    : "#e5e7eb"
                             }
                         )
                     ], md=3),
@@ -164,9 +164,9 @@ layout = dbc.Container([
                             type="number",
                             min=0,
                             style={
-                                "backgroundColor": "#2b2b2b",
-                                "color"          : "#ffffff",
-                                "borderColor"    : "#555"
+                                "backgroundColor": "#ffffff",
+                                "color"          : "#111827",
+                                "borderColor"    : "#e5e7eb"
                             }
                         )
                     ], md=3),
@@ -177,8 +177,8 @@ layout = dbc.Container([
                             options=UNIT_OPTIONS,
                             clearable=False,
                             style={
-                                "backgroundColor": "#2b2b2b",
-                                "color"          : "#ffffff"
+                                "backgroundColor": "#ffffff",
+                                "color"          : "#111827"
                             }
                         )
                     ], md=3),
@@ -189,9 +189,9 @@ layout = dbc.Container([
                             type="text",
                             placeholder="Your name...",
                             style={
-                                "backgroundColor": "#2b2b2b",
-                                "color"          : "#ffffff",
-                                "borderColor"    : "#555"
+                                "backgroundColor": "#ffffff",
+                                "color"          : "#111827",
+                                "borderColor"    : "#e5e7eb"
                             }
                         )
                     ], md=3),
@@ -203,9 +203,9 @@ layout = dbc.Container([
                             id="policy-description-input",
                             rows=2,
                             style={
-                                "backgroundColor": "#2b2b2b",
-                                "color"          : "#ffffff",
-                                "borderColor"    : "#555"
+                                "backgroundColor": "#ffffff",
+                                "color"          : "#111827",
+                                "borderColor"    : "#e5e7eb"
                             }
                         )
                     ], md=12)
@@ -249,8 +249,8 @@ layout = dbc.Container([
                             placeholder="Select source table...",
                             clearable=False,
                             style={
-                                "backgroundColor": "#2b2b2b",
-                                "color"          : "#ffffff"
+                                "backgroundColor": "#ffffff",
+                                "color"          : "#111827"
                             }
                         )
                     ], md=4),
@@ -264,8 +264,8 @@ layout = dbc.Container([
                             ],
                             clearable=False,
                             style={
-                                "backgroundColor": "#2b2b2b",
-                                "color"          : "#ffffff"
+                                "backgroundColor": "#ffffff",
+                                "color"          : "#111827"
                             }
                         )
                     ], md=2),
@@ -279,8 +279,8 @@ layout = dbc.Container([
                             ],
                             clearable=False,
                             style={
-                                "backgroundColor": "#2b2b2b",
-                                "color"          : "#ffffff"
+                                "backgroundColor": "#ffffff",
+                                "color"          : "#111827"
                             }
                         )
                     ], md=2),
@@ -295,8 +295,8 @@ layout = dbc.Container([
                             ],
                             clearable=False,
                             style={
-                                "backgroundColor": "#2b2b2b",
-                                "color"          : "#ffffff"
+                                "backgroundColor": "#ffffff",
+                                "color"          : "#111827"
                             }
                         )
                     ], md=4),
@@ -310,8 +310,8 @@ layout = dbc.Container([
                             placeholder="Select or type metric...",
                             clearable=True,
                             style={
-                                "backgroundColor": "#2b2b2b",
-                                "color"          : "#ffffff"
+                                "backgroundColor": "#ffffff",
+                                "color"          : "#111827"
                             }
                         )
                     ], md=4),
@@ -322,9 +322,9 @@ layout = dbc.Container([
                             type="text",
                             placeholder="e.g. net_amount",
                             style={
-                                "backgroundColor": "#2b2b2b",
-                                "color"          : "#ffffff",
-                                "borderColor"    : "#555"
+                                "backgroundColor": "#ffffff",
+                                "color"          : "#111827",
+                                "borderColor"    : "#e5e7eb"
                             }
                         )
                     ], md=4),
@@ -335,9 +335,9 @@ layout = dbc.Container([
                             type="text",
                             placeholder="e.g. total_net_amount",
                             style={
-                                "backgroundColor": "#2b2b2b",
-                                "color"          : "#ffffff",
-                                "borderColor"    : "#555"
+                                "backgroundColor": "#ffffff",
+                                "color"          : "#111827",
+                                "borderColor"    : "#e5e7eb"
                             }
                         )
                     ], md=4),
@@ -360,9 +360,9 @@ layout = dbc.Container([
                             type="number",
                             min=0,
                             style={
-                                "backgroundColor": "#2b2b2b",
-                                "color"          : "#ffffff",
-                                "borderColor"    : "#555"
+                                "backgroundColor": "#ffffff",
+                                "color"          : "#111827",
+                                "borderColor"    : "#e5e7eb"
                             }
                         ),
                         dbc.FormText(
@@ -380,9 +380,9 @@ layout = dbc.Container([
                             type="number",
                             min=0,
                             style={
-                                "backgroundColor": "#2b2b2b",
-                                "color"          : "#ffffff",
-                                "borderColor"    : "#555"
+                                "backgroundColor": "#ffffff",
+                                "color"          : "#111827",
+                                "borderColor"    : "#e5e7eb"
                             }
                         ),
                         dbc.FormText(
@@ -398,8 +398,8 @@ layout = dbc.Container([
                             value="PERCENTAGE",
                             clearable=False,
                             style={
-                                "backgroundColor": "#2b2b2b",
-                                "color"          : "#ffffff"
+                                "backgroundColor": "#ffffff",
+                                "color"          : "#111827"
                             }
                         )
                     ], md=3),
@@ -410,9 +410,9 @@ layout = dbc.Container([
                             type="text",
                             placeholder="Your name...",
                             style={
-                                "backgroundColor": "#2b2b2b",
-                                "color"          : "#ffffff",
-                                "borderColor"    : "#555"
+                                "backgroundColor": "#ffffff",
+                                "color"          : "#111827",
+                                "borderColor"    : "#e5e7eb"
                             }
                         )
                     ], md=3),
@@ -598,15 +598,15 @@ def build_hierarchy(df, table_filter=None):
                             html.Tr([
                                 html.Td(
                                     mrow.get("metric_name", ""),
-                                    style={"fontSize": "12px", "color": "#ffffff" if m_active else "#888"}
+                                    style={"fontSize": "12px", "color": "#111827" if m_active else "#888"}
                                 ),
                                 html.Td(
                                     src_col,
-                                    style={"fontSize": "11px", "color": "#aaaaaa"}
+                                    style={"fontSize": "11px", "color": "#6b7280"}
                                 ),
                                 html.Td(
                                     tgt_col,
-                                    style={"fontSize": "11px", "color": "#aaaaaa"}
+                                    style={"fontSize": "11px", "color": "#6b7280"}
                                 ),
                                 html.Td(warn_display, style={"fontSize": "12px"}),
                                 html.Td(crit_display, style={"fontSize": "12px"}),
@@ -655,13 +655,13 @@ def build_hierarchy(df, table_filter=None):
                         override_note,
                         html.Table([
                             html.Thead(html.Tr([
-                                html.Th("Metric",         style={"fontSize": "11px", "color": "#aaaaaa", "fontWeight": "normal"}),
-                                html.Th("Source Column",  style={"fontSize": "11px", "color": "#aaaaaa", "fontWeight": "normal"}),
-                                html.Th("Target Column",  style={"fontSize": "11px", "color": "#aaaaaa", "fontWeight": "normal"}),
-                                html.Th("Warn",           style={"fontSize": "11px", "color": "#aaaaaa", "fontWeight": "normal"}),
-                                html.Th("Critical",       style={"fontSize": "11px", "color": "#aaaaaa", "fontWeight": "normal"}),
-                                html.Th("Active",         style={"fontSize": "11px", "color": "#aaaaaa", "fontWeight": "normal", "textAlign": "center"}),
-                                html.Th("Actions",        style={"fontSize": "11px", "color": "#aaaaaa", "fontWeight": "normal"}),
+                                html.Th("Metric",         style={"fontSize": "11px", "color": "#6b7280", "fontWeight": "normal"}),
+                                html.Th("Source Column",  style={"fontSize": "11px", "color": "#6b7280", "fontWeight": "normal"}),
+                                html.Th("Target Column",  style={"fontSize": "11px", "color": "#6b7280", "fontWeight": "normal"}),
+                                html.Th("Warning",        style={"fontSize": "11px", "color": "#6b7280", "fontWeight": "normal"}),
+                                html.Th("Critical",       style={"fontSize": "11px", "color": "#6b7280", "fontWeight": "normal"}),
+                                html.Th("Active",         style={"fontSize": "11px", "color": "#6b7280", "fontWeight": "normal", "textAlign": "center"}),
+                                html.Th("Actions",        style={"fontSize": "11px", "color": "#6b7280", "fontWeight": "normal"}),
                             ])),
                             html.Tbody(metric_rows)
                         ], style={
@@ -676,7 +676,7 @@ def build_hierarchy(df, table_filter=None):
                         check_header,
                         check_header_desc,
                         metrics_content,
-                        html.Hr(style={"borderColor": "#333", "margin": "12px 0"})
+                        html.Hr(style={"borderColor": "#eceef2", "margin": "12px 0"})
                     ])
                 )
 
@@ -688,7 +688,7 @@ def build_hierarchy(df, table_filter=None):
                                 f"{'⬇️' if from_layer == 'BRONZE' else '⬆️'} "
                                 f"{transition_label}",
                                 style={
-                                    "color"     : "#ffffff",
+                                    "color"     : "#111827",
                                     "fontWeight": "bold"
                                 }
                             )
@@ -698,7 +698,7 @@ def build_hierarchy(df, table_filter=None):
                     dbc.CardBody(check_sections)
                 ], className="mb-3",
                 style={
-                    "backgroundColor": "#1e1e1e",
+                    "backgroundColor": "#ffffff",
                     "border"         : f"1px solid {transition_color}"
                 })
             )
@@ -710,13 +710,13 @@ def build_hierarchy(df, table_filter=None):
                         f"📋 {table_name}",
                         className="mb-0 text-white"
                     ),
-                    style={"backgroundColor": "#343a40"}
+                    style={"backgroundColor": "#fafbfc"}
                 ),
                 dbc.CardBody(table_card_children)
             ], className="mb-4",
             style={
-                "backgroundColor": "#252525",
-                "border"         : "1px solid #555"
+                "backgroundColor": "#fafbfc",
+                "border"         : "1px solid #e5e7eb"
             })
         )
 

@@ -1,0 +1,119 @@
+{
+  "name": "agent1-baseline-computation",
+  "max_concurrent_runs": 5,
+  "tasks": [
+    {
+      "task_key": "agent1_baseline_notebook",
+      "notebook_task": {
+        "notebook_path": "{{NOTEBOOK_ROOT}}/agent1/pipeline/01_baseline_computation",
+        "base_parameters": {
+          "catalog": "learning_dev",
+          "schema": "s819534",
+          "anchor": "",
+          "fqn": "",
+          "business_date": "",
+          "mode": "AUTOMATIC",
+          "window_start": "",
+          "window_end": "",
+          "catch_up": "true",
+          "dry_run": "false",
+          "validate_after": "false"
+        }
+      },
+      "environment_key": "serverless"
+    },
+    {
+      "task_key": "should_validate",
+      "depends_on": [
+        {
+          "task_key": "agent1_baseline_notebook"
+        }
+      ],
+      "condition_task": {
+        "op": "EQUAL_TO",
+        "left": "{{job.parameters.validate_after}}",
+        "right": "true"
+      }
+    },
+    {
+      "task_key": "trigger_validation",
+      "description": "Starts the agent1-validation job (found by name when this file is applied).",
+      "depends_on": [
+        {
+          "task_key": "should_validate",
+          "outcome": "true"
+        }
+      ],
+      "run_job_task": {
+        "job_id": "@agent1-validation",
+        "job_parameters": {
+          "catalog": "{{job.parameters.catalog}}",
+          "schema": "{{job.parameters.schema}}",
+          "fqn": "{{job.parameters.fqn}}",
+          "business_date": "{{tasks.agent1_baseline_notebook.values.validate_date}}",
+          "trigger_source": "ONBOARDING",
+          "run_type": "MANUAL"
+        }
+      }
+    }
+  ],
+  "environments": [
+    {
+      "environment_key": "serverless",
+      "spec": {
+        "client": "1"
+      }
+    }
+  ],
+  "schedule": {
+    "quartz_cron_expression": "0 30 11 1,15 * ?",
+    "timezone_id": "Asia/Kolkata",
+    "pause_status": "UNPAUSED"
+  },
+  "parameters": [
+    {
+      "name": "catalog",
+      "default": "learning_dev"
+    },
+    {
+      "name": "schema",
+      "default": "s819534"
+    },
+    {
+      "name": "anchor",
+      "default": ""
+    },
+    {
+      "name": "fqn",
+      "default": ""
+    },
+    {
+      "name": "business_date",
+      "default": ""
+    },
+    {
+      "name": "mode",
+      "default": "AUTOMATIC"
+    },
+    {
+      "name": "window_start",
+      "default": ""
+    },
+    {
+      "name": "window_end",
+      "default": ""
+    },
+    {
+      "name": "catch_up",
+      "default": "true"
+    },
+    {
+      "name": "dry_run",
+      "default": "false"
+    },
+    {
+      "name": "validate_after",
+      "default": "false"
+    }
+  ]
+}

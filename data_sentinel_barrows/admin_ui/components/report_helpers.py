@@ -44,7 +44,7 @@ def format_ai_explanation(ai_text: str) -> html.Div:
             html.Div(
                 "What was found:",
                 style={
-                    "color"        : "#64748b",
+                    "color"        : "#6b7280",
                     "fontSize"     : "11px",
                     "fontWeight"   : "700",
                     "textTransform": "uppercase",
@@ -59,7 +59,7 @@ def format_ai_explanation(ai_text: str) -> html.Div:
                     html.Span(
                         "→ ",
                         style={
-                            "color"      : "#4a9edd",
+                            "color"      : "#2563eb",
                             "fontWeight" : "700",
                             "marginRight": "6px",
                         }
@@ -67,7 +67,7 @@ def format_ai_explanation(ai_text: str) -> html.Div:
                     html.Span(
                         bullet,
                         style={
-                            "color"     : "#94a3b8",
+                            "color"     : "#6b7280",
                             "fontSize"  : "13px",
                             "lineHeight": "1.6",
                         }
@@ -79,7 +79,7 @@ def format_ai_explanation(ai_text: str) -> html.Div:
         if date_bullets:
             elements.append(
                 html.Hr(style={
-                    "borderColor": "#1e3a5f",
+                    "borderColor": "#cfd8ea",
                     "margin"     : "10px 0"
                 })
             )
@@ -89,7 +89,7 @@ def format_ai_explanation(ai_text: str) -> html.Div:
                     html.Span(
                         "▸ ",
                         style={
-                            "color"      : "#ffa500",
+                            "color"      : "#b45309",
                             "fontWeight" : "700",
                             "marginRight": "6px",
                         }
@@ -97,7 +97,7 @@ def format_ai_explanation(ai_text: str) -> html.Div:
                     html.Span(
                         bullet,
                         style={
-                            "color"     : "#cbd5e1",
+                            "color"     : "#d1d5db",
                             "fontSize"  : "13px",
                             "lineHeight": "1.6",
                         }
@@ -136,7 +136,7 @@ def format_analyst_body(sentences_or_text) -> html.Div:
                 html.P(
                     sentence,
                     style={
-                        "color"       : "#ffffff",
+                        "color"       : "#111827",
                         "fontSize"    : "15px",
                         "fontWeight"  : "500",
                         "marginBottom": "10px",
@@ -149,7 +149,7 @@ def format_analyst_body(sentences_or_text) -> html.Div:
                 html.P(
                     sentence,
                     style={
-                        "color"       : "#cbd5e1",
+                        "color"       : "#d1d5db",
                         "fontSize"    : "14px",
                         "marginBottom": "8px",
                         "lineHeight"  : "1.7",
@@ -181,7 +181,7 @@ def format_missed(missed_text) -> html.Div:
             html.Span(
                 "• ",
                 style={
-                    "color"      : "#ff6b6b",
+                    "color"      : "#be123c",
                     "fontWeight" : "700",
                     "marginRight": "6px",
                 }
@@ -189,7 +189,7 @@ def format_missed(missed_text) -> html.Div:
             html.Span(
                 bullet,
                 style={
-                    "color"     : "#94a3b8",
+                    "color"     : "#6b7280",
                     "fontSize"  : "13px",
                     "lineHeight": "1.6",
                 }
