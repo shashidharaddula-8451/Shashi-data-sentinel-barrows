@@ -2,6 +2,7 @@
 -- Run each statement block once, in order. ADD COLUMNS only; no DROP / CREATE OR REPLACE.
 -- SKIPPED on purpose: add_validation_lag_days_to_table_registry.sql (validation_lag_days already exists live).
 -- ALTER ... ADD COLUMNS errors if a column already exists: if one does, delete just that column from its block.
+-- Order matters: registry columns (09, 08) are added before the blocks (05, 07) whose backfills read them.
 
 -- ===== 01  add_run_type_to_validation_run.sql  [uc1_validation_run_b.run_type] =====
 -- Add run type tracking (SCHEDULED / MANUAL) to validation runs
@@ -26,7 +27,24 @@ ALTER TABLE learning_dev.s819534.uc1_validation_run_b
 ALTER TABLE learning_dev.s819534.uc1_validation_run_b
 ADD COLUMNS (trigger_source STRING);
 
--- ===== 05  add_baseline_period_columns.sql  [uc1_baseline_metrics_b: baseline_window_start/end, baseline_mode (+backfill)] =====
+-- ===== 05  add_baseline_mode_to_table_registry.sql  [baseline_mode, baseline_window_start/end] =====
+-- Run once per environment before enabling custom baseline mode.
+-- Dev example: learning_dev.s819534
+-- Existing rows remain NULL; UI treats NULL baseline_mode as AUTOMATIC.
+ALTER TABLE learning_dev.s819534.uc1_table_registry_b ADD COLUMNS (
+  baseline_mode STRING COMMENT 'AUTOMATIC or CUSTOM: how the initial baseline window was chosen',
+  baseline_window_start DATE COMMENT 'Start of the initial baseline window',
+  baseline_window_end DATE COMMENT 'End of the initial baseline window'
+);
+
+-- ===== 06  add_baseline_window_type.sql  [baseline_window_type, baseline_history_start] =====
+ALTER TABLE learning_dev.s819534.uc1_table_registry_b
+ADD COLUMNS (
+  baseline_window_type STRING,
+  baseline_history_start DATE
+);
+
+-- ===== 07  add_baseline_period_columns.sql  [uc1_baseline_metrics_b: baseline_window_start/end, baseline_mode (+backfill)] =====
 ALTER TABLE learning_dev.s819534.uc1_baseline_metrics_b
 ADD COLUMNS (
   baseline_window_start DATE,
@@ -72,7 +90,7 @@ SET
   baseline_mode = 'AUTOMATIC'
 WHERE baseline_window_start IS NULL;
 
--- ===== 06  add_baseline_ref_to_validation_results.sql  [baseline_date, baseline_window_start/end] =====
+-- ===== 08  add_baseline_ref_to_validation_results.sql  [baseline_date, baseline_window_start/end] =====
 -- Run once. Already applied in dev on 2026-12-02.
 ALTER TABLE learning_dev.s819534.uc1_validation_results_b
   ADD COLUMNS (
@@ -81,7 +99,27 @@ ALTER TABLE learning_dev.s819534.uc1_validation_results_b
     baseline_window_end DATE
   );
 
--- ===== 07  add_table_schedule_columns.sql  [schedule_frequency/days/time/timezone (+backfill)] =====
+-- ===== 09  add_table_registry_schedule_policy_columns.sql  [schedule_enabled/start_hour/catchup_days/notify_on (+defaults)] =====
+-- Adds the schedule policy columns that common/schema_guard.py requires on
+-- uc1_table_registry_b and that no earlier migration created.
+-- Run once; ADD COLUMNS fails if a column already exists, so skip any that are present.
+ALTER TABLE learning_dev.s819534.uc1_table_registry_b
+ADD COLUMNS (
+  schedule_enabled BOOLEAN,
+  schedule_start_hour INT,
+  schedule_catchup_days INT,
+  schedule_notify_on STRING
+);
+
+-- Safe defaults for rows that already exist (matches common/schedule.py FIXED_SCHEDULE).
+UPDATE learning_dev.s819534.uc1_table_registry_b
+SET
+  schedule_enabled = COALESCE(schedule_enabled, true),
+  schedule_catchup_days = COALESCE(schedule_catchup_days, 0),
+  schedule_notify_on = COALESCE(schedule_notify_on, 'FAILURES_ONLY')
+WHERE schedule_enabled IS NULL OR schedule_catchup_days IS NULL OR schedule_notify_on IS NULL;
+
+-- ===== 10  add_table_schedule_columns.sql  [schedule_frequency/days/time/timezone (+backfill)] =====
 -- Add frequency/timezone based per-table schedule controls.
 ALTER TABLE learning_dev.s819534.uc1_table_registry_b
 ADD COLUMNS (
@@ -105,43 +143,6 @@ WHERE COALESCE(is_active, true) = true
     OR schedule_time IS NULL
     OR schedule_timezone IS NULL
   );
-
--- ===== 08  add_table_registry_schedule_policy_columns.sql  [schedule_enabled/start_hour/catchup_days/notify_on (+defaults)] =====
--- Adds the schedule policy columns that common/schema_guard.py requires on
--- uc1_table_registry_b and that no earlier migration created.
--- Run once; ADD COLUMNS fails if a column already exists, so skip any that are present.
-ALTER TABLE learning_dev.s819534.uc1_table_registry_b
-ADD COLUMNS (
-  schedule_enabled BOOLEAN,
-  schedule_start_hour INT,
-  schedule_catchup_days INT,
-  schedule_notify_on STRING
-);
-
--- Safe defaults for rows that already exist (matches common/schedule.py FIXED_SCHEDULE).
-UPDATE learning_dev.s819534.uc1_table_registry_b
-SET
-  schedule_enabled = COALESCE(schedule_enabled, true),
-  schedule_catchup_days = COALESCE(schedule_catchup_days, 0),
-  schedule_notify_on = COALESCE(schedule_notify_on, 'FAILURES_ONLY')
-WHERE schedule_enabled IS NULL OR schedule_catchup_days IS NULL OR schedule_notify_on IS NULL;
-
--- ===== 09  add_baseline_mode_to_table_registry.sql  [baseline_mode, baseline_window_start/end] =====
--- Run once per environment before enabling custom baseline mode.
--- Dev example: learning_dev.s819534
--- Existing rows remain NULL; UI treats NULL baseline_mode as AUTOMATIC.
-ALTER TABLE learning_dev.s819534.uc1_table_registry_b ADD COLUMNS (
-  baseline_mode STRING COMMENT 'AUTOMATIC or CUSTOM: how the initial baseline window was chosen',
-  baseline_window_start DATE COMMENT 'Start of the initial baseline window',
-  baseline_window_end DATE COMMENT 'End of the initial baseline window'
-);
-
--- ===== 10  add_baseline_window_type.sql  [baseline_window_type, baseline_history_start] =====
-ALTER TABLE learning_dev.s819534.uc1_table_registry_b
-ADD COLUMNS (
-  baseline_window_type STRING,
-  baseline_history_start DATE
-);
 
 -- ===== 11  add_table_job_tracking_columns.sql  [validation_job_id/name, job_sync_*, run job ids] =====
 -- Track one managed validation job per table in the registry.
