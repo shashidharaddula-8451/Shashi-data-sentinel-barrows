@@ -623,3 +623,28 @@ def test_agent1_alert_notebook_defines_the_emoji_table_it_uses():
     code = "\n".join("".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code")
     assert "STATUS_EMOJI.get(" in code and "\nSTATUS_EMOJI = {" in code           # used and defined (it was not)
     assert code.index("\nSTATUS_EMOJI = {") < code.index("def load_runs_to_alert")  # defined before the first use
+
+
+def _alert_cell(agent, name):
+    nb = json.loads((ADMIN_UI.parent / agent / "pipeline" / name).read_text())
+    return next("".join(c["source"]) for c in nb["cells"] if "def to_adaptive_card" in "".join(c["source"]))
+
+
+def test_both_alert_dispatchers_send_the_adaptive_card_envelope_the_teams_flow_posts():
+    for agent, name in (("agent1", "04_teams_alert_dispatcher.ipynb"), ("agent2", "03_alert_dispatcher.ipynb")):
+        cell = _alert_cell(agent, name)
+        assert "to_adaptive_card(card" in cell                           # the send step converts before posting
+        ns = {}
+        exec(cell[cell.index("def to_adaptive_card"):cell.index("def send_teams_alert")], ns)
+        legacy = {"@type": "MessageCard", "title": "CRITICAL: t - 2026-12-06", "sections": [
+            {"activityTitle": "Head", "activitySubtitle": "Agent", "facts": [{"name": "Table", "value": "t"}]},
+            {"title": "Failed", "text": "line one\n\nline two", "markdown": True}]}
+        out = ns["to_adaptive_card"](legacy)
+        content = out["attachments"][0]["content"]
+        assert out["type"] == "message" and out["attachments"][0]["contentType"] == "application/vnd.microsoft.card.adaptive"
+        assert content["type"] == "AdaptiveCard" and content["version"] == "1.4"
+        kinds = [b["type"] for b in content["body"]]
+        assert kinds[0] == "TextBlock" and "FactSet" in kinds
+        assert {"title": "Table", "value": "t"} in [f for b in content["body"] if b["type"] == "FactSet" for f in b["facts"]]
+        assert "line one" in json.dumps(content)
+        json.dumps(out)                                                    # serialisable

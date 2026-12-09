@@ -46,6 +46,9 @@ Files changed:
                       notebook (the job passes blank); the buttons are named "Run now for latest day".
   admin_ui/pages/reconciliation.py (later): a date picker next to "Run now"; blank = the latest day (2 days ago UTC),
                       a picked day is passed to the job as business_date. Agent 1 results are not required for a day.
+  agent1/pipeline/04_teams_alert_dispatcher.ipynb, agent2/pipeline/03_alert_dispatcher.ipynb (later): STATUS_EMOJI was
+                      missing in Agent 1's notebook (NameError); both dispatchers now post the Adaptive Card envelope
+                      (the Power Automate flow answered 200/202 to the old MessageCard but posted nothing).
   admin_ui/tests/ : tests for all of the above.
 No table schema change. Not done: catch-up of missed days (a daily run covers the day 2 days ago), the Step 1 layout
   restyle, Campaign (its columns are renamed between layers, so it reports ERROR until decided).
